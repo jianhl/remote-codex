@@ -3,6 +3,7 @@
   "displayName": "Remote Codex · 常驻助手",
   "version": "0.1.10",
   "publisher": "remote-codex-lab",
+  "icon": "media/icon.png",
   "private": true,
   "description": "本地 Windows、WSL 和 SSH 多窗口实时共享 Codex 会话，关窗后继续执行，支持追加指令、回答和审批。",
   "keywords": [

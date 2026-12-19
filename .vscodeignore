@@ -7,6 +7,7 @@
 !dist/relay.cjs
 !dist/THIRD_PARTY.txt
 !media/index.html
+!media/icon.png
 !media/remote.svg
 !media/workbench.css
 !media/chat.js
