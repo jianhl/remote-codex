@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { AutoChoice } from './autoChoice';
-import type { Action, Approval, Decision, Id, Presence, Question, State } from './protocol';
+import { AutoChoice, firstOption } from './autoChoice';
+import type { Action, Approval, AutoSelectMode, Decision, Id, Presence, Question, State } from './protocol';
 import type { Params, Rpc } from './rpc';
 
 interface Pending {
@@ -9,6 +9,7 @@ interface Pending {
   approval: Approval;
   permissions?: unknown;
   automatic: Decision;
+  mode: AutoSelectMode | false;
   timer?: NodeJS.Timeout;
   selection?: AbortController;
 }
@@ -22,35 +23,55 @@ function recommended(q: Question) {
   return pick?.label ?? null;
 }
 
+function submissionLabel(answers: (string | null)[], first = false) {
+  const count = answers.filter(Boolean).length;
+  if (!count) return '跳过';
+  return (first ? '自动提交第 1 项' : '提交默认选项') + (count < answers.length ? '，跳过其余问题' : '');
+}
+
 /** 所有线程和窗口共享一个请求表。计时、人工提交、服务端撤回、关窗分别竞争同一令牌。
  *  每次先移除令牌并取消定时器，再下发一次 RPC 回复，任何迟到的事件都无法再次放行。
  */
 export class Approvals {
   private readonly pending = new Map<string, Pending>();
-  private visible = false;
-  private seconds = 10;
-  private decision: Decision = 'accept';
-  private autoSelect = true;
+  private settings: Presence = { type: 'presence', visible: false, timeoutSeconds: 10, decision: 'accept' };
+  private viewers?: ReadonlyMap<State, Presence>;
   readonly model: AutoChoice;
 
   constructor(private readonly rpc: Rpc, private readonly changed: () => void) {
     this.model = new AutoChoice(rpc);
   }
 
-  get suggestionDelay() {
-    return this.visible && this.autoSelect ? this.seconds * 1000 : undefined;
+  private visible(s: State) {
+    return this.viewers?.has(s) ?? this.settings.visible;
   }
 
-  presence(settings?: Presence) {
-    this.visible = !!settings?.visible;
-    if (settings) {
-      this.seconds = settings.timeoutSeconds;
-      this.decision = settings.decision;
-      this.autoSelect = settings.autoSelect !== false;
-    }
-    if (!this.visible) for (const request of this.pending.values()) {
-      if (!request.selection) this.resolveDefault(request);
-    }
+  replyTimeout(s: State): { delay: number; mode: AutoSelectMode } | undefined {
+    const settings = this.viewers?.get(s) ?? this.settings;
+    if (settings.autoSelect === false) return;
+    return this.visible(s) ? { delay: settings.timeoutSeconds * 1000, mode: settings.autoSelectMode ?? 'first' }
+      : { delay: 0, mode: 'first' };
+  }
+
+  // 普通审批仍沿用工程级可见性，选择题只等待能看到当前会话的人。
+  private canWait(r: Pending) {
+    return r.approval.questions ? this.visible(r.state) : this.settings.visible;
+  }
+
+  presence(settings?: Presence, viewers?: ReadonlyMap<State, Presence>) {
+    this.settings = settings ?? { ...this.settings, visible: false };
+    this.viewers = viewers;
+    for (const r of this.pending.values()) if (!this.canWait(r)) this.resolveDefault(r);
+  }
+
+  edit(s: State, token: string) {
+    const r = this.pending.get(token);
+    if (!r || r.state !== s || !r.approval.questions || r.approval.editing) return;
+    clearTimeout(r.timer);
+    r.selection?.abort();
+    r.approval.editing = true;
+    r.approval.choosing = false;
+    r.approval.deadline = undefined;
   }
 
   private remove(r: Pending) {
@@ -87,26 +108,29 @@ export class Approvals {
     this.changed();
     const values = await this.model.choose(r.state, a.questions, r.selection.signal, 'submit').catch(() => undefined);
     // 人工回答、另一端处理、撤回或中断均可在模型返回前使请求失效。
-    if (this.pending.has(a.token)) this.resolveDefault(r, values);
+    if (!r.selection.signal.aborted && this.pending.has(a.token)) this.resolveDefault(r, values);
   }
 
   private resolveDefault(r: Pending, choices?: (string | null)[]) {
     const a = r.approval;
     if (!this.pending.has(a.token)) return;
+    const visible = this.canWait(r);
     let label = a.defaultLabel;
     if (a.questions) {
-      const values = choices ?? a.defaultAnswers ?? [];
+      const first = r.mode === 'first' || (!visible && r.mode === 'model');
+      const values = first ? a.questions.map(firstOption) : choices ?? a.defaultAnswers ?? [];
       const answers = Object.fromEntries(a.questions.flatMap((q, i) => {
         const value = values[i];
         return value ? [[q.id, { answers: [value] }]] : [];
       }));
       const chosen = values.filter(Boolean);
-      const fallback = !chosen.length ? '跳过' : chosen.length === a.questions.length ? '提交默认选项' : '提交默认选项，跳过其余问题';
-      label = choices ? chosen.length ? 'ChatGPT 已选 · ' + chosen.join('、').slice(0, 180) : 'ChatGPT 已跳过'
-        : (r.selection ? '模型不可用，' : '') + fallback;
+      if (first && chosen.length) label = '已提交第 1 项 · ' + chosen.join('、').slice(0, 180)
+        + (chosen.length < a.questions.length ? '，跳过其余问题' : '');
+      else if (choices) label = chosen.length ? 'ChatGPT 已选 · ' + chosen.join('、').slice(0, 180) : 'ChatGPT 已跳过';
+      else label = (r.selection ? '模型不可用，' : '') + submissionLabel(values);
       this.respond(r, { answers });
     } else this.decide(r, r.automatic);
-    r.state.autoResult = (r.selection || this.visible ? '等待超时' : '无可见工作台') + ' · ' + a.title + ' · ' + label;
+    r.state.autoResult = (visible ? '等待超时' : '无可见工作台') + ' · ' + a.title + ' · ' + label;
     this.changed();
   }
 
@@ -136,15 +160,17 @@ export class Approvals {
     const task = s.tasks.find(t => t.id === p.turnId && t.status === 'inProgress');
     const item = task?.entries.find(e => e.id === p.itemId);
     const a: Approval = { token: randomUUID(), title: '', detail: '', reason: p.reason ?? '', turnId: p.turnId ?? '' };
+    const settings = method === 'item/tool/requestUserInput' ? this.viewers?.get(s) ?? this.settings : this.settings;
+    const mode = settings.autoSelect === false ? false : settings.autoSelectMode ?? 'first';
     let permissions: unknown;
     switch (method) {
       case 'item/tool/requestUserInput': {
         if (!task || !p.questions?.length || p.questions.length > 32) return this.rpc.reply(id, { answers: {} });
         a.title = '回答问题';
         a.questions = p.questions;
-        a.defaultAnswers = p.questions.map(recommended);
-        const count = a.defaultAnswers.filter(Boolean).length;
-        a.defaultLabel = !count ? '跳过' : count === p.questions.length ? '提交默认选项' : '提交默认选项，跳过其余问题';
+        a.defaultAnswers = p.questions.map(mode === 'first' ? firstOption : recommended);
+        a.autoSelect = !!mode && a.defaultAnswers.some(Boolean);
+        a.defaultLabel = submissionLabel(a.defaultAnswers, mode === 'first');
         break;
       }
       case 'item/commandExecution/requestApproval': {
@@ -177,19 +203,17 @@ export class Approvals {
     }
     // humanCommand 是 App Server 明确要求本人确认的请求。即使处于完全访问，也不自动代签。
     a.canAccept = p.availableDecisions == null || p.availableDecisions.includes('accept');
-    const automatic = a.canAccept && p.kind !== 'humanCommand' ? this.decision : 'decline';
+    const automatic = a.canAccept && p.kind !== 'humanCommand' ? settings.decision : 'decline';
     a.defaultLabel ??= automatic === 'accept' ? '允许本次' : '拒绝本次';
-    const r: Pending = { id, state: s, approval: a, permissions, automatic };
+    const r: Pending = { id, state: s, approval: a, permissions, automatic, mode };
     this.pending.set(a.token, r);
-    if (!this.visible) return this.resolveDefault(r);
-    const choose = this.autoSelect && a.defaultAnswers?.some(Boolean);
-    if (choose) {
-      a.autoSelect = true;
-      a.defaultLabel = '由 ChatGPT 自动选择';
-    }
-    a.deadline = Date.now() + this.seconds * 1000;
+    if (!this.canWait(r)) return this.resolveDefault(r);
+    const choose = r.mode === 'model' && a.autoSelect;
+    if (choose) a.defaultLabel = '由 ChatGPT 自动选择';
+    const delay = settings.timeoutSeconds * 1000;
+    a.deadline = Date.now() + delay;
     s.approvals.push(a);
-    r.timer = setTimeout(() => choose ? this.choose(r) : this.resolveDefault(r), this.seconds * 1000);
+    r.timer = setTimeout(() => choose ? this.choose(r) : this.resolveDefault(r), delay);
     r.timer.unref();
   }
 }

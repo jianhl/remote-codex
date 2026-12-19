@@ -85,6 +85,10 @@ async function check(oldVersion: string) {
   }
 }
 async function main() {
-  for (const previous of ['0.1.1', '0.1.5']) await check(previous);
+  const versions = process.argv.slice(2);
+  for (const previous of versions.length ? versions : ['0.1.1', '0.1.5']) {
+    assert.match(previous, /^\d+\.\d+\.\d+$/);
+    await check(previous);
+  }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

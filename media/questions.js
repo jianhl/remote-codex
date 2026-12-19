@@ -1,10 +1,11 @@
-// 工具提问与普通回复共用卡片。只有发送或跳过时才发消息，各窗口的手写内容相互独立。
-export function questionForm(request, { ordinary, element, button, tool, icon, countdown, send, error }) {
+// 打字时只发送一次问题令牌，草稿始终留在当前窗口，明确提交后才发送答案。
+export function questionForm(request, { ordinary, canCancel, element, button, tool, icon, countdown, send, error }) {
   const box = element('section', undefined, 'approval question');
   box.dataset.token = request.token;
   const head = element('div', undefined, 'question-head');
   const position = element('small');
   const status = countdown(request);
+  const title = element('span', '问题');
   const fold = tool('close', '收起问题', () => {
     const collapsed = box.classList.toggle('collapsed');
     fold.title = collapsed ? '展开问题' : '收起问题';
@@ -13,7 +14,7 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
     fold.replaceChildren(icon(collapsed ? 'expand' : 'close'));
   });
   fold.setAttribute('aria-expanded', 'true');
-  head.append(icon('question'), element('span', '问题'), position, element('span', undefined, 'grow'), status, fold);
+  head.append(icon('question'), title, position, element('span', undefined, 'grow'), status, fold);
   const body = element('div', undefined, 'question-body');
   const footer = element('div', undefined, 'question-footer');
   const actions = element('div', undefined, 'question-actions');
@@ -26,6 +27,14 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
   box.append(head, body, footer, hint);
   let current = 0;
   let pending = false;
+  let latest = request;
+  let editing = false;
+  box.cancelTimeout = () => {
+    if (!canCancel || pending || editing || latest.editing || !(latest.deadline || latest.choosing)) return;
+    editing = true;
+    updateStatus();
+    send({ type: 'questionInput', token: request.token });
+  };
   const pages = request.questions.map((question, i) => {
     const section = element('div', undefined, 'question-page');
     const prompt = element('div', question.question, 'question-title');
@@ -71,6 +80,11 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
       row.append(element('span', String(index + 1), 'choice-number'), copy,
         element('small', '推荐', 'choice-badge'), element('span', '✓', 'choice-check'));
       row.onkeydown = event => {
+        if (event.key === 'Enter' && row.getAttribute('aria-checked') === 'true') {
+          event.preventDefault();
+          if (!event.repeat) advance();
+          return;
+        }
         const delta = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
         if (!delta) return;
         event.preventDefault();
@@ -81,7 +95,8 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
       return row;
     });
     function select(value, source = 'choice') {
-      touched ||= source !== 'model';
+      if (pending) return;
+      touched ||= source !== 'auto';
       answer = value;
       if (source !== 'input') field.value = '';
       const selected = options.findIndex(o => o.label === answer);
@@ -89,13 +104,20 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
         row.setAttribute('aria-checked', String(selected === n));
         row.tabIndex = n === Math.max(0, selected) ? 0 : -1;
       });
-      if (i === current) next.disabled = pending || !answer.trim();
+      if (i === current) {
+        next.disabled = !answer.trim();
+        if (touched) {
+          box.cancelTimeout();
+          updateStatus();
+        }
+      }
     }
-    select(request.defaultAnswers?.[i] && !request.autoSelect ? request.defaultAnswers[i] : '', 'model');
+    select(request.defaultAnswers?.[i] && !request.autoSelect ? request.defaultAnswers[i] : '', 'auto');
     field.oninput = () => {
       draft = field.value;
       select(draft, 'input');
     };
+    field.oncompositionstart = box.cancelTimeout;
     field.onfocus = () => {
       if (!field.value && draft) {
         field.value = draft;
@@ -113,14 +135,62 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
     section.append(prompt);
     if (options.length) section.append(list);
     body.append(section);
-    return { section, manual, value: () => answer, focus: () => (buttons.find(b => !b.tabIndex) ?? field).focus(),
+
+    // 只给当前回复的原始列表添加编号按钮。保留正文、代码、链接和复制操作的原有节点。
+    if (ordinary && request.numbered && request.questions.length === 1) {
+      const original = buttons.map(row => [...row.children]);
+      box.bindReplyList = target => {
+        const inline = target?.children.length === buttons.length;
+        box.classList.toggle('inline-reply', inline);
+        title.textContent = inline ? '点击正文选择' : '问题';
+        body.hidden = inline;
+        if (!inline) {
+          buttons.forEach((row, n) => {
+            row.removeAttribute('aria-label');
+            row.replaceChildren(...original[n]);
+          });
+          list.append(...buttons);
+          return;
+        }
+        target.classList.add('reply-options');
+        target.setAttribute('role', 'radiogroup');
+        target.setAttribute('aria-label', question.question);
+        buttons.forEach((row, n) => {
+          const item = target.children[n];
+          row.textContent = (n + 1) + '.';
+          row.setAttribute('aria-label', row.textContent + ' ' + item.textContent.trim());
+          item.prepend(row);
+          item.onclick = event => {
+            if (event.target.closest('a, button, .picture, pre') || !window.getSelection().isCollapsed) return;
+            row.click();
+          };
+        });
+      };
+    }
+    return { section, manual, buttons, value: () => answer, touched: () => touched,
+      focus: () => (buttons.find(b => !b.tabIndex) ?? field).focus(),
       suggest(value) {
-        if (!touched && value) select(value, 'model');
-        buttons.forEach((row, n) => row.classList.toggle('suggested', value === options[n].label));
+        if (!touched && !editing && value) select(value, 'auto');
+        buttons.forEach((row, n) => row.classList.toggle('suggested', latest.autoSelectMode !== 'first' && value === options[n].label));
       } };
   });
   footer.append(actions);
 
+  function updateStatus() {
+    const page = pages[current];
+    delete status.dataset.deadline;
+    if (editing || latest.editing) {
+      status.textContent = '已取消倒计时，等待回答';
+    } else if (ordinary && page.touched()) {
+      const n = page.buttons.findIndex(b => b.getAttribute('aria-checked') === 'true');
+      status.textContent = n >= 0 ? '已选中第 ' + (n + 1) + ' 项' : page.value().trim() ? '手动回复' : '';
+    } else if (latest.deadline) {
+      status.dataset.deadline = latest.deadline;
+      status.dataset.label = latest.defaultLabel;
+    } else {
+      status.textContent = latest.choosing ? 'ChatGPT 正在选择…' : latest.note || '';
+    }
+  }
   function show(index, focus = true) {
     current = index;
     pages.forEach((page, i) => { page.section.hidden = page.manual.hidden = i !== index; });
@@ -128,6 +198,7 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
     back.hidden = index === 0;
     next.textContent = index < pages.length - 1 ? '下一题' : '发送';
     next.disabled = pending || !pages[index].value().trim();
+    updateStatus();
     body.scrollTop = 0;
     if (focus) pages[index].focus();
   }
@@ -143,18 +214,20 @@ export function questionForm(request, { ordinary, element, button, tool, icon, c
     if (pending) return;
     pending = true;
     for (const b of box.querySelectorAll('button')) b.disabled = true;
+    pages.forEach(page => page.buttons.forEach(b => { b.disabled = true; }));
     error('');
     send({ type: ordinary ? 'reply' : 'answer', token: request.token, answers });
   }
   box.retryQuestion = () => {
     pending = false;
+    pages.forEach(page => page.buttons.forEach(b => { b.disabled = false; }));
     next.disabled = !pages[current].value().trim();
   };
   box.updateQuestion = data => {
-    if (data.deadline) return;
-    delete status.dataset.deadline;
-    status.textContent = data.choosing ? 'ChatGPT 正在选择…' : data.note || '';
+    latest = data;
+    if (data.editing) editing = false; // 后台已确认取消，后续按服务端的会话可见性更新。
     if (data.suggested) pages.forEach((page, i) => page.suggest(data.suggested[i]));
+    updateStatus();
   };
   show(0, false);
   box.updateQuestion(request);

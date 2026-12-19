@@ -125,6 +125,24 @@ article.user { padding: 0; align-items: flex-end; background: transparent; margi
 .markdown > :last-child { margin-bottom: 0; }
 .markdown p, .markdown ol, .markdown ul { margin: 9px 0; }
 .markdown ul, .markdown ol { padding-left: 1.6em; }
+.markdown a[href] { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.markdown a[href]:hover { color: var(--vscode-textLink-activeForeground, var(--accent)); }
+.markdown .reply-options { padding: 0; list-style: none; }
+.reply-options > li {
+  position: relative; padding-left: 1.6em; border-radius: 5px; cursor: pointer;
+}
+.reply-options .choice {
+  position: absolute; left: 0; top: 0; padding: 0 .3em 0 0; width: 1.6em;
+  justify-content: flex-end; border: none; border-radius: 4px; font-variant-numeric: tabular-nums;
+}
+.reply-options > li:hover { background: var(--soft); }
+.reply-options > li:has(.choice[aria-checked=true]) {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: inset 2px 0 var(--accent);
+}
+.reply-options .choice[aria-checked=true] { color: var(--accent); font-weight: 650; }
+.reply-options > li:has(.choice:focus-visible) { outline: 1px solid var(--vscode-focusBorder); }
+.reply-options .choice:focus-visible { outline: none; }
 .markdown h1, .markdown h2, .markdown h3 { font-weight: 600; margin: 18px 0 8px; font-size: 1.08em; }
 .markdown h1 { font-size: 1.2em; }
 .markdown table { display: block; border-collapse: collapse; overflow: auto; font-size: 13px; }
@@ -408,6 +426,7 @@ dialog::backdrop { background: rgb(0 0 0 / .48); }
   background: var(--vscode-sideBar-background); border-radius: 20px; container-type: inline-size;
   border-color: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
 }
+.question.inline-reply { border: none; padding: 0 4px; gap: 5px; border-radius: 0; }
 .question-head, .question-footer, .question-manual, .question-actions {
   display: flex; align-items: center; gap: 8px; min-width: 0;
 }

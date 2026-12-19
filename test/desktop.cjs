@@ -91,6 +91,7 @@ async function run() {
     }, 'Remote Codex Webview');
     if (legacy === 'questions') {
       const card = frame.locator('.question');
+      const choices = frame.locator('#timeline .reply-options .choice');
       const field = card.locator('textarea');
       const prompt = frame.locator('#prompt');
       const shot = async name => card.screenshot({ path: join(shots, mode + '-' + name + '.png') });
@@ -105,14 +106,15 @@ async function run() {
       await prompt.fill('准备发布扩展');
       await prompt.press('Enter');
       await card.waitFor();
-      assert.equal(await card.locator('.choice').count(), 2);
+      assert.equal(await choices.count(), 2);
+      assert.equal(await card.locator('.choice').count(), 0);
+      assert.equal(await frame.locator('#timeline .reply-options a').count(), 2);
       assert.ok(await card.locator('.primary').isDisabled());
-      await shot('提问');
-      await card.locator('.suggested').waitFor({ timeout: 16000 });
-      assert.equal(await card.locator('.choice').last().getAttribute('aria-checked'), 'true');
-      await shot('待确认');
+      await frame.locator('#timeline .assistant').last().screenshot({ path: join(shots, mode + '-正文选项.png') });
+      await wait(async () => await choices.first().getAttribute('aria-checked') === 'true', '自动选中首项');
+      await frame.locator('#chat').screenshot({ path: join(shots, mode + '-待确认.png') });
       await field.fill('先继续可以独立完成的工作');
-      assert.equal(await card.locator('.choice[aria-checked=true]').count(), 0);
+      assert.equal(await choices.first().getAttribute('aria-checked'), 'false');
       await card.locator('.primary').click();
       await frame.locator('#timeline .user').filter({ hasText: '先继续可以独立完成的工作' }).waitFor();
       await card.locator('.question-title').filter({ hasText: '报告使用哪种格式' }).waitFor();
@@ -122,10 +124,16 @@ async function run() {
       assert.ok(await frame.locator('#interrupt').isHidden());
       await prompt.fill('');
       assert.ok(await frame.locator('#interrupt').isVisible());
+      await card.locator('.countdown').filter({ hasText: '已取消倒计时' }).waitFor();
+      await sleep(3300);
+      assert.ok(await card.isVisible(), '输入后不能在原截止时间自动提交');
+      await card.locator('.choice').last().click();
+      await card.locator('.primary').click();
+      await card.locator('.countdown').filter({ hasText: '自动提交第 1 项' }).waitFor();
       await shot('工具提问');
-      await frame.locator('#autoResult').filter({ hasText: 'ChatGPT 已选 · 详细' }).waitFor({ timeout: 16000 });
+      await frame.locator('#autoResult').filter({ hasText: '已提交第 1 项 · 简短' }).waitFor({ timeout: 16000 });
       assert.equal(await card.count(), 0);
-      console.log('真实工作台超时推荐、改写确认、工具选择题自动选择通过');
+      console.log('真实工作台正文首项、改写确认、输入取消计时及后续工具提问自动提交首项通过');
       return;
     }
     if (diff) {

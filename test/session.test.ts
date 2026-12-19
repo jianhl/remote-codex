@@ -336,7 +336,7 @@ test('无可见前端只允许普通审批一次，要求本人确认、无一�
   equal(s.approvals.length, 0);
 });
 
-test('多题同时超时优先推荐项，其次首项，纯文本和秘密问题跳过，已有答案不会被计时器覆盖', async t => {
+test('最后一个窗口离开时按顺序选首项，跳过纯文本和秘密问题，已有答案不会被覆盖', async t => {
   const { start, session, replies, s } = setup(t);
   await start();
   const question = { id: 'first', header: '格式', question: '选择格式', isSecret: false, isOther: true,
@@ -348,16 +348,69 @@ test('多题同时超时优先推荐项，其次首项，纯文本和秘密问�
   ] }, '1');
   const a = s.approvals[0];
   ok(a.deadline! >= before + 10000 && a.deadline! <= Date.now() + 10000);
-  deepEqual(a.defaultAnswers, ['简短', '详细（推荐）', null, null]);
+  deepEqual(a.defaultAnswers, ['简短', '简短', null, null]);
   session.event('item/commandExecution/requestApproval', cmd, '2');
   await session.act({ type: 'decide', token: s.approvals[1].token, decision: 'decline' });
   session.approvals.presence();
   session.approvals.presence();
   deepEqual(replies, [['2', { decision: 'decline' }], ['1', { answers: {
-    first: { answers: ['简短'] }, recommend: { answers: ['详细（推荐）'] },
+    first: { answers: ['简短'] }, recommend: { answers: ['简短'] },
   } }]]);
   await rejects(session.act({ type: 'answer', token: a.token, answers: null }), /失效/);
   equal(s.approvals.length, 0);
+});
+
+test('只有查看当前会话的工作台才会让选择题等待，别的会话仍能处理普通审批', async t => {
+  const { start, session, s, replies, complete } = setup(t);
+  await start();
+  const client = {};
+  session.attach(client);
+  session.presence(client, { type: 'presence', visible: true, timeoutSeconds: 20, decision: 'decline' });
+  await session.act({ type: 'switch', threadId: null }, client);
+  const questions = [{ id: 'format', question: '格式', header: '', isOther: true, isSecret: false,
+    options: [{ label: '简短', description: '' }, { label: '详细（推荐）', description: '' }] }];
+  session.event('item/tool/requestUserInput', { ...ref, questions }, 'q');
+  deepEqual(replies, [['q', { answers: { format: { answers: ['简短'] } } }]]);
+  equal(s.approvals.length, 0);
+  match(s.autoResult!, /无可见工作台/);
+  session.event('item/commandExecution/requestApproval', cmd, 'cmd');
+  ok(s.approvals[0].deadline);
+  await session.act({ type: 'questionInput', token: s.approvals[0].token });
+  ok(s.approvals[0].deadline, '问题输入不能取消命令审批的倒计时');
+  session.event('item/completed', { ...ref, item: { type: 'agentMessage', id: 'msg', text: '请选择\n\n1. 简短\n2. 详细' } });
+  complete();
+  equal(s.replyCard?.deadline, undefined);
+  deepEqual(s.replyCard?.suggested, ['简短']);
+  await session.act({ type: 'switch', threadId: 't1' }, client);
+  deepEqual(session.snapshot(client).replyCard?.suggested, ['简短']);
+});
+
+test('另一会话不能取消本题计时，输入后等最后一位查看者离开再自动答题', async t => {
+  const { start, session, s, replies } = setup(t);
+  await start();
+  const a = {}, b = {};
+  for (const client of [a, b]) {
+    session.attach(client);
+    session.presence(client, { type: 'presence', visible: true, timeoutSeconds: 1, decision: 'accept' });
+  }
+  const questions = [{ id: 'test', question: '选择', header: '', isOther: false, isSecret: false,
+    options: [{ label: '第一', description: '' }, { label: '第二', description: '' }] }];
+  session.event('item/tool/requestUserInput', { ...ref, questions }, 1);
+  const q = s.approvals[0];
+  const input = { type: 'questionInput', token: q.token } as const;
+  ok(validAction(input));
+  equal(validAction({ type: 'questionInput', token: '' }), false);
+  await session.act({ type: 'switch', threadId: null }, b);
+  await session.act(input, b);
+  ok(q.deadline);
+  await session.act(input, a);
+  equal(q.deadline, undefined);
+  equal(q.editing, true);
+  deepEqual(replies, []);
+  session.detach(a);
+  deepEqual(replies, [[1, { answers: { test: { answers: ['第一'] } } }]]);
+  equal(s.approvals.length, 0);
+  equal(session.snapshot(b).threadId, null);
 });
 
 test('切换设置不会重启倒计时，服务端撤回、轮次结束和手工决定均取消默认回复', async t => {

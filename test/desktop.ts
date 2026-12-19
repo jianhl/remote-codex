@@ -148,20 +148,18 @@ async function main() {
         await f.waitRequest();
         f.setNext('wait');
         f.release(false, undefined, '有两处需要你在账号页面操作，**不用发送密码或令牌**。\n\n'
-          + '1. 本机 SSH 已登录，但目标仓库未找到。请点 [创建 GitHub 空仓库](https://github.com/new)，保留私有设置。\n'
-          + '2. 本机没有微软发布授权。请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，创建或选择发布者。\n\n'
+          + '1. 本机 SSH 已登录 `demo`，但目标仓库未找到。请点 [创建 GitHub 空仓库](https://github.com/new)，保留私有设置。\n'
+          + '2. 本机没有微软发布授权。请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，'
+          + '创建或选择发布者 `remote-codex-lab`。也可在 **Trusted Publishing** 中添加策略。\n\n'
           + '哪一步完成了都可以告诉我，我会继续处理本地工程。');
-        await f.waitRequest();
-        f.setNext('wait');
-        f.release(false, undefined, '{"choices":[2]}');
         await f.waitRequest();
         f.setNext('wait');
         f.ask();
         await f.waitRequest();
-        f.release(false, undefined, '{"choices":[2]}');
+        f.ask();
       };
       await Promise.all([done, runCards()]);
-      assert.equal(f.count, 5);
+      assert.equal(f.count, 4);
       return;
     }
     if (diff) {

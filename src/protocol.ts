@@ -5,6 +5,7 @@ export { version } from '../package.json';
 /** 三处共享的最小数据结构。Webview 只能发业务操作，不能直接构造 App Server RPC。 */
 export type Id = number | string;
 export type Decision = 'accept' | 'decline';
+export type AutoSelectMode = 'first' | 'model';
 export type Access = 'ask' | 'auto' | 'full' | 'readOnly';
 export interface Settings {
   model?: string;
@@ -26,12 +27,14 @@ export interface Presence {
   timeoutSeconds: number;
   decision: Decision;
   autoSelect?: boolean;
+  autoSelectMode?: AutoSelectMode;
 }
 export function validPresence(value: unknown): value is Presence {
   const p = value as Presence;
   return p?.type === 'presence' && typeof p.visible === 'boolean' && Number.isInteger(p.timeoutSeconds)
     && p.timeoutSeconds >= 1 && p.timeoutSeconds <= 3600 && (p.decision === 'accept' || p.decision === 'decline')
-    && (p.autoSelect === undefined || typeof p.autoSelect === 'boolean');
+    && (p.autoSelect === undefined || typeof p.autoSelect === 'boolean')
+    && (p.autoSelectMode === undefined || p.autoSelectMode === 'first' || p.autoSelectMode === 'model');
 }
 export type Action =
   | ({ type: 'send'; threadId: string | null; readOnly?: boolean } & Settings & Submission)
@@ -40,6 +43,7 @@ export type Action =
   | ({ type: 'steer'; threadId: string; turnId: string } & Submission)
   | { type: 'answer'; token: string; answers: string[] | null }
   | { type: 'reply'; token: string; answers: string[] | null }
+  | { type: 'questionInput'; token: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
   | { type: 'decide'; token: string; decision: Decision }
@@ -157,6 +161,8 @@ export interface ReplyCard {
   turnId: string;
   questions: Question[];
   numbered: boolean;
+  autoSelectMode?: AutoSelectMode;
+  editing?: boolean;
   deadline?: number;
   defaultLabel?: string;
   choosing?: boolean;
@@ -165,6 +171,7 @@ export interface ReplyCard {
 }
 export interface Approval {
   autoSelect?: boolean;
+  editing?: boolean;
   deadline?: number;
   defaultLabel?: string;
   defaultAnswers?: (string | null)[];
@@ -205,6 +212,7 @@ export interface State {
   supportsImages?: boolean;
   supportsChangeText?: boolean;
   supportsQuestionCards?: boolean;
+  supportsFirstChoice?: boolean;
   supportsServiceTier?: boolean;
   connections?: number;
   executionHost?: string;
@@ -227,7 +235,8 @@ export interface State {
 
 /** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
 export function needsServiceUpgrade(s: State, mapped = false) {
-  return !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || (mapped && !s.supportsChangeText);
+  return !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
+    || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */
@@ -287,6 +296,7 @@ export function validAction(value: unknown): value is Action {
           typeof a.serviceTier === 'string' && /^[\w.-]{1,64}$/.test(a.serviceTier));
     case 'steer': return typeof a.threadId === 'string' && typeof a.turnId === 'string'
       && validSubmission(a);
+    case 'questionInput': return typeof a.token === 'string' && !!a.token && a.token.length <= 128;
     case 'reply':
     case 'answer': return typeof a.token === 'string' && (a.answers === null ||
       Array.isArray(a.answers) && a.answers.length <= 32 && a.answers.every(x => typeof x === 'string'

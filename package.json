@@ -1,10 +1,18 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "publisher": "remote-codex-lab",
   "icon": "media/icon.png",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jianhl/remote-codex.git"
+  },
+  "homepage": "https://github.com/jianhl/remote-codex#readme",
+  "bugs": {
+    "url": "https://github.com/jianhl/remote-codex/issues"
+  },
   "description": "本地 Windows、WSL 和 SSH 多窗口实时共享 Codex 会话，关窗后继续执行，支持追加指令、回答和审批。",
   "keywords": [
     "codex",
@@ -129,13 +137,24 @@
           "minimum": 1,
           "maximum": 3600,
           "default": 10,
-          "description": "工作台可见时，审批和问题等待人工处理的秒数。没有可见工作台时立即执行默认操作。修改只影响新的请求。"
+          "description": "工作台可见时，审批和问题等待人工处理的秒数。选择题按当前会话判断可见性，输入或改选会取消本题倒计时。没有可见工作台时立即执行默认操作。修改只影响新的请求。"
         },
         "remoteCodex.approvalAutoSelect": {
           "type": "boolean",
           "scope": "machine",
           "default": true,
-          "description": "选择题等待超时后，请当前 Codex 模型从已有选项中选择。会消耗模型用量。关闭后，工具提问按推荐项或首项处理。不会自动填写自由文本或敏感回答。"
+          "description": "超时后自动选择选项。普通回复选中后等待确认，工具提问直接提交。关闭后普通回复仅手动选择，工具提问沿用推荐项或首项。自由文本和敏感问题不会自动填写。"
+        },
+        "remoteCodex.approvalAutoSelectMode": {
+          "type": "string",
+          "scope": "machine",
+          "enum": ["first", "model"],
+          "enumDescriptions": [
+            "按原顺序选择第一个有效选项，不调用模型。",
+            "请当前 Codex 模型选择，会消耗模型用量。"
+          ],
+          "default": "first",
+          "description": "开启自动选择后，指定选择题超时处理方式。不会改变命令、文件和网络审批。"
         },
         "remoteCodex.defaultApproval": {
           "type": "string",
@@ -247,7 +266,7 @@
     "test:wsl": "npm run build && node --import tsx test/remote.ts wsl",
     "test:ssh": "npm run build && node --import tsx test/remote.ts ssh",
     "vscode:prepublish": "npm run check && npm run build",
-    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license",
+    "package": "vsce package --no-dependencies --skip-license",
     "test:official": "npm run build && node --import tsx test/official.ts",
     "test:ui": "npm run build && python3 test/webview.py",
     "test:desktop": "node --import tsx test/desktop.ts",

@@ -66,17 +66,17 @@ async function main() {
     assert.ok(Math.abs(question.deadline! - Date.now() - 10000) < 800);
     assert.equal(states[1].approvals.length, 0);
     await until(() => states[1].running?.some(r => r.id === threadId && r.pending === 'question'), '后台问题入口');
-    await a.send(presence(false));
-    assert.equal(states[0].approvals[0].token, question.token);
     const begin = Date.now();
-    await b.send(presence(false));
-    await until(() => !states[0].turnId, '最后一个面板隐藏立即答复');
+    await a.send(presence(false));
+    await until(() => !states[0].turnId, '另一会话可见时，当前会话最后一个面板隐藏立即答复');
     assert.ok(Date.now() - begin < 4000);
+    assert.match(states[0].autoResult ?? '', /无可见工作台.*已提交第 1 项/);
     assert.deepEqual(f.lastModel, { model: model.id, effort: 'max', tier: 'priority' });
     assert.equal(states[0].tasks.length, 1);
     await assert.rejects(a.send({ type: 'answer', token: question.token, answers: ['详细'] }), /失效/);
-    console.log('第一轮后续真实请求已更换模型、推理强度和速度，最后一个工作台隐藏后立即答复');
+    console.log('另一会话仍可见，当前会话最后一个工作台隐藏后立即答复，后续请求使用新模型、推理强度和速度');
 
+    await b.send(presence(false));
     await a.send(presence(true, 2));
     const auth = { type: 'settings', threadId: second, turnId: states[1].turnId } as const;
     await b.send({ ...auth, access: 'auto' });
@@ -100,9 +100,38 @@ async function main() {
     await until(() => !states[0].turnId, '下一轮结束');
     assert.equal(states[0].access, 'ask');
     assert.deepEqual(f.lastModel, { model: model.id, effort: 'max', tier: 'priority' });
-    // 由本地模型端点返回明确的第二项，不能将首项回退误判为模型选择。
     await a.send(presence(true, 1));
     await b.send({ type: 'switch', threadId });
+    await b.send(presence(true, 1));
+    f.setNext('wait');
+    await a.send({ type: 'send', threadId, text: '等我填写报告格式' });
+    await f.waitRequest();
+    f.ask();
+    const manual = await until(() => states[0].approvals[0], '收到手写问题');
+    await b.send({ type: 'questionInput', token: manual.token });
+    await until(() => states.every(s => s.approvals[0]?.editing && !s.approvals[0].deadline), '全部窗口取消本题超时');
+    await b.send({ type: 'switch', threadId: second });
+    await delay(1150);
+    assert.equal(states[0].approvals[0]?.token, manual.token);
+    await a.send({ type: 'answer', token: manual.token, answers: ['详细'] });
+    await until(() => !states[0].turnId, '另一端手动回答');
+    assert.equal(states[0].autoResult, undefined);
+    await b.send({ type: 'switch', threadId });
+    console.log('一端输入后所有窗口取消倒计时，剩余窗口可在原截止时间后手动回答');
+    const beforeFirst = f.count;
+    f.setNext('wait');
+    await a.send({ type: 'send', threadId, text: '选择输出格式' });
+    await f.waitRequest();
+    f.ask();
+    const first = await until(() => states[0].approvals[0], '等待首项倒计时');
+    await until(() => !states[0].turnId && !states[1].turnId, '自动提交第一项');
+    assert.ok(Date.now() >= first.deadline! - 30);
+    assert.match(states[0].autoResult ?? '', /等待超时.*已提交第 1 项.*简短/);
+    assert.equal(f.count, beforeFirst + 2, '首项模式不能创建额外的模型选择请求');
+    console.log('工具提问超时提交首项，原任务继续，没有额外的模型选择请求');
+
+    // 显式启用模型选择，验证仍可选择第二项。
+    await a.send({ ...presence(true, 1), autoSelectMode: 'model' });
     const beforeAsk = f.count;
     f.setNext('wait');
     await a.send({ type: 'send', threadId, text: '请询问报告的格式' });
@@ -121,17 +150,16 @@ async function main() {
     assert.equal(states[0].tasks.some(t => t.entries.some(e => e.text.includes('"choices"'))), false);
     console.log('真实提问超时后使用同一模型选择第二项，自动继续任务，临时推理未进入会话');
 
+    await a.send(presence(true, 1));
     f.setNext('wait');
     await a.send({ type: 'send', threadId, text: '账号操作有哪些步骤' });
     await f.waitRequest();
-    f.setNext('wait');
+    const count = f.count;
     f.release(false, undefined, '需要你在账号页面操作。\n\n1. 请点 [创建 GitHub 空仓库](https://github.com/new)，保留私有设置。\n'
       + '2. 请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，选择发布者。\n\n哪一步完成了都可以告诉我。');
-    await f.waitRequest();
-    const count = f.count;
-    f.release(false, undefined, '{"choices":[2]}');
-    const card = await until(() => states[0].replyCard?.suggested && states[0].replyCard, '普通消息推荐');
-    assert.deepEqual(card.suggested, ['登录 Marketplace 管理页']);
+    const card = await until(() => states[0].replyCard?.suggested && states[0].replyCard, '普通消息超时自动选择');
+    assert.deepEqual(card.suggested, ['创建 GitHub 空仓库']);
+    await until(() => states[1].replyCard?.suggested?.[0] === card.suggested![0], '两端均选第一项');
     assert.equal(states[0].turnId, null);
     await delay(250);
     assert.equal(f.count, count, '等待确认期间不能自动开始下一轮');
@@ -141,7 +169,7 @@ async function main() {
     await until(() => !states[0].turnId && !states[0].replyCard, '普通回复已确认');
     assert.equal(f.count, count + 1);
     assert.equal(states[0].tasks.at(-1)?.entries[0].text, '先做本地测试');
-    console.log('普通回复超时仅推荐，两个窗口同时确认只提交一次，手写内容优先');
+    console.log('普通回复超时选中第一项并等待确认，两个窗口同时确认只提交一次，手写内容优先');
     // 在真正的工作目录里查找并选入文件，验证沙箱、计划模式、图像和持续目标都由 CLI 接收。
     writeFileSync(join(f.cwd, '菜单检查.txt'), '测试文件');
     writeFileSync(join(f.cwd, '示例.png'), readFileSync(join(__dirname, 'fixtures/示例.png')));

@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { AppServer } from './rpc';
 import { Session } from './session';
-import { message, validAction, validPresence, validQuery, type Packet, type Presence } from './protocol';
+import { message, validAction, validPresence, validQuery, type Packet } from './protocol';
 import { pipeToken, projectPaths } from './paths';
 
 // Linux 只有持有 flock 的进程可清理旧套接字。Windows 由命名管道的监听权决定唯一启动者。
@@ -12,8 +12,6 @@ if (!windows) process.umask(0o077);
 const [, , executable, folder] = process.argv;
 const paths = projectPaths(folder, undefined, process.argv[4] === 'official');
 const clients = new Set<Socket>();
-// 套接字连接可能来自停服命令、测试宿主或隐藏的标签页。只有可见的工作台会获得人工处理时间。
-const visible = new Map<Socket, Presence>();
 let closing = false;
 let timer: NodeJS.Timeout | undefined;
 // 纯输出增量只需投递给查看对应线程的连接，审批、轮次和连接状态变化仍广播到整个工程。
@@ -53,7 +51,6 @@ const server = createServer(client => {
   client.on('close', () => {
     if (!clients.delete(client) || closing) return;
     session.detach(client);
-    if (visible.delete(client)) session.approvals.presence([...visible.values()].at(-1));
     if (clients.size) broadcast();
   });
   const join = () => {
@@ -81,14 +78,12 @@ const server = createServer(client => {
     if (!Number.isSafeInteger(packet?.id)) return client.destroy();
     const { id, action } = packet;
     if (validPresence(action) && !closing) {
-      visible.delete(client);
-      if (action.visible) visible.set(client, action);
-      session.approvals.presence([...visible.values()].at(-1) ?? action);
+      session.presence(client, action);
       send(client, { type: 'ack', id });
       return;
     }
     // 人工回复与截止时间竞争，不能让另一个窗口的历史加载或模型更新耗尽处理时间。
-    if (!closing && validAction(action) && (action.type === 'answer' || action.type === 'decide')) {
+    if (!closing && validAction(action) && (action.type === 'answer' || action.type === 'decide' || action.type === 'questionInput')) {
       void session.act(action, client).then(() => {
         broadcast();
         send(client, { type: 'ack', id });

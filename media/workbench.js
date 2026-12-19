@@ -129,6 +129,7 @@ function controls(changedProject = false) {
   const canSteer = busy && state.supportsSteer;
   additions.update(state, changedProject, disabled);
   const content = !!input.value.trim() || additions.ready();
+  if ((input.value || content) && !disabled && !document.hidden) cancelQuestionTimeouts();
   const stop = busy && (!canSteer || !content);
   $('send').disabled = disabled || !content || stop;
   $('send').hidden = stop;
@@ -189,6 +190,13 @@ function submit() {
   if (state.turnId) send({ type: 'steer', ...submission, threadId: state.threadId, turnId: state.turnId });
   else send({ type: 'send', ...submission, threadId: state.threadId, ...selections() });
 }
+function cancelQuestionTimeouts() {
+  for (const form of $('approvals').querySelectorAll('.question')) form.cancelTimeout();
+}
+input.oncompositionstart = cancelQuestionTimeouts;
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !input.disabled && (input.value || additions.ready())) cancelQuestionTimeouts();
+});
 input.oninput = () => {
   input.style.height = 'auto';
   input.style.height = Math.min(200, input.scrollHeight) + 'px';
@@ -464,6 +472,8 @@ function renderTasks(follow = nearLatest()) {
   const timeline = $('timeline');
   const scroll = $('scroll');
   const previousTop = scroll.scrollTop;
+  const focused = timeline.contains(document.activeElement) ? document.activeElement : null;
+  let replyList;
   const expanded = new Set(lastThread === state?.threadId
     ? [...timeline.querySelectorAll('details[open]')].map(x => x.dataset.key) : []);
   lastThread = state?.threadId;
@@ -505,7 +515,11 @@ function renderTasks(follow = nearLatest()) {
         }
         initial = false;
       }
-      else if (e.kind === 'assistant' && e.phase !== 'commentary') final.push(node);
+      else if (e.kind === 'assistant' && e.phase !== 'commentary') {
+        if (state.replyCard?.numbered && task.id === state.replyCard.turnId && e === task.entries.at(-1))
+          replyList = node.querySelector('.markdown > :is(ol, ul)');
+        final.push(node);
+      }
       else process.append(node);
     }
     if (process.childElementCount > 1) {
@@ -524,6 +538,8 @@ function renderTasks(follow = nearLatest()) {
       element('span', task.entries.find(e => e.kind === 'user')?.text.slice(0, 90) || '任务进行中'));
     $('tasks').prepend(row);
   }
+  $('approvals').firstElementChild?.bindReplyList?.(replyList);
+  if (focused?.isConnected) focused.focus({ preventScroll: true });
   pictures.collect();
   scroll.scrollTop = follow ? scroll.scrollHeight : previousTop;
 }
@@ -561,7 +577,8 @@ function renderApprovals() {
     const old = saved.get(a.token);
     if (old) { old.updateQuestion?.(a); wrap.append(old); continue; }
     if (a.questions) {
-      wrap.append(questionForm(a, { ordinary: a === state.replyCard, element, button, tool, icon, countdown, send, error: text => {
+      wrap.append(questionForm(a, { ordinary: a === state.replyCard, canCancel: state.supportsFirstChoice,
+        element, button, tool, icon, countdown, send, error: text => {
         failure = text;
         controls();
       } }));

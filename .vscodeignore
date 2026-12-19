@@ -1,6 +1,7 @@
 **/*
 !package.json
 !README.md
+!CHANGELOG.md
 !dist/extension.cjs
 !dist/agent.cjs
 !dist/bridge.cjs

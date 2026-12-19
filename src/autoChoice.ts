@@ -1,6 +1,11 @@
 import type { Id, Question, State } from './protocol';
 import type { Params, Rpc, WireTurn } from './rpc';
 
+/** 只检查标签是否为空。提交时必须保留 App Server 提供的原始值。 */
+export function firstOption(q: Question) {
+  return q.isSecret ? null : q.options?.find(o => o.label?.trim())?.label ?? null;
+}
+
 interface Selection {
   text?: string;
   complete: (turn?: WireTurn) => void;

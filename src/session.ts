@@ -7,7 +7,7 @@ import { Additions, files } from './additions';
 import { accessFrom, applySettings, modelOptions, selection, startOptions, turnOptions, updateSettings } from './settings';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { message, validAccess, version, type Access, type Action, type Answer, type Entry, type Id, type Project, type Query,
-  type Settings, type State, type Task } from './protocol';
+  type Presence, type Settings, type State, type Task } from './protocol';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, submittedAt } from './history';
 import { readUsage, type Usage } from './usage';
@@ -84,6 +84,7 @@ export class Session {
   private active: State;
   get state() { return this.active; }
   private readonly views = new Map<object, State>();
+  private readonly visible = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
   private readonly access = new Map<string, Access>();
   readonly approvals: Approvals;
@@ -116,17 +117,37 @@ export class Session {
     return { cwd, pid: process.pid, agentVersion: version, codexPid, shared: this.shared, executionHost: process.env.WSL_DISTRO_NAME || hostname(),
       history, ready: true, threadId: null, turnId: null,
       supportsUsage: true, supportsSubmissionTime: true, supportsSteer: true, supportsSettings: true, supportsAdd: true,
-      supportsImages: true, supportsChangeText: true, supportsQuestionCards: true, supportsServiceTier: true,
+      supportsImages: true, supportsChangeText: true, supportsQuestionCards: true, supportsFirstChoice: true, supportsServiceTier: true,
       access: 'full', model: '', tasks: [], approvals: [], notice: '' };
   }
 
   attach(client: object) { this.views.set(client, this.active); }
+
+  presence(client: object, settings: Presence) {
+    this.visible.delete(client);
+    if (settings.visible && this.views.has(client)) this.visible.set(client, settings);
+    this.refreshPresence(settings);
+  }
+
+  // 只有正在显示该会话的工作台才能答题。切换、隐藏和断开都可能令一个会话无人查看。
+  private refreshPresence(last?: Presence) {
+    const viewers = new Map<State, Presence>();
+    for (const [client, settings] of this.visible) {
+      const s = this.views.get(client);
+      if (s) viewers.set(s, settings);
+      last = settings;
+    }
+    this.approvals.presence(last, viewers);
+    for (const s of this.threads.values()) if (!viewers.has(s)) this.replies.unattended(s);
+  }
+
   watching(client: object, threads: Set<string>) {
     const id = this.views.get(client)?.threadId;
     return !!id && threads.has(id);
   }
   detach(client: object) {
     this.views.delete(client);
+    if (this.visible.delete(client)) this.refreshPresence();
     this.prune();
   }
 
@@ -338,6 +359,12 @@ export class Session {
   async act(action: Action, client?: object) {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
+    if (action.type === 'questionInput') {
+      if (client && !this.visible.has(client)) return;
+      if (s.replyCard?.token === action.token) this.replies.edit(s, action.token);
+      else this.approvals.edit(s, action.token);
+      return;
+    }
     if (action.type === 'answer' || action.type === 'decide') return this.approvals.act(s, action);
     if (action.type === 'reply') {
       const text = this.replies.response(s, action.token, action.answers);
@@ -356,6 +383,7 @@ export class Session {
       if (id && !cached) await this.resume(id, next);
       if (client && this.views.has(client)) this.views.set(client, next);
       this.active = next;
+      if (client && this.visible.has(client)) this.refreshPresence();
       this.save(next);
       this.prune();
       return;
@@ -492,7 +520,7 @@ export class Session {
         if (!this.deferred.has(s)) s.settingsNote = undefined;
       }
       this.approvals.withdraw(s, turn.id);
-      if (turn.status === 'completed' && task === s.tasks.at(-1)) this.replies.show(s, this.approvals.suggestionDelay);
+      if (turn.status === 'completed' && task === s.tasks.at(-1)) this.replies.show(s, this.approvals.replyTimeout(s));
       this.prune();
     }
     this.trim(s.tasks);

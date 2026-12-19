@@ -64,10 +64,50 @@ test('模型选择只接受题目中存在的序号，秘密和自由文本不�
   equal(requests.at(-1)?.method, 'thread/unsubscribe');
 });
 
+test('超时按原顺序提交各题首项，忽略推荐标记、空标签、敏感题与手写题，不调用模型', async () => {
+  const { s, results, requests, approvals } = setup();
+  const presence = { type: 'presence', visible: true, timeoutSeconds: 0.01, decision: 'accept' } as const;
+  approvals.presence(presence);
+  const questions = [
+    { ...question, options: [{ label: '简短 ', description: '' }, { label: '详细（推荐）', description: '' }] },
+    { ...question, id: 'empty', options: [{ label: ' ', description: '' }, { label: '英文', description: '' }] },
+    { ...question, id: 'secret', isSecret: true }, { ...question, id: 'text', options: null },
+  ];
+  approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions }, 4);
+  const card = s.approvals[0];
+  equal(card.autoSelect, true);
+  match(card.defaultLabel!, /自动提交第 1 项/);
+  deepEqual(results, []);
+  approvals.presence({ ...presence, autoSelectMode: 'model' });
+  await delay(30);
+  deepEqual(results, [{ id: 4, response: { answers: {
+    format: { answers: ['简短 '] }, empty: { answers: ['英文'] },
+  } } }]);
+  equal(requests.length, 0);
+  equal(s.approvals.length, 0);
+  match(s.autoResult!, /等待超时.*已提交第 1 项.*跳过其余/);
+  throws(() => approvals.act(s, { token: card.token, type: 'answer', answers: null }), /已处理/);
+});
+
+test('工具问题在超时前人工选择、跳过或撤回时取消自动提交', async () => {
+  const { s, results, requests, approvals } = setup();
+  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.005, decision: 'decline' });
+  for (const id of [1, 2, 3]) {
+    approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, id);
+    if (id === 3) approvals.withdraw(s, undefined, id);
+    else approvals.act(s, { token: s.approvals[0].token, type: 'answer', answers: id === 1 ? ['长'] : null });
+  }
+  await delay(20);
+  deepEqual(results, [{ id: 1, response: { answers: { format: { answers: ['长'] } } } },
+    { id: 2, response: { answers: {} } }]);
+  equal(requests.length, 0);
+  equal(s.autoResult, undefined);
+});
+
 test('求推荐期间手动答复或撤回只会取消临时线程，迟到的推荐无效', async () => {
   for (const withdraw of [false, true]) {
     const { s, results, approvals, complete, requests } = setup();
-    approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.001, decision: 'accept' });
+    approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
     approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, 12);
     const card = s.approvals[0];
     await delay(15);
@@ -86,9 +126,12 @@ test('求推荐期间手动答复或撤回只会取消临时线程，迟到的�
 test('模型不可用时明确标明回退，关闭自动选择不创建模型请求', async () => {
   const presence = { type: 'presence', visible: true, timeoutSeconds: 1, decision: 'accept' } as const;
   equal(validPresence({ ...presence, autoSelect: 'yes' }), false);
+  equal(validPresence({ ...presence, autoSelectMode: 'bad' }), false);
+  equal(validPresence({ ...presence, autoSelectMode: 'first' }), true);
   for (const autoSelect of [true, false]) {
     const { s, approvals, requests, results, complete } = setup();
-    approvals.presence({ ...presence, autoSelect, timeoutSeconds: 0.001 });
+    approvals.presence({ ...presence, autoSelect, autoSelectMode: 'model', timeoutSeconds: 0.001 });
+    if (!autoSelect) equal(approvals.replyTimeout(s), undefined);
     approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, 3);
     await delay(15);
     if (autoSelect) { complete([5]); await delay(0); match(s.autoResult!, /模型不可用/); }
@@ -111,10 +154,70 @@ test('普通回复只在确认后转为新消息，关闭和查看历史不会�
   equal(validAction({ type: 'reply', token, answers: [123] }), false);
   replies.response(s, token, null);
   throws(() => replies.response(s, token, ['迟到消息']), /已处理/);
-  replies.show(s, 10);
+  replies.show(s, { delay: 10, mode: 'model' });
   replies.clear(s);
   await delay(20);
   equal(requests.length, 0);
+});
+
+test('普通列表到时只选中第一项，保留同一令牌和确认机会，不发新消息', async () => {
+  const { s, model, requests, approvals } = setup();
+  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.005, decision: 'accept' });
+  const replies = new Replies(model, () => {});
+  s.turnId = null;
+  s.tasks[0].status = 'completed';
+  s.tasks[0].entries.push({ id: 'text', kind: 'assistant', text: message });
+  replies.show(s, approvals.replyTimeout(s));
+  const card = s.replyCard!;
+  ok(card.deadline);
+  equal(card.suggested, undefined);
+  await delay(20);
+  equal(card.deadline, undefined);
+  deepEqual(card.suggested, ['创建 GitHub 空仓库']);
+  equal(requests.length, 0);
+  equal(s.turnId, null);
+  replies.show(s, approvals.replyTimeout(s));
+  equal(s.replyCard, card);
+  equal(replies.response(s, card.token, ['登录 Marketplace 管理页']), '请先处理上面第 2 项。');
+});
+
+test('普通选择题输入后关闭超时，最后一个窗口离开则立即选中第一项，历史不受影响', async () => {
+  const { s, model, requests } = setup();
+  const replies = new Replies(model, () => {});
+  s.turnId = null;
+  s.tasks[0].status = 'completed';
+  s.tasks[0].entries.push({ id: 'text', kind: 'assistant', text: message });
+  replies.show(s, { delay: 5, mode: 'first' });
+  const card = s.replyCard!;
+  replies.edit(s, card.token);
+  replies.show(s, { delay: 5, mode: 'first' });
+  await delay(20);
+  equal(card.deadline, undefined);
+  equal(card.suggested, undefined);
+  replies.unattended(s);
+  deepEqual(card.suggested, ['创建 GitHub 空仓库']);
+  equal(requests.length, 0);
+  replies.clear(s);
+  replies.show(s);
+  replies.unattended(s);
+  equal(s.replyCard?.suggested, undefined);
+});
+
+test('已经开始的模型选择也会被输入打断，未提交文字不会送给模型', async () => {
+  const { s, approvals, complete, results } = setup();
+  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
+  approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, 1);
+  const q = s.approvals[0];
+  await delay(15);
+  ok(q.choosing);
+  approvals.edit(s, q.token);
+  await delay(0);
+  equal(complete([2]), false);
+  equal(q.choosing, false);
+  equal(q.deadline, undefined);
+  deepEqual(results, []);
+  approvals.act(s, { type: 'answer', token: q.token, answers: ['自定'] });
+  deepEqual(results, [{ id: 1, response: { answers: { format: { answers: ['自定'] } } } }]);
 });
 
 test('变更汇总跟踪改名、排除未完成项，缺失文件仍按已有编辑计数', () => {

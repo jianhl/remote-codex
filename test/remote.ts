@@ -100,7 +100,7 @@ async function main() {
       const done = await waitState(s => !s.turnId);
       assert.ok(Date.now() - before < 9000, '离线时不应等待 10 秒');
       assert.equal(done.approvals.length, 0);
-      assert.match(done.autoResult ?? '', question ? /提交默认选项/ : /允许本次/);
+      assert.match(done.autoResult ?? '', question ? /已提交第 1 项.*简短/ : /允许本次/);
       if (!question) assert.equal(readFileSync(marker, 'utf8'), 'remote-codex-approved');
     }
     console.log(mode + ' 无可见窗口的普通审批、选择题立即完成，实际文件内容正确');

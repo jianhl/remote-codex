@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import MarkdownIt from 'markdown-it';
-import type { AutoChoice } from './autoChoice';
-import type { Entry, Question, ReplyCard, State } from './protocol';
+import { firstOption, type AutoChoice } from './autoChoice';
+import type { AutoSelectMode, Entry, Question, ReplyCard, State } from './protocol';
 
 const md = new MarkdownIt();
 const asks = /请(?:直接)?选(?:择)?|你(?:想|要|希望|倾向|更喜欢|会选).{0,36}[？?]|选哪|哪(?:一)?(?:个|项|种|步|条|边|套|部分).{0,36}(?:[？?]|告诉我|回复|优先|开始|继续)|告诉我.{0,28}哪|回复.{0,12}(?:序号|编号|数字)|\b(?:please (?:pick|choose|select)|which (?:one|option|step)|what would you prefer)\b/i;
@@ -42,23 +42,52 @@ export function replyOptions(entry: Entry): Pick<ReplyCard, 'questions' | 'numbe
   return { questions: [question], numbered: true };
 }
 
-/** 一条已结束的普通消息没有待回复的 RPC。模型只负责选中，只有用户确认才开始下一轮。 */
+/** 一条已结束的普通消息没有待回复的 RPC。超时只选中选项，用户确认后才开始下一轮。 */
 export class Replies {
   private readonly jobs = new WeakMap<State, { timer: NodeJS.Timeout; controller: AbortController }>();
 
   constructor(private readonly model: AutoChoice, private readonly changed: () => void) {}
 
-  clear(s: State) {
+  private cancel(s: State) {
     const job = this.jobs.get(s);
     if (job) {
       clearTimeout(job.timer);
       job.controller.abort();
       this.jobs.delete(s);
     }
+  }
+
+  clear(s: State) {
+    this.cancel(s);
     s.replyCard = undefined;
   }
 
-  show(s: State, delay?: number) {
+  edit(s: State, token: string) {
+    const card = s.replyCard;
+    if (card?.token !== token || !this.jobs.has(s)) return;
+    this.cancel(s);
+    card.deadline = undefined;
+    card.choosing = false;
+    card.editing = true;
+  }
+
+  private selectFirst(s: State, card: ReplyCard) {
+    this.cancel(s);
+    card.deadline = undefined;
+    card.choosing = false;
+    card.editing = false;
+    card.autoSelectMode = 'first';
+    card.suggested = card.questions.map(firstOption);
+    card.note = card.questions.length === 1 ? '已选中第 1 项，确认后发送' : '已选中各选择题的首项，确认后发送';
+    this.changed();
+  }
+
+  unattended(s: State) {
+    const card = s.replyCard;
+    if (card && (this.jobs.has(s) || card.editing)) this.selectFirst(s, card);
+  }
+
+  show(s: State, timeout?: { delay: number; mode: AutoSelectMode }) {
     const task = s.tasks.at(-1);
     if (s.turnId || task?.status !== 'completed' || s.replyCard?.turnId === task.id) return;
     this.clear(s);
@@ -67,23 +96,27 @@ export class Replies {
     if (!data) return;
     const card: ReplyCard = { ...data, token: randomUUID(), turnId: task.id };
     s.replyCard = card;
-    // 恢复历史只能手工回复，不因查看旧消息消耗模型用量。
-    if (!delay || !card.questions.some(q => q.options?.length)) return;
-    card.deadline = Date.now() + delay;
-    card.defaultLabel = '由 ChatGPT 推荐，确认后发送';
+    // 查看历史不启动倒计时。新问题沿用本次显示时的设置。
+    if (!timeout || !card.questions.some(firstOption)) return;
+    if (!timeout.delay) return this.selectFirst(s, card);
+    card.autoSelectMode = timeout.mode;
+    card.deadline = Date.now() + timeout.delay;
+    card.defaultLabel = timeout.mode === 'first' ? '自动选中第 1 项' : '由 ChatGPT 推荐，确认后发送';
     const controller = new AbortController();
     const timer = setTimeout(async () => {
+      if (s.replyCard !== card) return;
       card.deadline = undefined;
+      if (timeout.mode === 'first') return this.selectFirst(s, card);
       card.choosing = true;
       this.changed();
       const choices = await this.model.choose(s, card.questions, controller.signal, 'suggest').catch(() => undefined);
-      if (s.replyCard !== card) return;
+      if (s.replyCard !== card || controller.signal.aborted) return;
       this.jobs.delete(s);
       card.choosing = false;
       card.suggested = choices;
       card.note = choices?.some(Boolean) ? 'ChatGPT 已推荐，确认后发送' : '请自行选择或输入回答';
       this.changed();
-    }, delay);
+    }, timeout.delay);
     timer.unref();
     this.jobs.set(s, { timer, controller });
   }

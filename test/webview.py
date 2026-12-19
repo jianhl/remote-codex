@@ -526,7 +526,8 @@ def running_chat(page, send, measure, widths):
     prompt = page.locator('#prompt')
     page.emulate_media(color_scheme='dark')
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsSteer': True, 'supportsServiceTier': True, 'access': 'full', 'running': []}
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True,
+             'supportsSteer': True, 'supportsServiceTier': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': fresh})
     measure(520, 650)
     expect(mode).to_have_text('完全访问')
@@ -608,15 +609,18 @@ def running_chat(page, send, measure, widths):
     assert last() == {'type': 'switch', 'threadId': 'b'}
     live['approvals'] = [{'token': 'q', 'turnId': 'v1', 'questions': [{'question': '选择输出格式',
                           'options': [{'label': '简要'}, {'label': '详细（推荐）'}]}],
-                          'defaultAnswers': ['详细（推荐）'], 'defaultLabel': '提交默认选项', 'deadline': now+10000}]
+                          'autoSelect': True, 'defaultAnswers': ['简要'], 'defaultLabel': '自动提交第 1 项', 'deadline': now+10000}]
+    send({**SNAPSHOT, 'state': live})
+    expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
+    expect(page.locator('.question .countdown')).to_contain_text('自动提交第 1 项')
+    page.locator('.choice').first.press("ArrowDown")
+    assert last() == {'type': 'questionInput', 'token': 'q'}
     send({**SNAPSHOT, 'state': live})
     expect(page.locator('.choice').last).to_have_attribute('aria-checked', 'true')
-    page.locator('.choice').last.press("ArrowUp")
-    send({**SNAPSHOT, 'state': live})
-    expect(page.locator('.choice').first).to_have_attribute('aria-checked', 'true')
     page.locator('.question textarea').fill('我需要一份摘要和两个例子')
-    send({**SNAPSHOT, 'state': {**live, 'approvals': [{**live['approvals'][0], 'deadline': None, 'choosing': True}]}})
-    expect(page.locator('.question .countdown')).to_contain_text('ChatGPT 正在选择')
+    send({**SNAPSHOT, 'state': {**live, 'approvals': [{**live['approvals'][0], 'deadline': None, 'editing': True}]}})
+    expect(page.locator('.question .countdown')).to_contain_text('已取消倒计时')
+    assert page.evaluate('packets.filter(p=>p.type==="questionInput" && p.token==="q").length') == 1
     expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
     page.locator('.question textarea').press('Enter')
     assert last() == {'type': 'answer', 'token': 'q', 'answers': ['我需要一份摘要和两个例子']}
@@ -624,43 +628,80 @@ def running_chat(page, send, measure, widths):
         {'kind': 'user', 'id': 'first', 'text': '准备发布扩展'},
         {'kind': 'assistant', 'id': 'second', 'text':
             '有两处需要你在账号页面操作，**不用发送密码或令牌**。\n\n'
-            '1. 请点 [创建 GitHub 空仓库](https://github.com/new)，保留预填的私有设置。\n'
-            '2. 请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，创建或选择发布者。\n\n'
+            '1. 本机 SSH 已登录 `demo`，但没有建仓权限，目标仓库也未找到。请点 [创建 GitHub 空仓库](https://github.com/new)，'
+            '保留预填的私有设置或自行改为公开，先别勾选 README、许可和 .gitignore。已有其他仓库可直接发地址。\n'
+            '2. 本机没有微软发布授权。请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，'
+            '创建或选择发布者 `remote-codex-lab`。若想让我直接发布，请在 **Trusted Publishing** 中添加策略，'
+            'Owner 填 `demo`，Repository 填 `remote-codex`，Workflow 填 `publish.yml`，Environment 留空。'
+            '也可以稍后从该页面上传我打好的 VSIX。\n\n'
             '哪一步完成了都可以告诉我，我会继续处理本地工程。'}]}
     card = {'token': 'reply', 'turnId': 'v1', 'numbered': True, 'questions': [
         {'question': '接下来先处理哪一项？', 'isOther': True,
          'options': [{'label': '创建 GitHub 空仓库', 'description': '保留预填的私有设置。'},
                      {'label': '登录 Marketplace 管理页', 'description': '创建或选择发布者。'}]}],
-        'deadline': int(time.time()*1000) + 10000, 'defaultLabel': '由 ChatGPT 推荐，确认后发送'}
+        'deadline': int(time.time()*1000) + 10000, 'autoSelectMode': 'first', 'defaultLabel': '自动选中第 1 项'}
     def show_card(c):
         send({**SNAPSHOT, 'state': {**fresh, 'tasks': [task], 'threadId': 'a', 'replyCard': c}})
     show_card(card)
-    prompt.fill("主输入框的独立草稿")
-    expect(page.locator('.question .countdown')).to_contain_text('由 ChatGPT 推荐')
+    expect(page.locator('.question .countdown')).to_contain_text('自动选中第 1 项')
+    choices = page.locator('#timeline .reply-options .choice')
+    expect(choices).to_have_count(2)
+    expect(page.locator('#approvals .choice')).to_have_count(0)
+    expect(page.locator('.question-body')).to_be_hidden()
+    expect(page.locator('.reply-options strong')).to_have_text('Trusted Publishing')
+    expect(page.locator('.reply-options code')).to_have_count(5)
+    link = page.locator('.reply-options a').first
+    expect(link).to_have_attribute('href', 'https://github.com/new')
+    link.evaluate("a=>a.addEventListener('click',event=>event.preventDefault(),{once:true})")
+    link.click()
+    expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
+    expect(page.locator('.question .primary')).to_be_disabled()
     for w in widths:
         measure(w, 770, ',.question,.question-body,.choice,.choice-list,.question textarea,.question-footer')
-    measure(410, 840)
+    measure(840, 610)
+    page.mouse.move(1, 1)
+    if os.getenv('RC_UI_SHOTS'):
+        page.locator('#timeline .assistant').screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], '正文选项.png'))
     before = page.evaluate('packets.filter(p=>p.type==="reply" || p.type==="send").length')
-    suggestion = {**card, 'deadline': None, 'suggested': ['登录 Marketplace 管理页'], 'note': 'ChatGPT 已推荐，确认后发送'}
+    suggestion = {**card, 'deadline': None, 'suggested': ['创建 GitHub 空仓库'], 'note': '已选中第 1 项，确认后发送'}
     show_card(suggestion)
-    expect(page.locator('.choice').last).to_have_attribute('aria-checked', 'true')
+    expect(choices.first).to_have_attribute('aria-checked', 'true')
+    expect(page.locator('.question .primary')).to_be_enabled()
     if os.getenv('RC_UI_SHOTS'):
         page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], 'reply.png'))
+        measure(350, 840)
+        page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], '窄屏.png'))
     assert page.evaluate('packets.filter(p=>p.type==="reply" || p.type==="send").length') == before
-    page.locator('.choice').first.click()
+    page.locator('.reply-options strong').click()
     show_card(suggestion)
-    expect(page.locator('.choice').first).to_have_attribute('aria-checked', 'true')
+    expect(choices.last).to_have_attribute('aria-checked', 'true')
+    choices.last.press('ArrowUp')
+    show_card(suggestion)
+    expect(choices.first).to_be_focused()
     page.locator('.question .primary').click()
     assert last() == {'type': 'reply', 'token': 'reply', 'answers': ['创建 GitHub 空仓库']}
     show_card({**card, 'token': 'manual'})
     page.locator('.question textarea').fill('先处理本地工程')
+    assert last() == {'type': 'questionInput', 'token': 'manual'}
     show_card({**suggestion, 'token': 'manual'})
     expect(page.locator('.question textarea')).to_have_value('先处理本地工程')
     expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
-    expect(prompt).to_have_value('主输入框的独立草稿')
     page.locator('.question .primary').click()
     assert last() == {'type': 'reply', 'token': 'manual', 'answers': ['先处理本地工程']}
-    print('可点击选项、手动输入、推荐待确认、草稿保留和多题切换通过。')
+    show_card({**card, 'token': 'draft'})
+    prompt.fill('主输入框的独立草稿')
+    assert last() == {'type': 'questionInput', 'token': 'draft'}
+    show_card({**card, 'token': 'draft'})
+    expect(page.locator('.question .countdown')).to_contain_text('已取消倒计时')
+    expect(prompt).to_have_value('主输入框的独立草稿')
+    show_card({**card, 'token': 'existing-draft'})
+    assert last() == {'type': 'questionInput', 'token': 'existing-draft'}
+    page.locator('.question-skip').click()
+    assert last() == {'type': 'reply', 'token': 'existing-draft', 'answers': None}
+    show_card(None)
+    expect(choices).to_have_count(0)
+    expect(page.locator('#timeline .markdown ol > li')).to_have_count(2)
+    print('正文选择、独立链接、超时首项、改选、输入关闭计时、跳过及草稿保留通过。')
     page.locator('#new').click()
     assert last() == {'type': 'switch', 'threadId': None}
     send({**SNAPSHOT, 'state': {**fresh, 'running': live['running']}})
@@ -720,7 +761,8 @@ def running_chat(page, send, measure, widths):
 def add_menu(page, send, measure, widths):
     # 与截图相同的示例目录仅用于离线视觉测试；扩展代码读真实执行账号。
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsSteer': True, 'access': 'full', 'running': []}
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True,
+             'supportsSteer': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': fresh, 'projectKey': 'add'})
     latest = lambda key: page.evaluate("key=>packets.filter(p=>p.type===key).at(-1)?.requestId", key)
     last = lambda: page.evaluate("packets.at(-1)")

@@ -14,6 +14,8 @@ npm run package
 
 在发布者管理页选择 **New extension → Visual Studio Code**，上传根目录生成的 `remote-codex-<版本>.vsix`。更新已有扩展时，在对应扩展的菜单中选择 **Update**。上传后等待 Marketplace 校验完成，再在 VS Code 中搜索 `@id:remote-codex-lab.remote-codex`，核对版本。
 
+手动发布时，用纯版本号标记对应的源码，例如 `0.1.11`。以 `v` 开头的版本标签会触发下面的自动发布工作流，同一版本请只发布一次。
+
 ## 通过 GitHub Actions 发布
 
 在发布者的 **Trusted Publishing** 页面创建策略。填写实际 GitHub 仓库所有者、仓库名称和工作流文件名 `publish.yml`，Environment 留空。私有仓库请在策略创建后 48 小时内让工作流完成首次令牌交换。此流程使用 OIDC，无需保存个人访问令牌。详见[微软发布指南](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)。

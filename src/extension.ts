@@ -101,11 +101,13 @@ class Workbench {
     const seconds = config.get<number>('approvalTimeoutSeconds');
     const timeoutSeconds = Number.isInteger(seconds) && seconds! >= 1 && seconds! <= 3600 ? seconds! : 10;
     const decision = config.get('defaultApproval') === 'decline' ? 'decline' : 'accept';
-    const autoSelect = config.get('approvalAutoSelect', true);
-    const key = JSON.stringify([visible, timeoutSeconds, decision, autoSelect]);
+    const autoSelectMode = config.get('approvalAutoSelectMode') === 'model' ? 'model' : 'first';
+    // 有任务运行时旧服务暂不能升级，避免首项模式在旧服务上意外请求模型。
+    const autoSelect = config.get('approvalAutoSelect', true) && (autoSelectMode === 'model' || !!this.state.supportsFirstChoice);
+    const key = JSON.stringify([visible, timeoutSeconds, decision, autoSelect, autoSelectMode]);
     if (this.lastPresence === key) return;
     this.lastPresence = key;
-    void client.send({ type: 'presence', visible, timeoutSeconds, decision, autoSelect }).catch(() => {
+    void client.send({ type: 'presence', visible, timeoutSeconds, decision, autoSelect, autoSelectMode }).catch(() => {
       if (client === this.client) this.lastPresence = '';
     });
   }
