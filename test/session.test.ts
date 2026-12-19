@@ -1,0 +1,470 @@
+import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { projectPaths } from '../src/paths';
+import { validAction, type Id } from '../src/protocol';
+import type { Rpc } from '../src/rpc';
+import { Session } from '../src/session';
+
+function setup(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'test-project-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const index = join(dir, 'index');
+  const calls: [string, object][] = [];
+  const replies: [Id, object][] = [];
+  const thread = { id: 't1', cwd: dir };
+  const result = { thread, model: 'test' };
+  const turn = { id: 'v1', items: [], status: 'inProgress' as const };
+  const rpc: Rpc = {
+    async request<T>(method: string, params: object) {
+      calls.push([method, params]);
+      const values: Record<string, unknown> = {
+        'thread/start': result, 'thread/read': result, 'thread/resume': result, 'thread/turns/list': { data: [] }, 'thread/goal/get': { goal: null },
+        'turn/start': { turn }, 'turn/interrupt': {},
+      };
+      ok(method in values, '不应发起 ' + method);
+      return values[method] as T;
+    },
+    reply(id, response) { replies.push([id, response]); },
+    unsupported(id, method) { replies.push([id, { unsupported: method }]); },
+  };
+  const session = new Session(rpc, dir, index);
+  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 10, decision: 'accept' });
+  const start = async () => {
+    await session.restore();
+    await session.act({ type: 'send', threadId: null, text: '测试中文' });
+  };
+  const complete = () => session.event('turn/completed', {
+    threadId: 't1', turn: { ...turn, status: 'completed' },
+  });
+  return { start, complete, calls, replies, dir, index, rpc, session, s: session.state };
+}
+
+const ref = { threadId: 't1', turnId: 'v1', itemId: 'item' };
+const cmd = { ...ref, cwd: '/project', command: 'echo OK' };
+
+test('工作区绑定只保存标识，不保存明文输入；沙箱和审核策略明确', async t => {
+  const { start, index, calls, dir } = setup(t);
+  equal(existsSync(index), false);
+  await start();
+  deepEqual(calls, [
+    ['thread/start', { cwd: dir, approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: 'danger-full-access',
+      config: { 'features.default_mode_request_user_input': true, 'features.step_model_switching': true } }],
+    ['turn/start', { threadId: 't1', input: [{ type: 'text', text: '测试中文', text_elements: [] }] }],
+  ]);
+  const raw = readFileSync(index, 'utf8');
+  equal(raw.includes('测试中文'), false);
+  equal(JSON.parse(raw).active, 't1');
+});
+
+test('按 itemId 拼接中文流，终态全文只出现一次，过滤其他会话事件', async t => {
+  const { start, session, s, complete } = setup(t);
+  await start();
+  for (const delta of ['正在', '处理']) session.event('item/agentMessage/delta', { ...ref, delta });
+  session.event('item/agentMessage/delta', { ...ref, delta: '串话', threadId: 'other' });
+  const task = s.tasks[0];
+  equal(task.entries[0].text, '正在处理');
+  session.event('item/completed', { ...ref, item: { type: 'agentMessage', id: 'item', text: '正在处理…' } });
+  session.event('turn/plan/updated', { ...ref, plan: [{ step: '构建', status: 'completed' }] });
+  complete();
+  equal(s.turnId, null);
+  equal(task.plan?.[0].step, '构建');
+  equal(task.entries.length, 1);
+  equal(task.entries[0].text, '正在处理…');
+});
+
+test('运行中允许新建，所有线程空闲前禁止停服，拦截重复提交与过期中断', async t => {
+  const { start, session, complete, calls } = setup(t);
+  await start();
+  await rejects(session.act({ type: 'stop' }), /中断/);
+  await rejects(session.act({ type: 'send', threadId: 't1', text: '重复输入' }), /中断/);
+  await session.act({ type: 'switch', threadId: null });
+  equal(session.state.turnId, null);
+  await rejects(session.act({ type: 'stop' }), /中断/);
+  await session.act({ type: 'switch', threadId: 't1' });
+  await rejects(session.act({ type: 'interrupt', turnId: 'old' }), /已切换/);
+  await session.act({ type: 'interrupt', turnId: 'v1' });
+  equal(calls.at(-1)?.[0], 'turn/interrupt');
+  complete();
+  await rejects(session.act({ type: 'switch', threadId: 'foreign' }), /不属于本项目/);
+  await session.act({ type: 'switch', threadId: null });
+  await rejects(session.act({ type: 'send', threadId: 't1', text: '发给错误的线程' }), /会话已切换/);
+});
+
+test('命令审批保留原始 RPC id，双击和服务端已撤销的审批不会再次生效', async t => {
+  const { start, session, s, replies } = setup(t);
+  await start();
+  session.event('item/commandExecution/requestApproval', cmd, 0);
+  session.event('item/commandExecution/requestApproval', cmd, '0');
+  const [a, b] = s.approvals;
+  match(a.detail, /echo OK/);
+  session.event('serverRequest/resolved', { threadId: 't1', requestId: '0' });
+  await rejects(session.act({ type: 'decide', token: b.token, decision: 'accept' }), /失效/);
+  await session.act({ type: 'decide', token: a.token, decision: 'decline' });
+  await rejects(session.act({ type: 'decide', token: a.token, decision: 'accept' }), /失效/);
+  deepEqual(replies, [[0, { decision: 'decline' }]]);
+});
+
+test('展示待写入文件的差异，权限仅在本轮有效，未知反向请求失败关闭', async t => {
+  const { start, session, s, replies, complete } = setup(t);
+  await start();
+  session.event('item/started', { ...ref,
+    item: { type: 'fileChange', id: 'item', changes: [{ path: 'README.md', diff: '+中文注释' }] } });
+  session.event('item/fileChange/requestApproval', ref, 1);
+  match(s.approvals[0].detail, /README.md\n\+中文注释/);
+  await session.act({ type: 'decide', token: s.approvals[0].token, decision: 'accept' });
+  const permissions = { network: { enabled: true } };
+  session.event('item/permissions/requestApproval', { ...ref, permissions }, 2);
+  await session.act({ type: 'decide', token: s.approvals[0].token, decision: 'accept' });
+  session.event('unknown', ref, 3);
+  session.event('item/commandExecution/requestApproval', cmd, 4);
+  complete();
+  equal(s.approvals.length, 0);
+  deepEqual(replies, [[1, { decision: 'accept' }], [2, { permissions, scope: 'turn' }], [3, { unsupported: 'unknown' }]]);
+});
+
+test('冷启动只恢复本项目原线程，恢复失败后不能静默创建空会话', async t => {
+  const { start, index, rpc, dir, calls } = setup(t);
+  await start();
+  const next = new Session(rpc, dir, index);
+  await next.restore();
+  equal(next.state.threadId, 't1');
+  deepEqual(calls.slice(2).map(c => c[0]), ['thread/read', 'thread/resume', 'thread/turns/list', 'thread/goal/get']);
+  rpc.request = async () => { throw new Error('provider mismatch'); };
+  const failed = new Session(rpc, dir, index);
+  await failed.restore();
+  equal(failed.state.threadId, 't1');
+  await rejects(failed.act({ type: 'send', threadId: 't1', text: '继续' }), /provider mismatch/);
+});
+
+test('同一目录软链接复用进程，不同目录隔离，拒绝不安全的状态目录', t => {
+  const { dir } = setup(t);
+  mkdirSync(join(dir, 'other'));
+  symlinkSync(dir, join(dir, 'alias'));
+  const paths = projectPaths(dir, dir);
+  equal(paths.key, projectPaths(join(dir, 'alias'), dir).key);
+  ok(paths.key !== projectPaths(join(dir, 'other'), dir).key);
+  chmodSync(paths.dir, 0o755);
+  throws(() => projectPaths(dir, dir), /私有目录/);
+});
+
+test('拒绝伪造任意命令、持久放行、空白和过长的消息', () => {
+  equal(validAction({ type: 'exec', text: 'arbitrary' }), false);
+  equal(validAction({ type: 'decide', token: '1', decision: 'acceptForSession' }), false);
+  equal(validAction({ type: 'send', threadId: null, text: ' ' }), false);
+  equal(validAction({ type: 'send', threadId: null, text: 'x'.repeat(32001) }), false);
+  equal(validAction({ type: 'send', threadId: null, text: '你好' }), true);
+});
+
+test('缺少命令正文及补丁上下文时不会仅凭目录授权', async t => {
+  const { start, session, replies, s } = setup(t);
+  await start();
+  session.event('item/commandExecution/requestApproval', { ...ref, cwd: '/project' }, 101);
+  session.event('item/fileChange/requestApproval', { ...ref, grantRoot: '/project' }, 102);
+  equal(s.approvals.length, 0);
+  deepEqual(replies, [[101, { decision: 'decline' }], [102, { decision: 'decline' }]]);
+});
+
+test('即使服务端忽略工程筛选，也仅展示当前根目录；预览不能改写当前会话', async t => {
+  const { session, start, complete, rpc, dir, s, index } = setup(t);
+  await start();
+  complete();
+  const before = readFileSync(index, 'utf8');
+  const thread = { id: 'other', cwd: dir, preview: '工程外部导入', updatedAt: 10,
+    source: 'exec', status: { type: 'notLoaded' } };
+  const called: string[] = [];
+  rpc.request = async <T>(method: string, params: object) => {
+    called.push(method);
+    if (method === 'thread/list') {
+      equal((params as { cwd: string }).cwd, dir);
+      return { data: [thread, { ...thread, id: 'child', cwd: dir + '/sub' },
+        { ...thread, id: 'wrong', cwd: dir + '-other' }], nextCursor: 'more' } as T;
+    }
+    if (method === 'thread/read') return { thread } as T;
+    if (method === 'thread/turns/list') return { data: [
+      { id: 'turn2', status: 'completed' }, { id: 'turn1', status: 'completed' },
+    ] } as T;
+    throw new Error('不应调用 ' + method);
+  };
+  const page = await session.query({ type: 'browse', cursor: null });
+  ok(page.type === 'page');
+  equal(page.next, 'more');
+  deepEqual(page.rows.map(row => row.id), ['other']);
+  await rejects(session.query({ type: 'preview', threadId: 'wrong' }), /本项目/);
+  const preview = await session.query({ type: 'preview', threadId: 'other' });
+  ok(preview.type === 'preview');
+  deepEqual(preview.tasks.map(t => t.id), ['turn1', 'turn2']);
+  equal(s.threadId, 't1');
+  equal(readFileSync(index, 'utf8'), before);
+  // 在预览和加载之间线程目录发生变化时，再做一次真实元数据检查。
+  thread.cwd = dir + '/sub';
+  await rejects(session.act({ type: 'switch', threadId: 'other' }), /目录/);
+  equal(called.includes('thread/resume'), false);
+  equal(s.threadId, 't1');
+});
+
+test('全局目录允许跨工程预览，不能在本工程加载另一目录的线程', async t => {
+  const { session, start, complete, rpc, dir, s } = setup(t);
+  await start();
+  complete();
+  const other = dir + '-other';
+  const row = { id: 'cross', cwd: other, preview: '兄弟工程', updatedAt: 5,
+    source: 'vscode', status: { type: 'notLoaded' } };
+  rpc.request = async <T>(method: string) => {
+    if (method === 'project/list') throw new Error('旧版本不支持此方法');
+    if (method === 'thread/list') return { data: [row], nextCursor: null } as T;
+    if (method === 'thread/read') return { thread: row } as T;
+    if (method === 'thread/turns/list') return { data: [] } as T;
+    throw new Error('不允许调用 ' + method);
+  };
+  await rejects(session.query({ type: 'browse', project: other, cursor: null }), /全部工程/);
+  const all = await session.query({ type: 'projects', cursor: null });
+  ok(all.type === 'projects');
+  equal(all.projects.find(p => p.cwd === other)?.count, 1);
+  await session.query({ type: 'browse', project: other, cursor: null });
+  const preview = await session.query({ type: 'preview', threadId: row.id, project: other });
+  ok(preview.type === 'preview' && preview.cwd === other);
+  await rejects(session.act({ type: 'switch', threadId: row.id }), /本项目/);
+  equal(s.threadId, 't1');
+});
+
+test('官方后台加载会话不覆盖其权限，不处理其他线程的请求', async t => {
+  const { start, rpc, index, dir, calls, replies } = setup(t);
+  await start();
+  const shared = new Session(rpc, dir, index, 123, true);
+  await shared.restore();
+  deepEqual(calls.find(([method]) => method === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true });
+  shared.event('item/commandExecution/requestApproval', { threadId: 'foreign' }, 10);
+  equal(replies.length, 0);
+  equal(shared.state.approvals.length, 0);
+  ok(projectPaths(dir, dir, true).key !== projectPaths(dir, dir).key);
+});
+
+test('打开历史和发送失败不改变提交索引，冷启动仍能恢复从外部打开的线程', async t => {
+  const { start, complete, session, rpc, index, dir, s } = setup(t);
+  await start();
+  complete();
+  const original = s.history.slice();
+  const thread = { id: 'outside', cwd: dir, recencyAt: 50, updatedAt: 500, preview: '较早的会话',
+    source: 'cli', status: { type: 'idle' } };
+  rpc.request = async <T>(method: string) => {
+    if (method === 'thread/list') return { data: [thread], nextCursor: null } as T;
+    if (method === 'thread/turns/list') return { data: [] } as T;
+    if (method === 'thread/read' || method === 'thread/resume') return { thread, model: 'test' } as T;
+    if (method === 'turn/start') throw new Error('提交未成功');
+    throw new Error(method);
+  };
+  await session.query({ type: 'browse', cursor: null });
+  await session.act({ type: 'switch', threadId: thread.id });
+  deepEqual(s.history, original);
+  await rejects(session.act({ type: 'send', threadId: thread.id, text: '重试' }), /未成功/);
+  deepEqual(JSON.parse(readFileSync(index, 'utf8')).history, original);
+  const next = new Session(rpc, dir, index);
+  await next.restore();
+  equal(next.state.threadId, thread.id);
+  equal(next.state.model, 'test');
+  deepEqual(next.state.history, original);
+});
+
+test('文件补丁增量替换占位项，最终事件不产生重复记录，截断后不会批准', async t => {
+  const { start, session, s, replies } = setup(t);
+  await start();
+  const item = { type: 'fileChange', id: ref.itemId, status: 'inProgress' };
+  session.event('item/started', { ...ref, item });
+  const changes = [{ path: 'n.txt', kind: { type: 'add' as const }, diff: '正文\n' }];
+  session.event('item/fileChange/patchUpdated', { ...ref, changes });
+  deepEqual(s.tasks[0].entries[0].changes, changes);
+  session.event('item/completed', { ...ref, item: { ...item, status: 'completed', changes } });
+  equal(s.tasks[0].entries.length, 1);
+  equal(s.tasks[0].entries[0].status, 'completed');
+  const huge = { ...ref, itemId: 'large' };
+  session.event('item/started', { ...huge, item: { ...item, id: huge.itemId,
+    changes: [{ ...changes[0], diff: 'x'.repeat(48001) }] } });
+  session.event('item/fileChange/requestApproval', huge, 321);
+  deepEqual(replies, [[321, { decision: 'decline' }]]);
+  equal(s.approvals.length, 0);
+});
+
+test('已有窗口执行时可以直接回到当前轮，不重复恢复，也不接受过期轮次的追加请求', async t => {
+  const { start, session, calls, s } = setup(t);
+  await start();
+  const count = calls.length;
+  await session.act({ type: 'switch', threadId: 't1' });
+  equal(calls.length, count);
+  equal(s.turnId, 'v1');
+  await rejects(session.act({ type: 'steer', turnId: 'other', threadId: 't1', text: '补充' }), /已结束/);
+  equal(calls.length, count);
+  equal(validAction({ type: 'steer', turnId: 'v1', threadId: 't1', text: '    ' }), false);
+});
+
+test('回答只发给 App Server，不能用审批冒充回答，回答后令牌失效', async t => {
+  const { start, replies, s, session, index } = setup(t);
+  await start();
+  session.event('item/tool/requestUserInput', { ...ref, questions: [
+    { id: 'size', header: '长度', question: '选择长度', isOther: false, isSecret: false,
+      options: [{ label: '简要', description: '给出结论' }] },
+    { id: 'note', header: '备注', question: '补充说明', isOther: false, isSecret: true, options: null },
+  ] }, 0);
+  const { token } = s.approvals[0];
+  await rejects(session.act({ type: 'decide', token, decision: 'accept' }), /回答/);
+  await rejects(session.act({ type: 'answer', token, answers: ['其他', '私有回答'] }), /有效选项/);
+  await session.act({ type: 'answer', token, answers: ['简要', '私有回答'] });
+  deepEqual(replies, [[0, { answers: { size: { answers: ['简要'] }, note: { answers: ['私有回答'] } } }]]);
+  equal(s.approvals.length, 0);
+  ok(!JSON.stringify(s).includes('私有回答'));
+  ok(!readFileSync(index, 'utf8').includes('私有回答'));
+  await rejects(session.act({ type: 'answer', token, answers: null }), /失效/);
+});
+
+test('无可见前端只允许普通审批一次，要求本人确认、无一次性选项、缺少正文均不自动放行', async t => {
+  const { start, session, replies, s } = setup(t);
+  await start();
+  session.approvals.presence();
+  session.event('item/commandExecution/requestApproval', cmd, 'a');
+  session.event('item/commandExecution/requestApproval', { ...cmd, kind: 'humanCommand' }, 'b');
+  session.event('item/commandExecution/requestApproval', { ...cmd, availableDecisions: ['acceptForSession', 'decline'] }, 'c');
+  session.event('item/commandExecution/requestApproval', ref, 'd');
+  const permissions = { network: { enabled: true } };
+  session.event('item/permissions/requestApproval', { ...ref, permissions }, 'e');
+  session.event('item/started', { ...ref, item: { type: 'fileChange', id: 'item',
+    changes: [{ path: 'new.md', diff: '+文件内容' }] } });
+  session.event('item/fileChange/requestApproval', ref, 'f');
+  deepEqual(replies, [['a', { decision: 'accept' }], ['b', { decision: 'decline' }], ['c', { decision: 'decline' }],
+    ['d', { decision: 'decline' }], ['e', { permissions, scope: 'turn' }], ['f', { decision: 'accept' }]]);
+  equal(s.approvals.length, 0);
+});
+
+test('多题同时超时优先推荐项，其次首项，纯文本和秘密问题跳过，已有答案不会被计时器覆盖', async t => {
+  const { start, session, replies, s } = setup(t);
+  await start();
+  const question = { id: 'first', header: '格式', question: '选择格式', isSecret: false, isOther: true,
+    options: [{ label: '简短', description: '' }, { label: '详细', description: '' }] };
+  const before = Date.now();
+  session.event('item/tool/requestUserInput', { ...ref, questions: [
+    question, { ...question, id: 'recommend', options: [question.options[0], { label: '详细（推荐）', description: '' }] },
+    { ...question, id: 'text', options: null }, { ...question, id: 'secret', isSecret: true },
+  ] }, '1');
+  const a = s.approvals[0];
+  ok(a.deadline! >= before + 10000 && a.deadline! <= Date.now() + 10000);
+  deepEqual(a.defaultAnswers, ['简短', '详细（推荐）', null, null]);
+  session.event('item/commandExecution/requestApproval', cmd, '2');
+  await session.act({ type: 'decide', token: s.approvals[1].token, decision: 'decline' });
+  session.approvals.presence();
+  session.approvals.presence();
+  deepEqual(replies, [['2', { decision: 'decline' }], ['1', { answers: {
+    first: { answers: ['简短'] }, recommend: { answers: ['详细（推荐）'] },
+  } }]]);
+  await rejects(session.act({ type: 'answer', token: a.token, answers: null }), /失效/);
+  equal(s.approvals.length, 0);
+});
+
+test('切换设置不会重启倒计时，服务端撤回、轮次结束和手工决定均取消默认回复', async t => {
+  const { start, session, replies, s, complete } = setup(t);
+  await start();
+  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 1, decision: 'decline' });
+  session.event('item/commandExecution/requestApproval', cmd, 'first');
+  const deadline = s.approvals[0].deadline;
+  session.event('item/commandExecution/requestApproval', cmd, 'withdrawn');
+  session.event('serverRequest/resolved', { threadId: ref.threadId, requestId: 'withdrawn' });
+  session.event('item/commandExecution/requestApproval', cmd, 'manual');
+  await session.act({ type: 'decide', token: s.approvals[1].token, decision: 'accept' });
+  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 10, decision: 'accept' });
+  equal(s.approvals[0].deadline, deadline);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  session.event('item/commandExecution/requestApproval', cmd, 'ended');
+  complete();
+  session.approvals.presence();
+  deepEqual(replies, [['manual', { decision: 'accept' }], ['first', { decision: 'decline' }]]);
+  match(s.autoResult!, /等待超时.*拒绝本次/);
+});
+
+test('审批人可在本轮切换，沙箱只改下轮，过期切换不能影响新轮次', async t => {
+  const { start, session, s, rpc, calls, dir, index } = setup(t);
+  await start();
+  const request = rpc.request;
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method.includes('/settings/update')) {
+      calls.push([method, params]);
+      return { status: 'applied' } as T;
+    }
+    return request(method, params);
+  };
+  const change = { type: 'settings', turnId: 'v1', threadId: 't1', access: 'auto' } as const;
+  ok(validAction(change));
+  for (const access of ['dangerFullAccess', 'never', {}, null, ['auto']]) equal(validAction({ ...change, access }), false);
+  equal(validAction({ type: 'send', text: 'x', threadId: null, access: 'full', readOnly: true }), false);
+  await rejects(session.act({ ...change, turnId: 'v0' }), /已改变/);
+  await session.act(change);
+  equal(s.access, 'auto');
+  equal(s.live?.access, 'full');
+  deepEqual(calls.at(-1), ['thread/settings/update', { threadId: 't1', approvalPolicy: 'on-request',
+    approvalsReviewer: 'auto_review', sandboxPolicy: { type: 'workspaceWrite', writableRoots: [dir],
+      networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }]);
+  session.event('turn/completed', { threadId: 't1', turn: { id: 'v1', status: 'completed' } });
+  session.event('turn/started', { threadId: 't1', turn: { id: 'v2', status: 'inProgress' } });
+  equal(s.live?.access, 'auto');
+  await session.act({ ...change, turnId: 'v2', access: 'ask' });
+  deepEqual(calls.at(-1), ['turn/settings/update', { threadId: 't1', turnId: 'v2', approvalsReviewer: 'user' }]);
+  equal(s.live?.access, 'ask');
+  const next = new Session(rpc, dir, index);
+  await next.restore();
+  equal(next.state.access, 'ask');
+  equal((calls.find(c => c[0] === 'thread/resume')?.[1] as { sandbox: string }).sandbox, 'workspace-write');
+});
+
+test('旧版没有设置接口时暂存到下一轮，配置被拒绝时不篡改当前权限', async t => {
+  const { start, complete, session, s, rpc, calls } = setup(t);
+  await start();
+  const request = rpc.request;
+  let code = -32602;
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method === 'thread/settings/update') throw Object.assign(new Error('设置不可用'), { code });
+    return request<T>(method, params);
+  };
+  const change = { type: 'settings', turnId: 'v1', threadId: 't1', access: 'readOnly' } as const;
+  await rejects(session.act(change), /不可用/);
+  equal(s.access, 'full');
+  code = -32601;
+  await session.act(change);
+  equal(s.access, 'readOnly');
+  equal(s.live?.access, 'full');
+  complete();
+  match(s.settingsNote!, /下轮/);
+  await session.act({ type: 'send', threadId: 't1', text: '下一轮' });
+  deepEqual(calls.at(-1), ['turn/start', { threadId: 't1',
+    input: [{ type: 'text', text: '下一轮', text_elements: [] }], approvalPolicy: 'on-request',
+    approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly', networkAccess: false } }]);
+  equal(s.settingsNote, undefined);
+});
+
+test('同一补充的回执和事件乱序不会重复展示，中断不能误发给另一线程', async t => {
+  const { start, session, s, rpc } = setup(t);
+  await start();
+  let clientId = '';
+  const echo = () => session.event('item/completed', { ...ref, item: {
+    type: 'userMessage', id: 'id-' + clientId, clientId, content: [{ type: 'text', text: '再检查一下' }],
+  } });
+  let before = false;
+  rpc.request = async <T>(method: string, params: object) => {
+    equal(method, 'turn/steer');
+    const p = params as { expectedTurnId: string; clientUserMessageId: string };
+    equal(p.expectedTurnId, ref.turnId);
+    clientId = p.clientUserMessageId;
+    if (before) echo();
+    return {} as T;
+  };
+  const steer = { type: 'steer', ...ref, text: '再检查一下' } as const;
+  await session.act(steer);
+  equal(s.tasks[0].entries[0].status, 'queued');
+  echo();
+  echo();
+  equal(s.tasks[0].entries.length, 1);
+  equal(s.tasks[0].entries[0].status, undefined);
+  before = true;
+  await session.act(steer);
+  equal(s.tasks[0].entries.length, 2);
+  ok(s.tasks[0].entries.every(e => !e.status));
+  await rejects(session.act({ type: 'interrupt', threadId: 'other', turnId: 'v1' }), /切换/);
+});

@@ -1,0 +1,120 @@
+import { AppServer, type Rpc, type WireTurn } from './rpc';
+import type { Answer, Query } from './protocol';
+
+interface ListedThread {
+  id: string; cwd: string; recencyAt?: number | null; updatedAt: number; name?: string; preview: string;
+  source: string; status: { type: string };
+}
+type Page = { data: ListedThread[]; nextCursor: string | null };
+
+/** 时间统一用毫秒返回给前端。0 表示没有可核对的提交，不能把访问时间显示为“刚刚”。 */
+export function submittedAt(t: Pick<ListedThread, 'recencyAt'>) {
+  return t.recencyAt && t.recencyAt > 0 ? t.recencyAt * 1000 : 0;
+}
+
+/** 旧版 CLI 没有 recency_at。向前找最后含用户输入的轮次，跳过后台自动产生的轮次。
+ * 只请求摘要，不加载完整命令和补丁。读取失败的会话仍可以在列表里打开。
+ */
+async function lastUserTime(rpc: Rpc, threadId: string) {
+  let cursor: string | null = null;
+  const seen = new Set<string>();
+  do {
+    const page: { data: WireTurn[]; nextCursor?: string | null } = await rpc.request('thread/turns/list',
+      { threadId, cursor, sortDirection: 'desc', itemsView: 'summary', limit: 5 });
+    for (const turn of page.data) {
+      const user = turn.items?.findLast(e => e.type === 'userMessage');
+      if (user) return user.startedAtMs ? Math.floor(user.startedAtMs / 1000) : turn.startedAt || 0;
+    }
+    cursor = page.nextCursor ?? null;
+    if (cursor && seen.has(cursor)) break;
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return 0;
+}
+
+export class History {
+  private legacy = false;
+  private readonly cache = new Map<string, { version: number; time: number }>();
+  constructor(private readonly rpc: Rpc) {}
+
+  private async fillMissing(threads: ListedThread[]) {
+    const queue = threads.filter(t => t.recencyAt == null);
+    // 只为没有时间的旧记录补查，限制并发。updatedAt 只用于让缓存失效，不参与展示或排序。
+    const worker = async () => {
+      for (let t = queue.pop(); t; t = queue.pop()) {
+        const cached = this.cache.get(t.id);
+        if (cached?.version === t.updatedAt) t.recencyAt = cached.time;
+        else {
+          t.recencyAt = await lastUserTime(this.rpc, t.id).catch(() => 0);
+          if (t.recencyAt) this.cache.set(t.id, { version: t.updatedAt, time: t.recencyAt });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, worker));
+  }
+
+  /** 当前工程和全局工程使用完全相同的时间来源和标题裁剪规则。 */
+  async browse(cwd: string, cursor: string | null, find?: string): Promise<Extract<Answer, { type: 'page' }>> {
+    if (!cwd) throw new Error('请选择一个有效的工程目录');
+    const page = await this.list(cursor, cwd, find);
+    const rows = page.data.map(t => ({
+      id: t.id, updated: submittedAt(t), source: t.source, status: t.status.type,
+      title: (t.name || t.preview || '未命名会话').trim().slice(0, 160),
+    }));
+    return { type: 'page', cwd, rows, next: page.nextCursor };
+  }
+
+  async list(cursor: string | null, cwd?: string, find?: string): Promise<Page> {
+    const limit = cwd ? 30 : 100;
+    const fetch = (token: string | null, native: boolean) => this.rpc.request<Page>('thread/list', {
+      ...(cwd ? { cwd } : {}), ...(find ? { includedThreadIds: [find] } : {}), archived: false,
+      sortKey: native ? 'recency_at' : 'created_at', sortDirection: 'desc',
+      sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
+      modelProviders: [], limit: native ? limit : 100, cursor: token,
+    });
+    const allowed = (t: ListedThread) => (!cwd || t.cwd === cwd) && (!find || t.id === find);
+    if (!this.legacy) {
+      // 新版 App Server 在用户提交时更新 recencyAt。用同一字段在服务端排序和分页，
+      // 避免打开旧记录、长任务结束后把上一页的最后一条挤到下一页。
+      try {
+        const page = await fetch(cursor, true);
+        const data = page.data.filter(allowed);
+        await this.fillMissing(data);
+        // 同一秒内提交时用固定 ID 打破平局。服务端对相等时间的返回顺序变化也不会让行跳动。
+        data.sort((a, b) => submittedAt(b) - submittedAt(a) || b.id.localeCompare(a.id));
+        return { data, nextCursor: page.nextCursor };
+      } catch (e) {
+        if (!/recency_at|sortKey|sort.key/i.test(String(e))) throw e;
+        this.legacy = true;
+      }
+    }
+    // 不支持该排序键的 CLI 必须先跨页合并，再按用户提交时间切页。
+    const offset = Number(cursor ?? 0);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('历史页已过期，请刷新列表');
+    const byId = new Map<string, ListedThread>();
+    const seen = new Set<string>();
+    let token: string | null = null;
+    do {
+      const page: Page = await fetch(token, false);
+      for (const t of page.data) if (allowed(t)) byId.set(t.id, t);
+      token = page.nextCursor;
+      if (token && seen.has(token)) break;
+      if (token) seen.add(token);
+    } while (token);
+    const all = [...byId.values()];
+    await this.fillMissing(all);
+    all.sort((a, b) => submittedAt(b) - submittedAt(a) || b.id.localeCompare(a.id));
+    return { data: all.slice(offset, offset + limit), nextCursor: all.length > offset + limit ? String(offset + limit) : null };
+  }
+}
+
+/** 已有的 0.1.0/0.1.1 常驻进程仍按 updated_at 排序。通过已核准目录上的独立只读
+ * 连接取得新版排序。既不接管原会话，也不会向原任务发送 resume 或 stop。
+ */
+export async function legacyPage(executable: string, cwd: string, query: Extract<Query, { type: 'browse' }>) {
+  const rpc = new AppServer(executable, cwd, () => {}, () => {});
+  try {
+    await rpc.initialize(8000);
+    return await new History(rpc).browse(query.project ?? cwd, query.cursor, query.find);
+  } finally { rpc.close(); }
+}

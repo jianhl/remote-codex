@@ -1,0 +1,169 @@
+import { execFile, spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, posix, win32 } from 'node:path';
+import { promisify } from 'node:util';
+import { name, publisher } from '../package.json';
+import { Client } from './client';
+import { findCodex } from './executable';
+import { projectPaths } from './paths';
+import { launcher } from './runtime';
+import type { State } from './protocol';
+
+export interface Mapping {
+  localFolder: string;
+  remoteFolder: string;
+  sshHost?: string;
+  distribution?: string;
+  relayPath?: string;
+}
+export interface Preferences {
+  backend?: 'auto' | 'native' | 'wsl';
+  distribution?: string;
+  mappings?: Mapping[];
+  executable?: string;
+  bundled?: string;
+  sshConfig?: string;
+  shared?: boolean;
+}
+
+export interface Target {
+  kind: 'native' | 'wsl' | 'ssh';
+  local: string;
+  folder: string;
+  convert?: boolean;
+  host?: string;
+  distribution?: string;
+  relayPath?: string;
+  settings: Preferences;
+}
+
+const execute = promisify(execFile);
+function wslProgram() {
+  return process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe') : 'wsl.exe';
+}
+
+/** 本地盘符和 WSL UNC 地址都要交给指定发行版的 wslpath 解析，不能假定挂载点一定在 /mnt。 */
+export function selectTarget(local: string, settings: Preferences, windows: boolean, hasWSL: boolean): Target {
+  const normalize = (path: string) => windows ? win32.normalize(path).replace(/\\$/, '').toLowerCase() : posix.resolve(path);
+  const mapping = settings.mappings?.find(m => typeof m?.localFolder === 'string' && normalize(m.localFolder) === normalize(local));
+  const base = { local, settings };
+  if (mapping) {
+    if (!mapping.remoteFolder || !posix.isAbsolute(mapping.remoteFolder))
+      throw new Error('请将 remoteCodex.projectMappings 中的 remoteFolder 设置为 Linux 绝对路径。');
+    if (mapping.sshHost) {
+      if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(mapping.sshHost))
+        throw new Error('sshHost 必须是 SSH 配置中的主机名或别名。');
+      if (mapping.relayPath && !posix.isAbsolute(mapping.relayPath)) throw new Error('relayPath 必须是 Linux 绝对路径。');
+      return { ...base, kind: 'ssh', host: mapping.sshHost, folder: mapping.remoteFolder, relayPath: mapping.relayPath };
+    }
+    if (!windows) throw new Error('非 Windows 本地窗口的工程映射需要指定 sshHost。');
+    return { ...base, kind: 'wsl', folder: mapping.remoteFolder, distribution: mapping.distribution || settings.distribution };
+  }
+  if (windows) {
+    const unc = /^\\\\(?:wsl\$|wsl\.localhost)\\([^\\]+)(?:\\|$)/i.exec(local);
+    const nativePath = settings.executable && /^[a-z]:[\\/]/i.test(settings.executable);
+    if (unc || settings.backend === 'wsl' || (settings.backend !== 'native' && hasWSL && !nativePath))
+      return { ...base, kind: 'wsl', folder: local, convert: true, distribution: unc?.[1] || settings.distribution };
+  }
+  return { ...base, kind: 'native', folder: local };
+}
+
+export async function resolveTarget(folder: string, settings: Preferences): Promise<Target> {
+  const windows = process.platform === 'win32';
+  const local = windows ? realpathSync.native(folder) : realpathSync(folder);
+  let hasWSL = false;
+  if (windows && (!settings.backend || settings.backend === 'auto')) {
+    try {
+      const result = await execute(wslProgram(), ['--list', '--quiet'],
+        { encoding: 'buffer', windowsHide: true, timeout: 6000, cwd: homedir() });
+      hasWSL = !!result.stdout.toString('utf16le').trim();
+    } catch { /* 没有安装发行版时仍可使用 Windows 原生 CLI。 */ }
+  }
+  return selectTarget(local, settings, windows, hasWSL);
+}
+
+// 非交互式 WSL 和 SSH 往往不加载用户的 nvm 配置。先尝试 VS Code Server 自带的 Node，
+// 再查系统 Node 和 nvm。以下脚本为固定内容，变量仅以位置参数传递，工程名不参与拼接。
+const bootstrap = `set -eu
+unset NODE_OPTIONS NODE_CHANNEL_FD
+node_bin=""
+for bin in "$HOME"/.vscode-server/bin/*/node "$HOME"/.vscode-server/cli/servers/*/server/node "$HOME"/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node; do
+  if [ -x "$bin" ] && "$bin" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' >/dev/null 2>&1; then node_bin="$bin"; break; fi
+done
+if [ -z "$node_bin" ]; then echo '请在目标 Linux 安装 Node.js 20+ 或先用远程 VS Code 打开一次工程。' >&2; exit 11; fi
+relay=""
+if [ "$2" = wsl ]; then
+  relay=$(wslpath -u "$(printf %s "$3" | base64 -d)")
+elif [ -n "$3" ]; then
+  relay=$(printf %s "$3" | base64 -d)
+else
+  relay=$(ls -1v "$HOME"/.vscode-server/extensions/${publisher}.${name}-*/dist/relay.cjs 2>/dev/null | tail -n 1)
+fi
+if [ ! -f "$relay" ]; then echo '目标缺少 relay.cjs，请在 SSH 主机安装 Remote Codex 0.1.8 或更高版本，或配置 relayPath。' >&2; exit 12; fi
+exec "$node_bin" "$relay" "$1"`;
+const encode = (text: string) => Buffer.from(text).toString('base64');
+
+export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number) {
+  const { kind, folder, settings } = target;
+  const payload = encode(JSON.stringify({ folder, convert: target.convert, stop, upgradePid,
+    executable: settings.executable?.startsWith('/') ? settings.executable : undefined }));
+  if (kind === 'wsl') {
+    const distribution = target.distribution?.trim();
+    if (distribution && !/^[\w. -]+$/.test(distribution)) throw new Error('WSL 发行版名称无效');
+    return { file: wslProgram(), args: [...(distribution ? ['--distribution', distribution] : []),
+      '--exec', '/bin/sh', '-c', bootstrap, 'remote-codex', payload, 'wsl', encode(bundle)] };
+  }
+  if (kind !== 'ssh' || !target.host || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(target.host))
+    throw new Error('未指定有效的 SSH 主机');
+  // SSH 远端命令会经过登录 shell。脚本固定并转义，仅附加 base64 数据，禁止把路径解释为命令。
+  const command = "/bin/sh -c '" + bootstrap.replaceAll("'", "'\\''") + "' remote-codex " + payload
+    + " ssh '" + encode(target.relayPath || '') + "'";
+  const file = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe') : '/usr/bin/ssh';
+  const config = settings.sshConfig?.trim();
+  if (config && !isAbsolute(config)) throw new Error('SSH 配置文件需要绝对路径');
+  return { file, args: ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    ...(config ? ['-F', config] : []), target.host, command] };
+}
+
+/** 中转仅在首份真实快照抵达时算连接成功。失败不会自动改投另一台主机或重发操作。 */
+export async function connectTarget(target: Target, onState: (state: State) => void, onClose: () => void,
+  stop = false, bundleDir = __dirname, upgradePid?: number): Promise<Client> {
+  const { settings, local } = target;
+  if (target.kind === 'native') {
+    const paths = projectPaths(local, undefined, settings.shared);
+    return Client.connect(paths, onState, onClose, stop ? undefined : () => ({
+      executable: settings.shared ? launcher : findCodex({ setting: settings.executable, bundled: settings.bundled }),
+      agentFile: join(bundleDir, 'agent.cjs'),
+    }), upgradePid);
+  }
+  const command = relayCommand(target, stop, join(bundleDir, 'relay.cjs'), upgradePid);
+  return new Promise<Client>((resolve, reject) => {
+    const child = spawn(command.file, command.args, { cwd: homedir(), stdio: 'pipe', shell: false, windowsHide: true });
+    let diagnostic = '';
+    let connected = false;
+    const close = () => {
+      child.stdin.end();
+      if (child.exitCode === null && !child.killed) child.kill();
+    };
+    const timeout = setTimeout(() => { reject(new Error('连接目标超时，请检查 WSL 或 SSH 配置。')); close(); }, 25000);
+    child.on('error', e => { clearTimeout(timeout); reject(e); });
+    child.stderr.setEncoding('utf8').on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-1200); });
+    const client = new Client(child.stdout, child.stdin, close, state => {
+      if (!connected) { connected = true; clearTimeout(timeout); resolve(client); }
+      onState(state);
+    }, () => {
+      clearTimeout(timeout);
+      if (connected) onClose();
+      else reject(new Error(diagnostic.trim() || '未能连接目标常驻服务。请检查目标路径和 CLI 安装。'));
+    });
+  });
+}
+
+/** 只把后端已验证的工程路径映射为本地窗口可以打开的地址。 */
+export async function localWSLPath(distribution: string | undefined, folder: string) {
+  if (!posix.isAbsolute(folder)) throw new Error('WSL 工程需要绝对路径');
+  const { stdout } = await execute(wslProgram(), [...(distribution ? ['--distribution', distribution] : []),
+    '--exec', '/usr/bin/wslpath', '-w', folder], { cwd: homedir(), timeout: 6000, windowsHide: true });
+  return stdout.trimEnd();
+}

@@ -1,0 +1,43 @@
+name: Publish to Visual Studio Marketplace
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency: marketplace-publish
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+      - name: Check release version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run package
+      - name: Publish the tested VSIX using Trusted Publishing
+        run: |
+          vsix=$(node -p "const p = require('./package.json'); p.name + '-' + p.version + '.vsix'")
+          unzip -tq "$vsix"
+          ./node_modules/.bin/vsce publish --oidc --packagePath "$vsix"

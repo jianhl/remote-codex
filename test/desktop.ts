@@ -1,0 +1,270 @@
+/**
+ * WSL2 驱动真实 Windows VS Code。扩展来自已构建的 VSIX，测试用户数据和工程均为随机目录。
+ * 只使用回环 Responses 服务。先由 Linux 测试客户端绑定已隔离的 Agent，Windows 窗口再加入。
+ */
+import { execFileSync, spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+import { Client } from '../src/client';
+import { projectPaths } from '../src/paths';
+import type { State } from '../src/protocol';
+import { createFixture, until } from './fixture';
+import { sshTransport } from './transport';
+
+const run = (command: string, ...args: string[]) => execFileSync(command, args, { encoding: 'utf8' }).trim();
+const win = (path: string) => run('wslpath', '-w', path);
+
+async function main() {
+  const mode = process.argv[2] || 'wsl';
+  const diff = ['diff', 'inline', 'narrow'].includes(process.argv[3]);
+  const questions = process.argv[3] === 'questions';
+  const legacy = diff || questions ? undefined : process.argv[3];
+  const previous = legacy ? '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
+    : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
+  const busy = legacy === 'busy';
+  const prior = busy ? 1 : 0;
+  const remote = mode === 'remote-wsl';
+  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions) && !previous);
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+  const vsix = join(process.cwd(), pkg.name + '-' + pkg.version + '.vsix');
+  assert.ok(existsSync(vsix), '请先运行 npm run package');
+  const driver = run('python3', '-c', "import pathlib,playwright;print(pathlib.Path(playwright.__file__).parent/'driver/package')");
+  const temp = run('wslpath', '-u', run('node.exe', '-p', 'require("os").tmpdir()'));
+  delete process.env.CODEX_HOME;
+  const f = await createFixture();
+  const paths = projectPaths(f.cwd);
+  const dir = mkdtempSync(join(temp, 'rc-desktop-'));
+  let client: Client | undefined;
+  let ssh: Awaited<ReturnType<typeof sshTransport>> | undefined;
+  let state: State | undefined;
+  try {
+    run('unzip', '-q', vsix, '-d', dir);
+    const extensions = join(dir, 'extensions');
+    const install = join(extensions, pkg.publisher + '.' + pkg.name + '-' + pkg.version);
+    mkdirSync(extensions);
+    renameSync(join(dir, 'extension'), install);
+    const data = join(dir, 'data', 'User');
+    mkdirSync(data, { recursive: true });
+    // Windows 项目本身为空，四张图片只放在实际执行端，避免碰巧读到本机文件导致误判。
+    const local = join(dir, 'project');
+    mkdirSync(local);
+    const target = { localFolder: win(local), remoteFolder: f.cwd };
+    let mapping: object = { ...target, distribution: process.env.WSL_DISTRO_NAME };
+    let sshConfig: string | undefined;
+    if (mode === 'ssh') {
+      ssh = await sshTransport(f.dir);
+      // Windows 的 OpenSSH 只能读取 Windows 路径。配置和临时密钥限定在测试目录，
+      // 只匹配本次启动的回环服务器，不接触日常用户的 SSH 配置。
+      copyFileSync(join(f.dir, 'known_hosts'), join(dir, 'known_hosts'));
+      // DrvFS 复制到 Windows 后可能继承对其他用户开放的 ACL。先为新空文件设置仅限当前
+      // Windows 用户的权限，再写入本次测试专用的密钥。所有路径都经环境变量传递。
+      execFileSync('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', ['-NoProfile', '-Command', [
+        "$ErrorActionPreference='Stop'",
+        '$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User',
+        '$acl=New-Object System.Security.AccessControl.FileSecurity',
+        '$acl.SetAccessRuleProtection($true,$false)',
+        '$acl.SetOwner($sid)',
+        "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))",
+        '$key=Join-Path $env:RC_TEST_DIR client',
+        'New-Item -ItemType File -Path $key | Out-Null',
+        'Set-Acl -LiteralPath $key -AclObject $acl',
+        '[System.IO.File]::WriteAllBytes($key,[System.IO.File]::ReadAllBytes($env:RC_TEST_KEY))',
+      ].join('; ')], { env: { ...process.env, RC_TEST_DIR: win(dir), RC_TEST_KEY: win(join(f.dir, 'client')),
+        WSLENV: 'RC_TEST_DIR:RC_TEST_KEY' } });
+      const config = readFileSync(ssh.clientConfig, 'utf8').replaceAll(f.dir, win(dir).replaceAll('\\', '/'));
+      const path = join(dir, 'client_config');
+      writeFileSync(path, config);
+      sshConfig = win(path);
+      mapping = { ...target, sshHost: 'test-shared', relayPath: join(install, 'dist/relay.cjs') };
+    }
+    writeFileSync(join(data, 'settings.json'), JSON.stringify({
+      ...(process.argv[3] === 'inline' && { 'diffEditor.renderSideBySide': false }),
+      ...(process.argv[3] === 'narrow' && { 'diffEditor.renderSideBySideInlineBreakpoint': 5000 }),
+      'remoteCodex.executable': f.executable, 'remoteCodex.localBackend': 'wsl',
+      ...(questions && { 'remoteCodex.approvalTimeoutSeconds': 3 }),
+      // 独立测试配置仅允许本机 WSL 的 UNC 主机，直接打开目录时不提供工程映射。
+      'security.allowedUNCHosts': mode === 'unc' ? ['wsl.localhost'] : [],
+      'remoteCodex.projectMappings': mode === 'unc' || remote ? [] : [mapping], 'remoteCodex.sshConfigFile': sshConfig,
+      'remoteCodex.checkForUpdates': false, 'workbench.startupEditor': 'none',
+      'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'extensions.autoCheckUpdates': false,
+      'extensions.autoUpdate': false, 'chat.disableAIFeatures': true, 'window.restoreWindows': 'none',
+      'workbench.tips.enabled': false,
+    }));
+    const config = join(f.dir, 'codex-home', 'config.toml');
+    writeFileSync(config, readFileSync(config, 'utf8').replace('model = "gpt-5.4"',
+      'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"'));
+    const folder = join(f.cwd, '截图');
+    mkdirSync(folder);
+    writeFileSync(join(f.cwd, '菜单检查.txt'), '只存在于执行端的测试文件');
+    const links = ['本地WSL', '本地SSH', '远程WSL', '远程SSH'].map((name, i) => {
+      const file = '共享-' + name + '.png';
+      copyFileSync(join(__dirname, 'fixtures/示例.png'), join(folder, file));
+      return '![' + name + '](<' + join(i < 2 ? folder : '截图', file) + '>)';
+    });
+    // 升级测试先用真实旧服务占住工程套接字。仅桌面端装新 VSIX，不提前替它停止服务。
+    const agentFile = previous ? join(f.dir, 'old-agent.cjs') : join(install, 'dist', 'agent.cjs');
+    if (previous) writeFileSync(agentFile, execFileSync('unzip',
+      ['-p', 'remote-codex-' + previous + '.vsix', 'extension/dist/agent.cjs']));
+    client = await Client.connect(paths, s => { state = s; }, () => {},
+      () => ({ executable: f.executable, agentFile }));
+    await until(() => state?.ready, '隔离测试服务就绪');
+    const oldPid = state!.pid;
+    if (legacy) assert.ok(!state!.supportsSettings && !state!.supportsAdd);
+    if (busy) {
+      await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
+      await f.waitRequest();
+    }
+    const oldThread = state!.threadId;
+    const price = join(f.cwd, 'price.ts');
+    const gone = join(f.cwd, 'gone.ts');
+    if (diff) {
+      writeFileSync(price, '// 计算商品总价\nexport function total(price: number, quantity: number) {\n  return price + quantity;\n}\n');
+      writeFileSync(gone, 'const value = 1;\n');
+      // 显式映射时在本地放置同名文件，必须始终打开执行端的版本。
+      writeFileSync(join(local, 'price.ts'), '不应打开的本地副本');
+      await client.send({ type: 'send', threadId: null, text: '修正商品总价的计算，并增加说明文件。' });
+      await f.waitRequest();
+      f.release(false, ['*** Begin Patch', '*** Update File: price.ts', '@@', '-  return price + quantity;',
+        '+  return price * quantity;', '*** Add File: note.md', '+商品总价', '+单价乘以数量',
+        '*** Update File: gone.ts', '@@', '-const value = 1;', '+const value = 2;', '*** End Patch'].join('\n'));
+      await until(() => !state?.turnId && state?.tasks[0].entries.some(e => e.kind === 'files'), '写入真实文件变更');
+      assert.equal(readFileSync(gone, 'utf8'), 'const value = 2;\n');
+      rmSync(gone); // 模拟在修改完成后从工程外部删除，历史记录仍是一条普通修改。
+    }
+    const authority = 'vscode-remote://wsl+' + process.env.WSL_DISTRO_NAME;
+    const project = remote ? authority + f.cwd : win(mode === 'unc' ? f.cwd : local);
+    const child = spawn('node.exe', [win(join(__dirname, 'desktop.cjs')), win(driver), win(dir), project,
+      win(process.env.RC_UI_SHOTS || join(process.cwd(), '.tmp/截图')), mode, pkg.version, process.argv[3] || 'fresh',
+      ...(remote ? [authority + install] : [])], { stdio: 'inherit' });
+    const done = new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', code => code === 0 ? resolve() : reject(new Error('桌面窗口退出码 ' + code)));
+    });
+    if (questions) {
+      const runCards = async () => {
+        await until(() => f.count, '工作台请求问题卡片', 60000);
+        await f.waitRequest();
+        f.setNext('wait');
+        f.release(false, undefined, '有两处需要你在账号页面操作，**不用发送密码或令牌**。\n\n'
+          + '1. 本机 SSH 已登录，但目标仓库未找到。请点 [创建 GitHub 空仓库](https://github.com/new)，保留私有设置。\n'
+          + '2. 本机没有微软发布授权。请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，创建或选择发布者。\n\n'
+          + '哪一步完成了都可以告诉我，我会继续处理本地工程。');
+        await f.waitRequest();
+        f.setNext('wait');
+        f.release(false, undefined, '{"choices":[2]}');
+        await f.waitRequest();
+        f.setNext('wait');
+        f.ask();
+        await f.waitRequest();
+        f.release(false, undefined, '{"choices":[2]}');
+      };
+      await Promise.all([done, runCards()]);
+      assert.equal(f.count, 5);
+      return;
+    }
+    if (diff) {
+      await done;
+      if (previous) {
+        const threadId = state!.threadId;
+        client.dispose();
+        let restored: State | undefined;
+        client = await Client.connect(paths, s => { restored = state = s; }, () => {});
+        const current = await until(() => restored?.ready && restored, '查看文件后重新核对常驻服务');
+        assert.equal(current.threadId, threadId);
+        assert.notEqual(current.pid, oldPid);
+        assert.equal(current.agentVersion, pkg.version);
+        console.log('已核对', previous, '服务升级到支持问题卡片的版本，原线程保持不变');
+      }
+      assert.match(readFileSync(price, 'utf8'), /return price \* quantity;/);
+      assert.ok(!existsSync(gone), '查看缺失文件时不能重新创建文件');
+      const settings = JSON.parse(readFileSync(join(data, 'settings.json'), 'utf8'));
+      assert.equal(settings['diffEditor.renderSideBySide'], process.argv[3] === 'inline' ? false : undefined);
+      assert.equal(settings['diffEditor.renderSideBySideInlineBreakpoint'], process.argv[3] === 'narrow' ? 5000 : undefined);
+      assert.equal(settings['diffEditor.useInlineViewWhenSpaceIsLimited'], undefined);
+      assert.ok(!existsSync(join(f.cwd, '.vscode/settings.json')));
+      return;
+    }
+    const reply = async () => {
+      await f.waitRequest();
+      if (legacy) {
+        let received: State | undefined;
+        client = await Client.connect(paths, s => { received = state = s; }, () => {});
+        const latest = await until(() => received?.ready && received, '升级后重新接入');
+        assert.equal(latest.agentVersion, pkg.version);
+        assert.ok(latest.supportsAdd && latest.supportsSettings);
+        assert.notEqual(latest.pid, oldPid);
+        if (busy) assert.equal(latest.threadId, oldThread);
+        console.log('桌面工作台从 0.1.1 自动升级，原服务状态', legacy);
+      }
+      assert.equal(f.lastInput.projectFile, true);
+      assert.equal(f.lastInput.image, true);
+      assert.deepEqual(f.lastModel, { model: 'gpt-6.3-astra', effort: 'max', tier: mode === 'ssh' ? 'priority' : undefined });
+      f.setNext('wait');
+      f.release(false, undefined, '### 测试图片\n\n| Windows 本地连接 WSL | Windows 本地连接 SSH |\n|---|---|\n| '
+        + links.slice(0, 2).join(' | ') + ' |\n| Remote WSL | Remote SSH |\n| ' + links.slice(2).join(' | ') + ' |');
+      // 第一个窗口停在原会话，桌面端切到新会话后仍能从原线程观察真实设置和审批。
+      await f.waitRequest();
+      f.setNext('wait');
+      await until(() => f.count === prior + 3 && state?.running?.length === 2 || child.exitCode !== null, '双会话在途', 45000);
+      if (child.exitCode !== null) return;
+      assert.equal(state?.live?.effort, 'high');
+      assert.equal(state?.live?.access, 'ask');
+      f.release(true);
+      const approval = await until(() => state?.approvals[0], '可见的 Windows 工作台收到审批');
+      assert.ok(approval.deadline! - Date.now() > 8500);
+      await until(() => f.count === prior + 4 && !state?.turnId, '默认审批后续请求', 25000);
+      assert.ok(Date.now() >= approval.deadline! - 30);
+      assert.equal(f.lastModel.effort, 'high');
+      assert.equal(readFileSync(join(f.cwd, 'approved.txt'), 'utf8'), 'remote-codex-approved');
+      f.release(false, undefined, '第二条会话独立完成');
+    };
+    const task = (async () => {
+      if (busy) {
+        await until(() => existsSync(join(dir, 'old-menu-checked')) || child.exitCode !== null, '检查旧版任务', 60000);
+        assert.equal(state!.pid, oldPid);
+        assert.ok(state!.turnId);
+        f.setNext('wait');
+        f.release(false, undefined, '旧版任务正常完成');
+      }
+      await until(() => f.count > prior || child.exitCode !== null, '桌面工作台提交消息', 90000);
+      if (f.count > prior) await reply();
+    })();
+    await Promise.allSettled([done, task]);
+    await done;
+    await task;
+    assert.equal(f.count, prior + 4);
+    console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与 10 秒默认审批通过');
+  } finally {
+    ssh?.close();
+    f.close();
+    if (previous && existsSync(paths.socket)) {
+      client?.dispose();
+      client = await Client.connect(paths, s => { state = s; }, () => {}).catch(() => undefined);
+      await delay(100);
+    }
+    if (state?.turnId) await client?.send({ type: 'interrupt', turnId: state.turnId }).catch(() => {});
+    await delay(300);
+    await client?.send({ type: 'stop' }).catch(() => {});
+    client?.dispose();
+    await delay(700);
+    if (state?.pid && existsSync(paths.socket)) {
+      try { process.kill(state.pid, 'SIGTERM'); } catch { /* 测试服务已退出 */ }
+      await delay(500);
+    }
+    if (!existsSync(paths.socket)) {
+      rmSync(paths.dir, { recursive: true, force: true });
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+    // Windows 扩展宿主可能晚于窗口释放日志句柄，DrvFS 在此期间会报 EACCES。
+    for (let attempt = 0; ; attempt++) {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 400 }); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EACCES' || attempt >= 10) throw error;
+        await delay(600);
+      }
+    }
+  }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

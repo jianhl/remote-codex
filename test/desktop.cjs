@@ -1,0 +1,334 @@
+// 仅由 desktop.ts 调用。在 Windows 使用独立临时用户数据和扩展目录，自动化只连接自己启动的测试窗口。
+const { join } = require('node:path');
+const { readFileSync, writeFileSync, existsSync, readdirSync, cpSync } = require('node:fs');
+const { spawn } = require('node:child_process');
+const { setTimeout: sleep } = require('node:timers/promises');
+const assert = require('node:assert/strict');
+const [, , driver, root, project, shots, mode, version, legacy, development] = process.argv;
+const { chromium } = require(driver);
+const diff = ['diff', 'inline', 'narrow'].includes(legacy);
+
+async function wait(get, name, max = 20000) {
+  const deadline = Date.now() + max;
+  while (Date.now() < deadline) {
+    const v = await get();
+    if (v) return v;
+    await sleep(150);
+  }
+  throw new Error('超时，' + name);
+}
+
+async function run() {
+  const exe = [process.env.LOCALAPPDATA + '\\Programs', process.env.ProgramFiles]
+    .map(base => join(base, 'Microsoft VS Code', 'Code.exe')).find(file => existsSync(file));
+  assert.ok(exe, '未找到 VS Code');
+  const profile = join(root, 'data');
+  // 在临时开发宿主中用真实 WSL 扩展打开隔离工程，无须替换远程主机上日常使用的扩展。
+  if (development) {
+    const installed = join(process.env.USERPROFILE, '.vscode', 'extensions');
+    const wsl = readdirSync(installed).filter(name => name.startsWith('ms-vscode-remote.remote-wsl-')).sort().at(-1);
+    assert.ok(wsl, '未安装 WSL 扩展');
+    cpSync(join(installed, wsl), join(root, 'extensions', wsl), { recursive: true });
+  }
+  const folder = development ? ['--disable-extension', 'openai.chatgpt', '--extensionDevelopmentPath=' + development,
+    '--folder-uri=' + project] :
+    mode === 'unc' ? ['--folder-uri', require('node:url').pathToFileURL(project).href] : [project];
+  const proc = spawn(exe, ['--user-data-dir', profile, '--extensions-dir', join(root, 'extensions'),
+    '--new-window', '--skip-welcome', '--skip-release-notes', '--disable-telemetry', '--disable-updates',
+    '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', ...folder],
+  { stdio: 'ignore', cwd: root });
+  let browser;
+  let page;
+  try {
+    const portFile = join(profile, 'DevToolsActivePort');
+    const port = await wait(() => {
+      if (proc.exitCode !== null) throw new Error('VS Code 测试进程提前退出，退出码 ' + proc.exitCode);
+      return existsSync(portFile) && readFileSync(portFile, 'utf8').split('\n')[0];
+    }, '测试窗口启动');
+    browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
+    page = await wait(async () => {
+      for (const p of browser.contexts().flatMap(c => c.pages())) {
+        if (await p.locator('.monaco-workbench').count().catch(() => 0)) return p;
+      }
+    }, '工作台');
+    page.setDefaultTimeout(11000);
+    await page.locator('.monaco-workbench').first().waitFor();
+    // 仅对本次随机生成、只有测试材料的工程接受信任提示。
+    let managingTrust = false;
+    await wait(async () => {
+      const trust = page.locator('.monaco-dialog-box .monaco-button').filter({ hasText: /Yes, I trust|是的，我信任/i }).first();
+      if (await trust.isVisible()) { await trust.click(); return false; }
+      // UNC 文件夹有时直接进入受限模式。只对本脚本在 WSL 中创建的随机测试工程执行
+      // “管理工作区信任 → 信任”，不关闭工作区信任功能，也不将其父目录标为受信任。
+      if (mode === 'unc' && project.startsWith('\\\\wsl.localhost\\') && project.includes('\\.remote-codex-test-')) {
+        const accept = page.locator('.monaco-button').filter({ hasText: /^\s*(Trust|信任)\s*$/ }).first();
+        if (managingTrust && await accept.isVisible()) { await accept.click(); return false; }
+        const manage = page.getByText('Manage', { exact: true }).first();
+        if (!managingTrust && await manage.isVisible() && await page.getByText(/Restricted Mode is intended/).count()) {
+          managingTrust = true;
+          await manage.click();
+          return false;
+        }
+      }
+      return page.locator('.statusbar-item').filter({ hasText: 'Remote Codex' }).first().isVisible();
+    }, '等待扩展激活');
+    // 确认信任后焦点在信任编辑器。此时从状态栏打开侧栏，另外两种入口通过命令面板打开编辑器。
+    await sleep(1000);
+    if (managingTrust && await page.locator('.monaco-modal-editor-block').count()) {
+      // 新版 VS Code 在模态编辑器中管理工作区信任。确认成功后先关闭该编辑器，再操作状态栏。
+      await page.keyboard.press('Escape');
+      await page.locator('.monaco-modal-editor-block').first().waitFor({ state: 'hidden' });
+    }
+    if (mode === 'unc' || diff || (development && legacy === 'questions')) {
+      await page.locator('.statusbar-item').filter({ hasText: 'Remote Codex' }).first().click();
+    } else {
+      await page.keyboard.press('F1');
+      await page.locator('.quick-input-widget input').first().fill('>Remote Codex: 在编辑器中打开聊天');
+      await page.locator('.quick-input-list .monaco-list-row').filter({ hasText: '在编辑器中打开聊天' }).first().click();
+    }
+    const frame = await wait(async () => {
+      for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0)) return f;
+    }, 'Remote Codex Webview');
+    if (legacy === 'questions') {
+      const card = frame.locator('.question');
+      const field = card.locator('textarea');
+      const prompt = frame.locator('#prompt');
+      const shot = async name => card.screenshot({ path: join(shots, mode + '-' + name + '.png') });
+      await frame.locator('#add').click();
+      await frame.locator('#addPlan').click();
+      const plan = frame.locator('#planMode');
+      await plan.hover();
+      assert.equal(await plan.getAttribute('aria-label'), '关闭计划模式');
+      assert.ok(await plan.locator('svg').isHidden());
+      await plan.click();
+      await plan.waitFor({ state: 'hidden' });
+      await prompt.fill('准备发布扩展');
+      await prompt.press('Enter');
+      await card.waitFor();
+      assert.equal(await card.locator('.choice').count(), 2);
+      assert.ok(await card.locator('.primary').isDisabled());
+      await shot('提问');
+      await card.locator('.suggested').waitFor({ timeout: 16000 });
+      assert.equal(await card.locator('.choice').last().getAttribute('aria-checked'), 'true');
+      await shot('待确认');
+      await field.fill('先继续可以独立完成的工作');
+      assert.equal(await card.locator('.choice[aria-checked=true]').count(), 0);
+      await card.locator('.primary').click();
+      await frame.locator('#timeline .user').filter({ hasText: '先继续可以独立完成的工作' }).waitFor();
+      await card.locator('.question-title').filter({ hasText: '报告使用哪种格式' }).waitFor();
+      await frame.locator('#interrupt').waitFor();
+      await prompt.fill('补充要求');
+      assert.ok(await frame.locator('#send').isVisible());
+      assert.ok(await frame.locator('#interrupt').isHidden());
+      await prompt.fill('');
+      assert.ok(await frame.locator('#interrupt').isVisible());
+      await shot('工具提问');
+      await frame.locator('#autoResult').filter({ hasText: 'ChatGPT 已选 · 详细' }).waitFor({ timeout: 16000 });
+      assert.equal(await card.count(), 0);
+      console.log('真实工作台超时推荐、改写确认、工具选择题自动选择通过');
+      return;
+    }
+    if (diff) {
+      if (legacy === 'diff' && await page.locator('.part.sidebar:visible').count()) {
+        await page.keyboard.press('Control+b');
+        await page.locator('.part.sidebar:visible').waitFor({ state: 'hidden' });
+      }
+      await frame.locator('#changeFiles').filter({ hasText: '此智能体修改了 3 个文件' }).waitFor();
+      assert.equal(await frame.locator('#changeLines').textContent(), '+4  -2');
+      await frame.locator('#viewChanges').click();
+      assert.equal(await frame.locator('#changeList .change').count(), 3);
+      await frame.locator('#viewChanges').click();
+      const file = frame.locator('#timeline .change').filter({ hasText: 'price.ts' });
+      await frame.locator('#timeline .changes > summary').click();
+      await file.locator('summary code').click();
+      await file.locator('.addition').dblclick();
+      await sleep(400);
+      assert.equal(await page.locator('.monaco-diff-editor:visible').count(), 0, '双击代码不能打开对比');
+      await file.locator('.open-file + .review-file').click();
+      const left = page.locator('.monaco-diff-editor:visible .original .view-lines').first();
+      const right = page.locator('.monaco-diff-editor:visible .modified .view-lines').first();
+      await right.waitFor();
+      await sleep(800);
+      const path = name => join(shots, 'VSCode-' + mode.toUpperCase() + '-' + legacy + '-' + name + '.png');
+      await page.screenshot({ path: path('左右对比'), scale: 'css' });
+      const l = await left.boundingBox(), r = await right.boundingBox();
+      console.log('对比区坐标', l?.x, r?.x);
+      assert.ok(l && r && r.x > l.x + 60, '两个编辑区应左右排列');
+      assert.match(await left.innerText(), /return\s+price\s+\+\s+quantity/);
+      assert.match(await right.innerText(), /return\s+price\s+\*\s+quantity/);
+      for (const side of [left, right]) assert.match(await side.innerText(), /计算商品总价/);
+      await file.locator('.open-file').click();
+      await page.locator('.monaco-diff-editor:visible').first().waitFor({ state: 'hidden' });
+      const editor = page.locator('.editor-instance .monaco-editor:visible .view-lines').first();
+      await editor.waitFor();
+      assert.match(await editor.innerText(), /return\s+price\s+\*\s+quantity/);
+      assert.equal(await file.locator('pre').isVisible(), true);
+      await page.screenshot({ path: path('打开文件'), scale: 'css' });
+      if (mode === 'unc' || development) {
+        // 在隔离工程的编辑器里临时输入再撤销，确认按钮打开了可编辑文件。
+        await page.keyboard.press('Control+End');
+        await page.keyboard.insertText('// 可编辑');
+        await wait(async () => (await editor.innerText()).includes('可编辑'), '打开真实文件进行编辑');
+        await page.keyboard.press('Control+z');
+        await wait(async () => !(await editor.innerText()).includes('可编辑'), '撤销临时输入');
+      } else {
+        assert.match(await page.locator('.tab.active').first().innerText(), /远程只读/);
+      }
+      const gone = frame.locator('#timeline .change').filter({ hasText: 'gone.ts' });
+      await gone.locator('.review-file').click();
+      await page.locator('.tab.active').filter({ hasText: /gone\.ts.*文件不存在/ }).first().waitFor();
+      await right.waitFor();
+      await left.waitFor();
+      await sleep(500);
+      assert.ok((await right.boundingBox()).x > (await left.boundingBox()).x + 60);
+      for (const side of [left, right]) assert.equal((await side.innerText()).trim(), '', '缺失文件须留空');
+      assert.equal(await gone.locator('pre').isVisible(), false);
+      await page.screenshot({ path: path('文件不存在'), scale: 'css' });
+      await gone.locator('.open-file').click();
+      await page.locator('.monaco-diff-editor:visible').first().waitFor({ state: 'hidden' });
+      await page.locator('.tab.active').filter({ hasText: /gone\.ts.*文件不存在/ }).first().waitFor();
+      assert.equal((await editor.innerText()).trim(), '');
+      console.log(mode, legacy, '双击不触发对比、阅览按钮、打开文件和缺失文件空白页通过');
+      return;
+    }
+    if (legacy === 'busy') {
+      await frame.locator('#settingsNote').filter({ hasText: '旧版服务仍在工作' }).waitFor();
+      await frame.locator('#add').click();
+      await frame.locator('#addMenu').waitFor();
+      assert.equal(await frame.locator('#addMain > button').count(), 4);
+      await frame.locator('#add').click();
+      await frame.locator('#mode').click();
+      await frame.locator('#options').waitFor();
+      assert.equal(await frame.locator('#options [data-access]:visible').count(), 3);
+      await frame.locator('#mode').click();
+      writeFileSync(join(root, 'old-menu-checked'), '');
+    }
+    await wait(async () => (await frame.locator('#info dd').allTextContents()).includes(version), '正确的常驻服务版本');
+    if (legacy === 'busy') await frame.locator('#timeline').getByText('旧版任务正常完成', { exact: true }).waitFor();
+    await wait(async () => (await frame.locator('#model').innerText()).includes('GPT-6.3 Astra'), '模型目录');
+    assert.ok((await frame.locator('#connection').innerText()).includes(mode === 'ssh' ? 'SSH' : 'WSL'));
+    const model = frame.locator('#model');
+    const access = frame.locator('#mode');
+    assert.equal(await access.innerText(), '完全访问');
+    await access.click();
+    await frame.locator('#options').waitFor();
+    assert.equal(await frame.locator('#options [data-access]:visible:enabled').count(), 3);
+    assert.equal(await frame.locator('#options [data-access=full]').getAttribute('aria-pressed'), 'true');
+    await access.click();
+    // 文件只放在 WSL/SSH 的执行目录。Windows 映射目录为空，避免搜索误用本机路径。
+    await frame.locator('#add').click();
+    await frame.locator('#addMenu').waitFor();
+    await frame.locator('#addSketch').hover();
+    await frame.locator('body').screenshot({ path: join(shots, 'VSCode-' + mode.toUpperCase() + '-添加.png') });
+    await frame.locator('#fileSearch').fill('菜单检查');
+    await frame.locator('#fileResults .add-row').filter({ hasText: '菜单检查.txt' }).first().click();
+    await frame.locator('#attachments').getByText('菜单检查.txt').waitFor();
+    await frame.locator('#add').click();
+    await frame.locator('#addFile').click();
+    await frame.locator('#fileResults .add-row').filter({ hasText: '截图' }).first().click();
+    await frame.locator('#fileDone').click();
+    await frame.locator('#attachments').getByText('截图').waitFor();
+    await frame.locator('#add').click();
+    await frame.locator('#addSketch').click();
+    const canvas = frame.locator('#sketch');
+    await canvas.waitFor();
+    const bounds = await canvas.boundingBox();
+    await page.mouse.move(bounds.x + 22, bounds.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 94, bounds.y + 52, { steps: 15 });
+    await page.mouse.up();
+    await frame.locator('#saveSketch').click();
+    await frame.locator('#attachments').getByText('草图').waitFor();
+    console.log('已通过添加菜单附加执行端文件、文件夹和手绘草图');
+    const setAccess = async (id, label) => {
+      await access.click();
+      await frame.locator('#options [data-access=' + id + ']').click();
+      await wait(async () => (await access.innerText()) === label, '设置为' + label);
+    };
+    await model.click();
+    await frame.locator('#effort').waitFor();
+    await wait(async () => (await frame.locator('#effortDots i').count()) === 6, '模型弹窗的六档强度');
+    await frame.locator('#effort').press('End');
+    await frame.locator('#effort').press('ArrowLeft');
+    assert.equal(await frame.locator('#effortLabel').innerText(), 'Max');
+    if (mode === 'ssh') {
+      await frame.locator('#speed').click();
+      await frame.locator('#modelRows button').filter({ hasText: '快速' }).first().click();
+    }
+    // 浮层位于模型按钮上方，覆盖部分输入框。再次点击触发按钮收起浮层。
+    await model.click();
+    await frame.locator('#modelMenu').waitFor({ state: 'hidden' });
+    await frame.locator('#prompt').fill('查看 WSL 和 SSH 的四张测试图片');
+    await frame.locator('#send').click();
+    await frame.locator('#timeline .picture-thumbnail img').nth(3).waitFor({ timeout: 20000 });
+    const sizes = await frame.locator('#timeline .picture-thumbnail img').evaluateAll(imgs => imgs.map(i => i.naturalWidth));
+    assert.ok(sizes.length === 4 && sizes.every(n => n > 0));
+    await wait(() => model.isEnabled(), '模型重新可用');
+    await model.click();
+    await frame.locator('#effort').waitFor();
+    assert.equal(await frame.locator('#effortLabel').innerText(), 'Max');
+    console.log('VS Code 实际 Webview 已显示 Max 和图片宽度', sizes);
+    // 仅截取扩展自身区域，不记录系统桌面、其他 VS Code 窗口或个人工作区。
+    const save = name => frame.locator('body').screenshot({ path: join(shots, 'VSCode-' + mode.toUpperCase() + '-' + name + '.png') });
+    await model.click();
+    await frame.locator('#modelMenu').waitFor({ state: 'hidden' });
+    await frame.locator('#timeline .picture-thumbnail').first().click();
+    await frame.locator('#pictureViewer').waitFor();
+    await frame.locator('#closePicture').click();
+    await access.click();
+    await frame.locator('#options').waitFor();
+    await save('审批方式');
+    await access.click();
+    await setAccess('ask', '请求批准');
+    const submit = async text => {
+      await frame.locator('#prompt').fill(text);
+      await frame.locator('#send').click();
+      await frame.locator('#interrupt').waitFor();
+    };
+    await submit('检查跨会话的审批和推理强度');
+    await setAccess('auto', '帮我批准');
+    await setAccess('ask', '请求批准');
+    await model.click();
+    await frame.locator('#effort').press('Home');
+    await frame.locator('#effort').press('ArrowRight');
+    await frame.locator('#effort').press('ArrowRight');
+    await model.click();
+    await wait(async () => (await model.innerText()).includes('高'), '运行中选择高强度');
+    await frame.locator('#new').click();
+    await frame.locator('#interrupt').waitFor({ state: 'hidden' });
+    assert.equal(await access.innerText(), '完全访问');
+    await submit('第二条会话独立运行');
+    const pending = frame.locator('#otherRequest');
+    await pending.waitFor();
+    await pending.click();
+    await frame.locator('.approval .countdown').waitFor();
+    assert.ok((await frame.locator('.approval .countdown').innerText()).includes('允许本次'));
+    assert.ok((await frame.locator('#activeChats').innerText()).includes('2'));
+    await save('双会话审批');
+    await frame.locator('#autoResult').waitFor({ timeout: 18000 });
+    assert.ok((await frame.locator('#autoResult').innerText()).includes('等待超时'));
+    await frame.locator('#activeChats').waitFor({ state: 'hidden' });
+    await frame.locator('#history').click();
+    await frame.locator('#quickList .recent').filter({ hasText: '第二条会话独立运行' }).first().click();
+    await frame.locator('#timeline').getByText('第二条会话独立完成', { exact: true }).waitFor();
+  } catch (error) {
+    console.error('测试窗口数', browser?.contexts().flatMap(c => c.pages()).length);
+    const logs = join(profile, 'logs');
+    if (existsSync(logs)) for (const folder of readdirSync(logs)) {
+      const log = join(logs, folder, 'main.log');
+      if (existsSync(log)) console.error(readFileSync(log, 'utf8').slice(-480));
+    }
+    if (page) {
+      console.error('工作台对话框', (await page.locator('.monaco-dialog-box:visible').allInnerTexts()).join(' ').slice(0, 180));
+      for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0))
+        console.error('工作台状态', (await f.locator('body').innerText()).slice(-400));
+    }
+    throw error;
+  } finally {
+    await page?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await sleep(900);
+    if (proc.exitCode === null) proc.kill();
+  }
+}
+run().catch(e => { console.error(e); process.exitCode = 1; });

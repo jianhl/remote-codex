@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!-- 只从扩展目录读取脚本和样式。模型输出不能加载网络资源或执行脚本。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob:; style-src {{source}}; script-src 'nonce-{{nonce}}';">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="{{css}}">
+  <title>Remote Codex</title>
+</head>
+<body>
+  <header id="top">
+    <button id="back" title="返回聊天列表" aria-label="返回" hidden></button>
+    <strong id="title">聊天</strong>
+    <div class="grow"></div>
+    <button id="activeChats" title="查看执行中的会话" hidden></button>
+    <button id="toggle" title="任务与服务信息" aria-label="任务与服务信息"></button>
+    <button id="history" title="最近聊天与全部工程" aria-label="工程会话" disabled></button>
+    <button id="settings" title="设置" aria-label="设置"></button>
+    <button id="new" title="新聊天" aria-label="新聊天" disabled></button>
+  </header>
+  <div id="quick" class="popup" hidden>
+    <input id="quickSearch" type="search" placeholder="搜索最近聊天" aria-label="搜索最近聊天">
+    <div id="quickList"></div>
+    <button id="browse">查看工程会话</button><button id="all">全部工程</button>
+  </div>
+  <main>
+    <section id="chat">
+      <div id="scroll">
+        <div id="empty">
+          <div id="recent"></div>
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M14 8Q7 8 7 15v16q0 7 7 7h3v5l8-5h9q7 0 7-7V15q0-7-7-7Z M16 18l5 5-5 5m10 0h6"/></svg>
+        </div>
+        <div id="timeline"></div>
+      </div>
+      <footer>
+        <div id="alert" role="alert" hidden><span></span><button id="reconnect">重新连接</button></div>
+        <button id="otherRequest" hidden></button>
+        <div id="autoResult" role="status" hidden></div>
+        <div id="approvals" aria-live="polite"></div>
+        <div id="settingsNote" role="status" hidden></div>
+        <section id="changeSummary" aria-label="当前会话的文件变更" hidden>
+          <div class="summary-line">
+            <span id="changeFiles"></span>
+            <span id="changeLines"></span>
+            <button id="viewChanges" aria-expanded="false" aria-controls="changeList">查看变更</button>
+          </div>
+          <div id="changeList" class="changes" hidden></div>
+        </section>
+        <div id="environment">
+          <!-- 电脑图标、连接状态和箭头共享一个原生按钮。点击文字或用键盘操作都可展开。 -->
+          <button id="connectionMenu" popovertarget="usageMenu" aria-haspopup="dialog"
+              aria-controls="usageMenu" aria-expanded="false" title="查看 ChatGPT 用量">
+            <span id="computer" aria-hidden="true"></span><span id="connection">连接中</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+          </button>
+          <div class="grow"></div>
+          <button id="project" title="查看工程会话"></button>
+          <button id="choose" title="切换工程" hidden>切换</button>
+        </div>
+        <div id="composer">
+          <div id="attachments"></div>
+          <textarea id="prompt" rows="2" maxlength="32000" placeholder="随心输入" aria-label="消息" disabled></textarea>
+          <div class="controls">
+            <button id="add" title="添加" aria-label="添加" popovertarget="addMenu"
+              aria-controls="addMenu" aria-expanded="false" aria-haspopup="dialog" disabled></button>
+            <button id="mode" title="审批方式" aria-label="审批方式" popovertarget="options"
+              aria-controls="options" aria-expanded="false" aria-haspopup="dialog" disabled>完全访问</button>
+            <button id="planMode" aria-label="关闭计划模式" hidden><span>计划</span></button>
+            <div class="grow"></div>
+            <button id="model" title="选择模型和推理强度" aria-label="模型与推理强度" popovertarget="modelMenu"
+              aria-controls="modelMenu" aria-expanded="false" aria-haspopup="dialog" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></svg>
+              <span>默认模型</span><em></em>
+            </button>
+            <button id="ide" title="附加当前文件或所选代码" aria-label="IDE 上下文"></button>
+            <button id="send" class="primary" aria-label="发送" title="发送" disabled></button>
+            <button id="interrupt" title="中断任务" aria-label="中断任务" hidden></button>
+          </div>
+        </div>
+      </footer>
+    </section>
+    <aside hidden>
+      <h2>任务 <span id="count"></span></h2>
+      <div id="tasks"></div>
+      <section id="info"><h2>常驻服务</h2><dl></dl>
+        <div class="access-more">
+          <button data-access="readOnly" title="只读沙箱，禁止直接写入">只读</button>
+          <button id="approvalSettings" title="更改自动处理的等待时间和默认决定">审批超时设置</button>
+        </div>
+        <button id="editor">在编辑器中打开聊天</button>
+      </section>
+    </aside>
+  </main>
+  <section id="options" popover="auto" role="dialog" aria-labelledby="modeTitle">
+    <div class="access-heading">
+      <span id="modeTitle">应如何批准 Codex 操作？</span>
+      <button id="permissionsHelp">了解更多</button>
+    </div>
+    <button data-access="ask"><span>请求批准<small>编辑外部文件和使用互联网时始终询问</small></span></button>
+    <button data-access="auto"><span>帮我批准<small>仅对检测到的风险操作请求批准</small></span></button>
+    <button data-access="full" title="远程连接时，权限作用于实际执行 Codex 的主机"><span>完全访问权限<small>可不受限制地访问互联网和你电脑上的任何文件</small></span></button>
+  </section>
+  <!-- 添加菜单与输入框同宽。下半部分直接使用执行端提供的工具和工程文件。 -->
+  <section id="addMenu" popover="auto" role="dialog" aria-label="添加">
+    <div id="addMain">
+      <div class="add-heading">添加</div>
+      <button id="addFile" class="add-row"><span>文件和文件夹</span></button>
+      <button id="addGoal" class="add-row"><span>目标</span><small>设置要持续追求的目标</small></button>
+      <button id="addPlan" class="add-row"><span>计划模式</span><small>开启计划模式</small></button>
+      <button id="addSketch" class="add-row"><span>绘图</span><small>绘制草图</small></button>
+      <div class="add-heading">插件</div>
+      <div id="plugins" aria-live="polite"></div>
+      <div class="add-heading">应用</div>
+      <div id="apps" aria-live="polite"></div>
+      <div class="add-heading">文件</div>
+    </div>
+    <div id="fileNav" hidden>
+      <button id="fileBack" aria-label="返回"></button>
+      <span id="directory"></span>
+      <button id="pickText" title="选择当前 VS Code 工作区的文本文件，随消息附上原文">附加文本</button>
+      <button id="fileDone">完成</button>
+    </div>
+    <input id="fileSearch" type="search" placeholder="输入内容搜索文件" aria-label="搜索工程文件" maxlength="256" autocomplete="off">
+    <div id="fileResults" aria-live="polite"></div>
+  </section>
+  <dialog id="goalDialog" class="add-dialog" aria-labelledby="goalTitle">
+    <strong id="goalTitle">目标</strong>
+    <p>Codex 会持续追求这个目标。保存后可能立即开始执行，输入框中的草稿会保留。</p>
+    <textarea id="objective" maxlength="4000" placeholder="设置要持续追求的目标" aria-label="目标内容" autofocus></textarea>
+    <div class="dialog-actions">
+      <button id="clearGoal">清除目标</button>
+      <div class="grow"></div><button id="cancelGoal">取消</button>
+      <button id="saveGoal" class="primary">设置并启动</button>
+    </div>
+  </dialog>
+  <dialog id="sketchDialog" class="add-dialog" aria-labelledby="sketchTitle">
+    <strong id="sketchTitle">绘制草图</strong>
+    <div class="dialog-actions">
+      <button id="pen" aria-pressed="true">画笔</button><button id="eraser" aria-pressed="false">橡皮擦</button>
+      <button id="undoSketch">撤销</button><button id="resetSketch">清空</button>
+    </div>
+    <canvas id="sketch" width="960" height="540" aria-label="绘图区域"></canvas>
+    <div class="dialog-actions">
+      <div class="grow"></div><button id="cancelSketch">取消</button>
+      <button id="saveSketch" class="primary">添加草图</button>
+    </div>
+  </dialog>
+  <!-- 浮层和触发器分离。持续接收会话快照时保留滑杆焦点和用户正在拖动的手柄。 -->
+  <section id="modelMenu" popover="auto" role="dialog" aria-label="模型与推理强度">
+    <div id="modelMain">
+      <button id="speed" title="生成速度" aria-label="生成速度">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></svg>
+      </button>
+      <strong id="effortLabel" aria-live="polite"></strong>
+      <button id="pickModel" aria-label="选择模型"><span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <div id="effortTrack">
+        <div id="effortDots" aria-hidden="true"></div>
+        <input type="range" id="effort" aria-label="推理强度" min="0" step="1">
+      </div>
+      <small id="modelHint"></small>
+    </div>
+    <div id="modelList" hidden>
+      <div class="picker-head">
+        <button id="modelBack" aria-label="返回推理强度"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+        <strong id="listTitle"></strong>
+        <button id="refreshModels" title="刷新模型" aria-label="刷新模型">
+          <svg viewBox="0 0 24 24"><path d="M20 5v6h-6M20 11a8 8 0 1 0-2 6"/></svg>
+        </button>
+      </div>
+      <div id="modelRows"></div>
+    </div>
+  </section>
+  <dialog id="pictureViewer" aria-label="图片预览">
+    <div><span></span><button id="closePicture" aria-label="关闭图片">✕</button></div>
+    <div id="pictureCanvas"><img alt=""></div>
+  </dialog>
+  <!-- 浏览器原生浮层负责 Esc、外部点击和焦点返回，避免用量菜单挤压输入框或覆盖在工程对话框上。 -->
+  <section id="usageMenu" popover="auto" role="dialog" aria-labelledby="usageTitle">
+    <div class="usage-head">
+      <strong id="usageTitle">ChatGPT 用量</strong>
+      <div class="grow"></div>
+      <button id="usageRefresh" title="刷新用量" aria-label="刷新用量">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M20 11a8 8 0 1 0-2 6"/></svg>
+      </button>
+      <button id="usageClose" popovertarget="usageMenu" popovertargetaction="hide" title="关闭" aria-label="关闭用量菜单">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12m0-12L6 18"/></svg>
+      </button>
+    </div>
+    <div id="usageSource"></div>
+    <div id="usageContent" aria-live="polite"></div>
+    <div class="usage-nav">
+      <button id="usageProjects">全部工程</button>
+      <button id="usageDetails">任务与服务信息</button>
+    </div>
+  </section>
+  <!-- 原生 dialog 提供焦点隔离与 Escape 关闭。预览不触发加载，不会改变当前对话。 -->
+  <dialog id="library" aria-labelledby="libraryTitle">
+    <header>
+      <strong id="libraryTitle">工程会话</strong>
+      <button id="local">当前工程</button>
+      <button id="global">全部工程</button>
+      <small id="scope"></small>
+      <div class="grow"></div>
+      <button id="refresh">刷新</button>
+      <button id="close" aria-label="关闭">✕</button>
+    </header>
+    <section id="catalog" hidden>
+      <div id="filters">
+        <input type="search" id="projectSearch" placeholder="查找工程名或完整路径" aria-label="查找工程">
+        <small id="totals"></small>
+      </div>
+      <div id="projects"></div>
+      <button id="nextProjects" hidden>继续统计并加载更多工程</button>
+    </section>
+    <div id="browser">
+      <section id="choices">
+        <input type="search" id="search" aria-label="筛选会话" placeholder="筛选已列出的标题或 ID">
+        <div id="sessions"></div>
+        <button id="more" hidden>加载更多</button>
+      </section>
+      <section id="reader">
+        <div id="preview"></div>
+        <div id="decision">
+          <small id="help"></small>
+          <button id="older" hidden>更早</button>
+          <button id="newer" hidden>较新</button>
+          <button id="load" class="primary" disabled>加载会话</button>
+        </div>
+      </section>
+    </div>
+    <div id="problem" role="alert" hidden></div>
+  </dialog>
+  <script nonce="{{nonce}}" src="{{js}}"></script>
+</body>
+</html>

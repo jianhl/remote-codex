@@ -1,0 +1,305 @@
+import type { Usage } from './usage';
+
+export { version } from '../package.json';
+
+/** 三处共享的最小数据结构。Webview 只能发业务操作，不能直接构造 App Server RPC。 */
+export type Id = number | string;
+export type Decision = 'accept' | 'decline';
+export type Access = 'ask' | 'auto' | 'full' | 'readOnly';
+export interface Settings {
+  model?: string;
+  effort?: string;
+  serviceTier?: string | null;
+  access?: Access;
+  plan?: boolean;
+}
+export type FileRef = { type: 'file' | 'folder'; path: string };
+export type ToolRef = { type: 'app' | 'plugin'; id: string };
+export type CatalogItem = ToolRef & { name: string; description: string; icon?: string };
+export type Attachment = FileRef | ToolRef | { type: 'sketch'; url: string };
+export interface Goal { objective: string; status: string }
+interface Submission { text: string; attachments?: Attachment[] }
+// 仅由扩展宿主根据 VS Code 的可见性事件和用户设置发送。不能把网页消息当作前端在线凭据。
+export interface Presence {
+  type: 'presence';
+  visible: boolean;
+  timeoutSeconds: number;
+  decision: Decision;
+  autoSelect?: boolean;
+}
+export function validPresence(value: unknown): value is Presence {
+  const p = value as Presence;
+  return p?.type === 'presence' && typeof p.visible === 'boolean' && Number.isInteger(p.timeoutSeconds)
+    && p.timeoutSeconds >= 1 && p.timeoutSeconds <= 3600 && (p.decision === 'accept' || p.decision === 'decline')
+    && (p.autoSelect === undefined || typeof p.autoSelect === 'boolean');
+}
+export type Action =
+  | ({ type: 'send'; threadId: string | null; readOnly?: boolean } & Settings & Submission)
+  | ({ type: 'goal'; threadId: string | null; objective: string | null } & Settings)
+  | ({ type: 'settings'; threadId: string; turnId: string | null } & Settings)
+  | ({ type: 'steer'; threadId: string; turnId: string } & Submission)
+  | { type: 'answer'; token: string; answers: string[] | null }
+  | { type: 'reply'; token: string; answers: string[] | null }
+  | { type: 'switch'; threadId: string | null }
+  | { type: 'interrupt'; threadId?: string; turnId: string }
+  | { type: 'decide'; token: string; decision: Decision }
+  | { type: 'stop' };
+
+/** 目录查询与当前会话分开。预览是单个窗口的临时数据，不能广播给所有客户端。 */
+export type Query =
+  | { type: 'usage' }
+  | { type: 'models' }
+  | { type: 'plugins'; threadId: string | null }
+  | { type: 'apps'; threadId: string | null }
+  | { type: 'files'; directory: string; search?: string }
+  // 仅允许扩展宿主从已确认的 Markdown 引用构造，网页不能直接发此查询。
+  | { type: 'image'; source: string }
+  // 本地映射的工程文件由宿主根据变更记录定位，只向发起请求的编辑器返回正文。
+  | { type: 'changeText'; path: string }
+  | { type: 'projects'; cursor: string | null }
+  | { type: 'browse'; cursor: string | null; project?: string; find?: string }
+  | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
+export interface Project {
+  cwd: string;
+  name: string;
+  count: number;
+  updated: number;
+}
+export interface Summary extends Binding {
+  title: string;
+  source: string;
+  status: string;
+}
+export interface ModelOption {
+  name: string;
+  id: string;
+  efforts: string[];
+  defaultEffort?: string;
+  isDefault: boolean;
+  tiers?: { id: string; name: string; description: string }[];
+  defaultTier?: string | null;
+}
+export interface ModelDefaults {
+  model?: string;
+  effort?: string;
+  serviceTier?: string | null;
+}
+export type Answer =
+  | Usage
+  | { type: 'plugins' | 'apps'; items: CatalogItem[] }
+  | { type: 'files'; items: FileRef[]; more: boolean }
+  | { type: 'models'; models: ModelOption[]; defaults?: ModelDefaults }
+  | { type: 'image'; mime: string; base64: string }
+  | { type: 'changeText'; text: string | null }
+  | { type: 'projects'; projects: Project[]; next: string | null }
+  | { type: 'page'; cwd: string; rows: Summary[]; next: string | null }
+  | { type: 'preview'; cwd: string; threadId: string; tasks: Task[]; next: string | null };
+
+export function validQuery(value: unknown): value is Query {
+  if (!value || typeof value !== 'object') return false;
+  const q = value as Query;
+  if (q.type === 'models' || q.type === 'usage') return true;
+  if (q.type === 'plugins' || q.type === 'apps')
+    return q.threadId === null || typeof q.threadId === 'string' && !!q.threadId && q.threadId.length <= 256;
+  if (q.type === 'files') return (q.directory === '' || validPath(q.directory)) &&
+    (q.search === undefined || typeof q.search === 'string' && !!q.search.trim() && q.search.length <= 256);
+  if (q.type === 'image') return typeof q.source === 'string' && !!q.source && q.source.length <= 8192;
+  if (q.type === 'changeText') return validPath(q.path);
+  if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
+  if (q.type === 'browse' && q.find !== undefined && typeof q.find !== 'string') return false;
+  if (q.type === 'browse' || q.type === 'projects') return q.cursor === null || typeof q.cursor === 'string';
+  return q.type === 'preview' && typeof q.threadId === 'string'
+    && (q.cursor == null || typeof q.cursor === 'string');
+}
+
+/** 新增、删除的 diff 是完整文件正文，修改则是统一差异格式，不能仅按行首的正负号推断。 */
+export interface FileChange {
+  path: string;
+  kind?: { type: 'add' | 'delete' } | { type: 'update'; move_path?: string | null };
+  diff: string;
+  truncated?: boolean;
+}
+
+export interface Entry {
+  id: string;
+  clientId?: string;
+  startedAtMs?: number;
+  kind: 'user' | 'assistant' | 'command' | 'files' | 'plan' | 'tool';
+  text: string;
+  output?: string;
+  changes?: FileChange[];
+  questions?: { title: string; options?: string[] | null }[];
+  phase?: string;
+  status?: string;
+}
+export interface Task {
+  id: string;
+  status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
+  entries: Entry[];
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
+  error?: string;
+  plan?: { step: string; status: string }[];
+}
+/** 问题结构来自 App Server。网页只按数组序号提交答案，不能选择服务器的请求 ID。 */
+export interface Question {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: { label: string; description: string }[] | null;
+}
+// 普通消息中的提问只提供下一轮回复建议，不能用它回复工具或授权。
+export interface ReplyCard {
+  token: string;
+  turnId: string;
+  questions: Question[];
+  numbered: boolean;
+  deadline?: number;
+  defaultLabel?: string;
+  choosing?: boolean;
+  suggested?: (string | null)[];
+  note?: string;
+}
+export interface Approval {
+  autoSelect?: boolean;
+  deadline?: number;
+  defaultLabel?: string;
+  defaultAnswers?: (string | null)[];
+  choosing?: boolean;
+  canAccept?: boolean;
+  questions?: Question[];
+  // 不把服务器 RPC id 暴露给网页。随机令牌只对应当前这一次、这一个待审批请求。
+  token: string;
+  title: string;
+  detail: string;
+  reason: string;
+  turnId: string;
+}
+export interface Binding {
+  id: string;
+  updated: number;
+}
+export interface State {
+  // 这是实际处理消息的常驻进程版本，可能与刚安装的 VSIX 不一致。
+  agentVersion?: string;
+  // 同一工程的活动列表只有标题与待处理状态。每个窗口只接收自己选中线程的消息正文。
+  running?: { id: string; title: string; pending?: 'approval' | 'question'; deadline?: number }[];
+  serverTime?: number;
+  supportsSettings?: boolean;
+  supportsAdd?: boolean;
+  goal?: Goal;
+  plan?: boolean;
+  access?: Access | 'custom';
+  // 线程选择与执行中的有效设置可能不同，例如已选择完全访问，当前轮仍在工作区沙箱内。
+  live?: ModelDefaults & { access?: Access | 'custom'; plan?: boolean };
+  settingsNote?: string;
+  autoResult?: string;
+  replyCard?: ReplyCard;
+  // 老版服务不会发送此标记。快照只通告能力，用量结果只发给请求方。
+  supportsUsage?: boolean;
+  supportsSubmissionTime?: boolean;
+  supportsSteer?: boolean;
+  supportsImages?: boolean;
+  supportsChangeText?: boolean;
+  supportsQuestionCards?: boolean;
+  supportsServiceTier?: boolean;
+  connections?: number;
+  executionHost?: string;
+  shared?: boolean;
+  pid: number;
+  codexPid?: number;
+  cwd: string;
+  ready: boolean;
+  threadId: string | null;
+  turnId: string | null;
+  model: string;
+  effort?: string;
+  serviceTier?: string | null;
+  history: Binding[];
+  tasks: Task[];
+  approvals: Approval[];
+  notice: string;
+  context?: { used: number; limit: number };
+}
+
+/** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
+export function needsServiceUpgrade(s: State, mapped = false) {
+  return !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || (mapped && !s.supportsChangeText);
+}
+
+/** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */
+export function idleForUpgrade(s: State) {
+  return s.ready === true && Number.isSafeInteger(s.pid) && s.pid > 0 && s.turnId === null
+    && Array.isArray(s.approvals) && !s.approvals.length && !s.running?.length
+    && Array.isArray(s.tasks) && !s.tasks.some(t => t.status === 'inProgress') && s.goal?.status !== 'active';
+}
+export type Packet =
+  | { type: 'state'; state: State }
+  | { type: 'ack'; id: number; error?: string; answer?: Answer };
+
+export function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 执行主机统一使用正斜杠表示相对路径。后端仍需检查符号链接和文件类型。 */
+export function validPath(path: unknown): path is string {
+  return typeof path === 'string' && path.length <= 4096 && !/[\\:\x00-\x1f]/.test(path)
+    && path.split('/').every(part => !!part && part !== '.' && part !== '..');
+}
+
+function validSubmission({ text, attachments }: Submission) {
+  if (typeof text !== 'string' || text.length > 32000) return false;
+  if (attachments === undefined) return !!text.trim();
+  if (!Array.isArray(attachments) || attachments.length > 16 || !text.trim() && !attachments.length) return false;
+  let bytes = 0;
+  return attachments.every(a => {
+    if (a?.type === 'file' || a?.type === 'folder') return validPath(a.path);
+    if (a?.type === 'app' || a?.type === 'plugin') return typeof a.id === 'string' && /^[\w.@-]{1,256}$/.test(a.id);
+    if (a?.type !== 'sketch' || typeof a.url !== 'string') return false;
+    bytes += a.url.length;
+    return bytes <= 2800000 && /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(a.url);
+  });
+}
+
+/** 两道检查分别放在 Webview 边界和套接字边界，不能依赖前端禁用按钮来保护后台。 */
+export function validAction(value: unknown): value is Action {
+  if (!value || typeof value !== 'object') return false;
+  const a = value as Action;
+  switch (a.type) {
+    case 'settings':
+    case 'goal':
+    case 'send':
+      return (a.threadId === null || typeof a.threadId === 'string' && !!a.threadId)
+        && (a.type === 'send' ? validSubmission(a)
+        && (a.readOnly === undefined || typeof a.readOnly === 'boolean' && a.access === undefined)
+        : a.type === 'goal' ? a.objective === null ? !!a.threadId :
+          typeof a.objective === 'string' && !!a.objective.trim() && a.objective.length <= 4000
+        : typeof a.threadId === 'string' && !!a.threadId && (a.turnId === null || typeof a.turnId === 'string')
+          && (a.plan !== undefined || a.access !== undefined || a.model !== undefined || a.effort !== undefined || a.serviceTier !== undefined))
+        && (a.plan === undefined || typeof a.plan === 'boolean')
+        && (a.access === undefined || validAccess(a.access))
+        && (a.model === undefined || typeof a.model === 'string' && !!a.model.trim() && a.model.length <= 160)
+        && (a.effort === undefined || typeof a.effort === 'string' && /^[\w.-]{1,30}$/.test(a.effort))
+        && (a.serviceTier === undefined || a.serviceTier === null ||
+          typeof a.serviceTier === 'string' && /^[\w.-]{1,64}$/.test(a.serviceTier));
+    case 'steer': return typeof a.threadId === 'string' && typeof a.turnId === 'string'
+      && validSubmission(a);
+    case 'reply':
+    case 'answer': return typeof a.token === 'string' && (a.answers === null ||
+      Array.isArray(a.answers) && a.answers.length <= 32 && a.answers.every(x => typeof x === 'string'
+        && x.length <= 8000) && a.answers.join('').length <= 32000);
+    case 'switch': return a.threadId === null || typeof a.threadId === 'string';
+    case 'interrupt': return typeof a.turnId === 'string' && !!a.turnId &&
+      (a.threadId === undefined || typeof a.threadId === 'string');
+    case 'decide': return typeof a.token === 'string' && ['accept', 'decline'].includes(a.decision);
+    case 'stop': return true;
+    default: return false;
+  }
+}
+
+export function validAccess(value: unknown): value is Access {
+  return value === 'ask' || value === 'auto' || value === 'full' || value === 'readOnly';
+}

@@ -1,0 +1,177 @@
+/**
+ * 仅替代模型 HTTP 端点。初始化、流事件、工具调用、审批、沙箱、线程落盘均由真实 Codex 完成。
+ * 闸门让测试可以先确认 VS Code / SSH 已退出，再从模型端发出命令或最终答案。
+ */
+import { findCodex } from '../src/executable';
+import { createServer, type ServerResponse } from 'node:http';
+import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export async function until<T>(get: () => T | undefined | null | false, description: string, timeout = 20000) {
+  const limit = Date.now() + timeout;
+  while (Date.now() < limit) {
+    const value = get();
+    if (value) return value;
+    await sleep(60);
+  }
+  throw new Error('等待超时，' + description);
+}
+
+function sse(res: ServerResponse, payload: object) {
+  res.write('data: ' + JSON.stringify(payload) + '\n\n');
+}
+
+function finish(res: ServerResponse, approval: boolean, patch?: string, ask = false, responseText?: string) {
+  const id = randomUUID();
+  const text = responseText ?? ('离线执行完成 · ' + id.slice(0, 8));
+  // 让真实 App Server 执行文件操作，同时可以验证历史恢复时保存的补丁格式。
+  const item = ask ? {
+    type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'request_user_input',
+    arguments: JSON.stringify({ questions: [{ id: 'style', header: '格式', question: '报告使用哪种格式？',
+      options: [{ label: '简短', description: '只显示结论' }, { label: '详细', description: '包括测试过程' }] }] }),
+  } : patch ? {
+    type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'exec_command',
+    arguments: JSON.stringify({ cmd: "apply_patch <<'PATCH'\n" + patch + "\nPATCH" }),
+  } : approval ? {
+    type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'exec_command',
+    arguments: JSON.stringify({
+      cmd: 'printf "remote-codex-approved" > approved.txt',
+      sandbox_permissions: 'require_escalated', justification: '是否允许写入测试标记 approved.txt？',
+    }),
+  } : {
+    type: 'message', id: 'msg_' + id, role: 'assistant', phase: 'final_answer',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+  sse(res, { type: 'response.output_item.added', output_index: 0,
+    item: approval || patch || ask ? item : { ...item, content: [] } });
+  if (!approval && !patch && !ask) {
+    for (const delta of [text.slice(0, 5), text.slice(5)]) {
+      sse(res, { type: 'response.output_text.delta', delta, item_id: item.id, output_index: 0, content_index: 0 });
+    }
+  }
+  sse(res, { type: 'response.output_item.done', output_index: 0, item });
+  sse(res, { type: 'response.completed', response: { id: 'resp_' + id, status: 'completed', output: [item] } });
+  res.end();
+  return text;
+}
+
+/** 官方扩展更新可能删除旧版 PATH 中的目录。端到端测试也要能定位当前安装版本。 */
+function testCli() {
+  const path = process.env.RC_CODEX || spawnSync('which', ['codex'], { encoding: 'utf8' }).stdout?.trim();
+  if (path) {
+    if (!isAbsolute(path)) throw new Error('RC_CODEX 必须填写绝对路径。');
+    accessSync(path, constants.X_OK);
+    return path;
+  }
+  try {
+    const base = join(homedir(), '.vscode-server', 'extensions');
+    const entries: { identifier: { id: string }; relativeLocation: string }[] =
+      JSON.parse(readFileSync(join(base, 'extensions.json'), 'utf8'));
+    const ext = entries.find(e => e.identifier.id === 'openai.chatgpt');
+    if (ext && /^openai\.chatgpt-[\w.-]+$/.test(ext.relativeLocation)) {
+      const cli = join(base, ext.relativeLocation, 'bin', process.arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64', 'codex');
+      accessSync(cli, constants.X_OK);
+      return cli;
+    }
+  } catch { /* 没有安装官方扩展的测试机可以用 RC_CODEX 指定真实 CLI。 */ }
+  throw new Error('未找到测试用 Codex，请在 PATH 中安装或设置 RC_CODEX。');
+}
+
+export async function createFixture() {
+  const windows = process.platform === 'win32';
+  const cli = windows ? findCodex({ setting: process.env.RC_CODEX }) : testCli();
+  const dir = mkdtempSync(join(homedir(), '.remote-codex-test-'));
+  const cwd = join(dir, 'project');
+  const home = join(dir, 'codex-home');
+  const executable = windows ? cli : join(dir, 'codex');
+  mkdirSync(cwd);
+  mkdirSync(home, { mode: 0o700 });
+  const gates: ServerResponse[] = [];
+  let count = 0;
+  let lastModel: { model?: string; effort?: string; tier?: string } = {};
+  let lastInput = { plan: false, image: false, projectFile: false };
+  let next: 'wait' | 'answer' | 'approval' = 'wait';
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || !req.url?.endsWith('/responses')) {
+      res.writeHead(404).end();
+      return;
+    }
+    // 只保留本地测试端点实际收到的模型参数，不记录提示词、指令或命令输出。
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (!req.headers['content-encoding']) {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      lastModel = { model: body.model, effort: body.reasoning?.effort, tier: body.service_tier };
+      // 只检查内置模式和测试文件是否真的抵达模型端，避免把请求内容写入日志。
+      const input = JSON.stringify(body.input);
+      lastInput = { plan: /# Plan Mode|in Plan mode/i.test(input), image: input.includes('"input_image"'),
+        projectFile: input.includes('菜单检查.txt') };
+    }
+    count++;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    sse(res, { type: 'response.created', response: { id: 'resp_' + randomUUID(), status: 'in_progress' } });
+    const behavior = next;
+    next = 'answer';
+    if (behavior === 'wait') {
+      gates.push(res);
+      // 中断任务会直接断开 HTTP 流。移除失效闸门，下一轮才能准确释放自己的请求。
+      res.once('close', () => {
+        const index = gates.indexOf(res);
+        if (index >= 0) gates.splice(index, 1);
+      });
+    }
+    else finish(res, behavior === 'approval');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('测试端口不可用');
+  const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
+  // 使用独立 CODEX_HOME 和本地提供商，不读取现有登录信息，CLI 路径可以包含空格。
+  if (windows) {
+    // Windows 测试运行在独立进程中。用原生 exe 和隔离的 CODEX_HOME，不加载日常账号。
+    process.env.CODEX_HOME = home;
+    for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID']) delete process.env[key];
+  } else writeFileSync(executable, `#!/bin/sh
+unset OPENAI_API_KEY CODEX_API_KEY CODEX_THREAD_ID CODEX_SESSION_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE
+export CODEX_HOME=${quote(home)}
+exec ${quote(cli)} "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(home, 'config.toml'), `model = "gpt-5.4"
+model_provider = "loopback"
+check_for_update_on_startup = false
+[features]
+plugins = false
+remote_plugin = false
+[model_providers.loopback]
+name = "Local test"
+base_url = "http://127.0.0.1:${address.port}/v1"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+[projects.${JSON.stringify(cwd)}]
+trust_level = "trusted"
+`);
+  return {
+    dir, cwd, executable,
+    get count() { return count; },
+    get lastModel() { return lastModel; },
+    get lastInput() { return lastInput; },
+    setNext(value: typeof next) { next = value; },
+    waitRequest: () => until(() => gates.length > 0, '真实 Codex 访问本地 Responses'),
+    ask() {
+      const res = gates.shift();
+      if (!res) throw new Error('没有等待提问的请求');
+      finish(res, false, undefined, true);
+    },
+    release(approval = false, patch?: string, responseText?: string) {
+      const res = gates.shift();
+      if (!res) throw new Error('没有挂起的模型请求');
+      return finish(res, approval, patch, false, responseText);
+    },
+    close() { server.close(); server.closeAllConnections(); },
+  };
+}

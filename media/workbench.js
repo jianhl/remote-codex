@@ -1,0 +1,930 @@
+import { createMarkdown } from '../src/markdown.ts';
+import { idleForUpgrade, needsServiceUpgrade } from '../src/protocol.ts';
+import { setupPictures } from './images.js';
+import { questionForm } from './questions.js';
+import { setupAddMenu } from './addMenu.js';
+import { setupPermissions, accessNames } from './permissions.js';
+import { setupModelPicker, level } from './modelPicker.js';
+import hljs from 'highlight.js/lib/common';
+import { editsIn, displayLines, destination, changeSummary } from '../src/changes.ts';
+import { setupUsage } from './usage.js';
+
+// 只允许离线渲染。图片先生成占位符，实际字节通过宿主按需取回。
+const md = createMarkdown((code, lang) => {
+  return lang && hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang }).value : '';
+});
+const host = acquireVsCodeApi();
+const $ = id => document.getElementById(id);
+const input = $('prompt');
+const send = data => host.postMessage(data);
+let settingsSequence = 0;
+function changeSettings(patch) {
+  const requestId = ++settingsSequence;
+  failure = '';
+  send({ type: 'settings', threadId: state.threadId, turnId: state.turnId ?? null, requestId, ...patch });
+  return requestId;
+}
+const picker = setupModelPicker(send, changeSettings);
+const permissions = setupPermissions(send, changeSettings);
+const pictures = setupPictures(send, nearLatest);
+const aside = document.querySelector('aside');
+const usage = setupUsage(send, () => openLibrary(true), () => { aside.hidden = false; });
+let state;
+let sending = false;
+let failure = '';
+let upgrading = false;
+let mapped = false;
+let lastThread;
+let lastProject;
+let clockOffset = 0;
+let runningKey = '';
+const additions = setupAddMenu({ send, changeSettings, changeGoal, refresh: error => {
+  failure = error || '';
+  controls();
+} });
+// 草稿只在本窗口内存中按线程保存，不会发给其他电脑。切换工程时连同附件一起清空。
+const drafts = new Map();
+let draftThread;
+function followThread(next) {
+  if (next === draftThread) return;
+  if (draftThread !== undefined && !sending) {
+    const added = additions.draft();
+    if (input.value || added) {
+      drafts.set(draftThread, { text: input.value, added });
+      if (drafts.size > 20) drafts.delete(drafts.keys().next().value);
+    } else drafts.delete(draftThread);
+  }
+  draftThread = next;
+  if (sending) return;
+  const draft = drafts.get(next);
+  input.value = draft?.text || '';
+  input.style.height = '';
+  additions.restore(draft?.added);
+  drafts.delete(next);
+}
+let recent = [];
+const words = { inProgress: '执行中', completed: '已完成', failed: '失败', interrupted: '已中断',
+  declined: '已拒绝', pending: '待处理', success: '成功' };
+
+// 自绘线性图标。按钮仍有可由键盘和屏幕阅读器使用的名称。
+const paths = {
+  question: 'M7 19l-4 1 1-4a9 9 0 1 1 3 3ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.4v1.1M12 16.5h.01',
+  close: 'M6 6l12 12M18 6 6 18', expand: 'm5 9 7 7 7-7',
+  pencil: 'm3 21 2-6L17 3a2.8 2.8 0 0 1 4 4L9 19ZM14 6l4 4',
+  mic: 'M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0zM4 11a8 8 0 0 0 16 0M12 19v3',
+  back: 'M20 12H4m7-7-7 7 7 7', toggle: 'M5 12h.1M12 12h.1M19 12h.1',
+  history: 'M3 4v6h6M3.5 10A9 9 0 1 1 5 18M12 7v5l3 2',
+  settings: 'M10 2h4l1 3 3 1 2-.5 2 4-2 2v2l2 2-2 4-3-1-2 1-1 3h-4l-1-3-2-1-3 1-2-4 2-2v-2L2 9l2-4 3 1 2-1z M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  new: 'M12 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-6M10 15l1-4 8-8q2-2 3 1l-8 10z',
+  add: 'M12 4v16M4 12h16', send: 'M12 20V4M5 11l7-7 7 7', interrupt: 'M7 7h10v10H7Z',
+  copy: 'M6 8h7q3 0 3 3v7q0 3-3 3H6q-3 0-3-3v-7q0-3 3-3M9 5q0-2 3-2h6q3 0 3 3v7q0 3-2 3',
+  edit: 'M4 20l1-5L17 3q2-2 4 1l-1 3L9 19Zm11-15 4 4',
+  openFile: 'M13 4h7v7m0-7L10 14M10 5H5Q3 5 3 7v12q0 2 2 2h12q2 0 2-2v-5',
+  review: 'M2 12Q6 5 12 5T22 12Q18 19 12 19T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  ide: 'M12 2v3M5 5l2 2M2 12h3M5 19l2-2M19 5l-2 2M10 10l10 4-4 2-2 5z',
+  computer: 'M4 6q0-2 2-2h12q2 0 2 2v10H4zM2 17h20v2H2z',
+};
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', paths[name]);
+  svg.append(path);
+  return svg;
+}
+function element(tag, text, className) {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (className) el.className = className;
+  return el;
+}
+function button(text, handler, className) {
+  const b = element('button', text, className);
+  b.onclick = handler;
+  return b;
+}
+function tool(name, title, action) {
+  const b = button('', action);
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.append(icon(name));
+  return b;
+}
+for (const name of ['back', 'toggle', 'history', 'settings', 'new', 'computer', 'add', 'ide', 'send', 'interrupt'])
+  $(name).append(icon(name));
+
+function copy(text) {
+  const b = tool('copy', '复制', () => {
+    send({ type: 'copy', text });
+    b.textContent = '✓';
+    setTimeout(() => b.replaceChildren(icon('copy')), 1300);
+  });
+  return b;
+}
+function controls(changedProject = false) {
+  const busy = !!state?.turnId;
+  const disabled = !state?.ready || sending;
+  input.disabled = disabled;
+  const canSteer = busy && state.supportsSteer;
+  additions.update(state, changedProject, disabled);
+  const content = !!input.value.trim() || additions.ready();
+  const stop = busy && (!canSteer || !content);
+  $('send').disabled = disabled || !content || stop;
+  $('send').hidden = stop;
+  $('send').title = canSteer ? '追加到当前执行中的任务' : '发送';
+  $('send').setAttribute('aria-label', $('send').title);
+  const canSwitch = !busy || !!state?.running;
+  $('new').disabled = disabled || !canSwitch;
+  $('back').disabled = disabled;
+  $('interrupt').title = '停止本轮任务';
+  $('interrupt').hidden = !stop;
+  $('interrupt').disabled = disabled;
+  $('history').disabled = disabled;
+  if ($('library').open) libraryControls();
+  input.placeholder = additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
+    : busy ? '任务正在运行…' : state?.threadId ? '提出后续变更要求' : '随心输入';
+  const error = failure || state?.notice;
+  $('alert').hidden = !error;
+  $('alert').querySelector('span').textContent = error ?? '';
+  const needsUpgrade = state?.ready && needsServiceUpgrade(state, mapped);
+  $('reconnect').hidden = !!state?.ready && !needsUpgrade;
+  permissions.update(state, changedProject, sending);
+  const live = state?.live;
+  const notes = [];
+  if (live && !!live.plan !== !!state.plan) notes.push('下轮' + (state.plan ? '开启' : '关闭') + '计划模式');
+  if (live?.access && live.access !== state.access)
+    notes.push('本轮仍为' + accessNames[live.access] + '，下轮切换为' + accessNames[state.access]);
+  if (live && (live.model !== state.model || live.effort !== state.effort || live.serviceTier !== state.serviceTier))
+    notes.push('本轮仍使用 ' + live.model + ' ' + level(live.effort) + '，新设置下轮生效');
+  if (state?.settingsNote) notes.push(state.settingsNote);
+  if (upgrading) notes.push('正在更新此工程的常驻服务，稍后会自动恢复会话。');
+  else if (needsUpgrade && !idleForUpgrade(state))
+    notes.push('旧版服务仍在工作，任务和审批结束后会自动更新。');
+  $('settingsNote').hidden = !notes.length;
+  $('settingsNote').textContent = notes.join(' · ');
+  $('autoResult').hidden = !state?.autoResult;
+  $('autoResult').textContent = state?.autoResult || '';
+  picker.update(state, changedProject, sending);
+}
+function selections() {
+  return { ...picker.selection(), ...permissions.selection(), ...additions.selection() };
+}
+function changeGoal(objective) {
+  if (sending || !state?.ready) return;
+  const action = { type: 'goal', objective, threadId: state.threadId, ...(!state.threadId && selections()) };
+  sending = true;
+  failure = '';
+  controls();
+  send(action);
+}
+function submit() {
+  if ($('send').disabled) return;
+  const submission = additions.submission(input.value);
+  if (submission.error) { failure = submission.error; return controls(); }
+  sending = true;
+  failure = '';
+  controls();
+  // 运行中追加时绑定轮次。会话状态过期时让后台拒绝，禁止静默改成新一轮发送。
+  if (state.turnId) send({ type: 'steer', ...submission, threadId: state.threadId, turnId: state.turnId });
+  else send({ type: 'send', ...submission, threadId: state.threadId, ...selections() });
+}
+input.oninput = () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(200, input.scrollHeight) + 'px';
+  controls();
+};
+input.onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+};
+$('send').onclick = submit;
+$('interrupt').onclick = () => send({ type: 'interrupt', threadId: state.threadId, turnId: state.turnId });
+function switchChat(threadId) {
+  if (sending) return;
+  $('quick').hidden = true;
+  if (threadId && threadId === state.threadId) return input.focus();
+  send({ type: 'switch', threadId });
+}
+$('new').onclick = () => switchChat(null);
+$('choose').onclick = () => send('project');
+$('settings').onclick = () => send('settings');
+$('editor').onclick = () => send('editor');
+$('ide').onclick = () => send('context');
+$('reconnect').onclick = () => send('reconnect');
+$('toggle').onclick = () => { aside.hidden = !aside.hidden; };
+// 新服务支持将当前轮留在后台。旧服务依然允许在运行中只读浏览。
+$('back').onclick = () => state?.turnId && !state.running ? openLibrary() : $('new').click();
+
+function markdown(text, context) {
+  const el = element('div', undefined, 'markdown');
+  // 唯一允许写入 HTML 的位置。原始 HTML 已被 markdown-it 禁用，代码内容经过转义。
+  const result = md(text);
+  el.innerHTML = result.html;
+  if (result.pictures.length) pictures.mount(el, result.pictures, context);
+  for (const block of el.querySelectorAll('pre')) {
+    const code = block.querySelector('code');
+    if (!code) continue;
+    const bar = element('div', undefined, 'codebar');
+    bar.append(element('small', code.className.replace('language-', '') || '代码'), copy(code.textContent));
+    block.before(bar);
+  }
+  return el;
+}
+function bindChange(box, key, target, hint, expanded) {
+  box.dataset.key = key;
+  box.open = expanded.has(key);
+  box.title = hint + ' · 单击展开或折叠，Ctrl+Enter 左右对比修改前后';
+  box.onkeydown = event => {
+    if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter') return;
+    event.stopPropagation();
+    event.preventDefault();
+    send({ type: 'openDiff', ...target });
+  };
+}
+function fileButton(icon, hint, name, type, ref) {
+  const b = tool(icon, hint, event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.detail < 2) send({ type, ...ref });
+  });
+  b.setAttribute('aria-label', hint + ' ' + name);
+  b.onkeydown = event => event.stopPropagation();
+  return b;
+}
+function changeCounts(plus, minus) {
+  const wrap = element('span', undefined, 'diff-counts');
+  wrap.append(element('small', '+' + plus, 'completed'), element('small', '−' + minus, 'failed'));
+  return wrap;
+}
+function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd }, preview, expanded) {
+  const row = element('details', undefined, 'change operation');
+  const target = destination(change);
+  const path = target === change.path ? change.path : change.path + ' → ' + target;
+  const ref = { threadId, turnId, entryId, index, preview };
+  bindChange(row, 'changes:' + turnId + ':' + entryId + ':' + index, ref, path, expanded);
+  const title = element('summary');
+  const label = target !== change.path ? '移动' : ({ add: '新增', delete: '删除' })[change.kind?.type] || '编辑';
+  const lines = displayLines(change);
+  let plus = 0, minus = 0;
+  for (const line of lines) {
+    if (line.mark === '+') plus++;
+    if (line.mark === '-') minus++;
+  }
+  // 优先显示文件名，完整路径仍可悬停查看，长路径不能撑宽侧栏。
+  const name = target.split(/[\\/]/).at(-1);
+  const unavailable = cwd !== state?.cwd ? '请在所属工程打开文件'
+    : status === 'completed' && change.kind?.type === 'delete' ? '文件已删除'
+    : status !== 'completed' && change.kind?.type === 'add' ? '新增文件尚未写入工程' : '';
+  const actions = element('span', undefined, 'file-actions');
+  const hint = mapped ? '在 VS Code 中打开文件（远程只读）' : '在 VS Code 中打开文件';
+  const open = fileButton('openFile', unavailable || hint, name, 'openFile', ref);
+  open.className = 'open-file';
+  open.disabled = !!unavailable;
+  const review = fileButton('review', '阅览修改前后对比', name, 'openDiff', ref);
+  review.className = 'review-file';
+  actions.append(open, review);
+  title.append(element('b', label), element('code', name),
+    element('small', words[status] ?? status ?? '', status === 'completed' ? 'change-status' : 'status'),
+    change.truncated ? element('small', '记录不完整') : changeCounts(plus, minus), actions);
+  row.append(title);
+  // 关闭时只生成标题，避免成千行补丁在流式输出期间反复创建 DOM 节点。
+  const showPatch = () => {
+    if (!row.open || row.childElementCount > 1) return;
+    const content = element('pre');
+    for (const { text, mark } of lines)
+      content.append(element('div', text, mark === '+' ? 'addition' : mark === '-' ? 'deletion' : ''));
+    if (!lines.length) content.textContent = '没有文本变化';
+    row.append(content);
+  };
+  row.ontoggle = showPatch;
+  showPatch();
+  return { row, plus, minus };
+}
+
+// 标题只处理折叠和键盘快捷键。鼠标通过文件行末的两个独立按钮打开文件或阅览对比。
+function fileChanges(task, { threadId, cwd }, preview, expanded = new Set()) {
+  const edits = editsIn(task);
+  if (!edits.length) return;
+  const request = { threadId, turnId: task.id, preview };
+  const group = element('details', undefined, 'changes');
+  const heading = element('summary');
+  const key = 'changes:' + task.id;
+  bindChange(group, key, request, '文件变更', expanded);
+  const files = new Set(edits.map(e => e.change.path)).size;
+  heading.append(element('b', '文件变更'), element('span', files + ' 个文件 · ' + edits.length + ' 次编辑', 'change-total'));
+  group.append(heading);
+  let added = 0, removed = 0;
+  for (const edit of edits) {
+    const { row, plus, minus } = changeRow(edit, { threadId, cwd }, preview, expanded);
+    group.append(row);
+    added += plus;
+    removed += minus;
+  }
+  heading.append(edits.some(e => e.change.truncated) ? element('small', '记录不完整') : changeCounts(added, removed));
+  return group;
+}
+
+// 底栏汇总本会话的编辑。仅在打开时构建文件行，沿用每次修改原本的轮次和文件序号。
+const changeList = $('changeList');
+const viewChanges = $('viewChanges');
+let summaryKey;
+function showChanges(open) {
+  changeList.hidden = !open;
+  viewChanges.textContent = open ? '收起变更' : '查看变更';
+  viewChanges.setAttribute('aria-expanded', String(open));
+  if (!open) changeList.replaceChildren();
+}
+function renderChangeSummary(reset) {
+  const summary = $('changeSummary');
+  if (reset || !state?.ready || !state.threadId) {
+    showChanges(false);
+    summaryKey = undefined;
+    summary.hidden = true;
+  }
+  if (!state?.ready || !state.threadId) return;
+  const data = changeSummary(state.tasks, state.cwd);
+  summary.hidden = !data.edits.length;
+  if (summary.hidden) { showChanges(false); return; }
+  $('changeFiles').textContent = '此智能体修改了 ' + data.files + ' 个文件';
+  $('changeLines').textContent = data.incomplete ? '记录不完整' : '+' + data.added + '  -' + data.removed;
+  if (changeList.hidden) return;
+  const key = JSON.stringify(data.edits);
+  if (summaryKey === key && changeList.childElementCount) return;
+  summaryKey = key;
+  const expanded = new Set([...changeList.querySelectorAll('details[open]')].map(row => row.dataset.key));
+  const top = changeList.scrollTop;
+  changeList.replaceChildren(...data.edits.reverse().map(edit => changeRow(edit, state, false, expanded).row));
+  changeList.scrollTop = top;
+}
+viewChanges.onclick = () => {
+  showChanges(changeList.hidden);
+  if (!changeList.hidden) renderChangeSummary(false);
+};
+$('changeSummary').onkeydown = event => {
+  if (event.key === 'Escape') { showChanges(false); viewChanges.focus(); }
+};
+
+function displayEntry(e, task, previewContext) {
+  if (['command', 'tool'].includes(e.kind)) {
+    const box = element('details', undefined, 'operation');
+    box.dataset.key = e.id;
+    const summary = element('summary');
+    summary.append(element('b', e.kind === 'command' ? '运行' : '调用'), element('code', e.text), element('small', words[e.status] ?? e.status));
+    box.append(summary, element('pre', [e.text, e.output].filter(Boolean).join('\n')));
+    return box;
+  }
+  const user = e.kind === 'user';
+  const box = element('article', undefined, e.kind);
+  const actions = element('div', undefined, 'message-actions');
+  const at = e.startedAtMs ? e.startedAtMs / 1000 : user ? task?.startedAt : task?.completedAt;
+  if (at) actions.append(element('small', new Date(at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })));
+  actions.append(copy(e.text));
+  if (user && task) actions.append(tool('edit', '编辑后重新发送', () => {
+    input.value = e.text; input.oninput(); input.focus();
+  }));
+  const context = previewContext || { threadId: state.threadId, turnId: task.id, preview: false };
+  box.append(user ? element('div', e.text, 'content')
+    : markdown(e.text || '…', { ...context, entryId: e.id }), actions);
+  return box;
+}
+
+function submissionTime(time) {
+  return time ? '最后提交于 ' + new Date(time).toLocaleString('zh-CN') : '暂无提交时间';
+}
+function relativeTime(time) {
+  if (!time) return '时间未知';
+  const m = Math.max(0, Math.floor((Date.now() - time) / 60000));
+  return !m ? '刚刚' : m < 60 ? m + ' 分钟前' : m < 1440 ? Math.floor(m / 60) + ' 小时前' : Math.floor(m / 1440) + ' 天前';
+}
+function liveLabel(row) {
+  return row.pending === 'approval' ? '待审批' : row.pending === 'question' ? '待回答' : '执行中';
+}
+function recentRows() {
+  const filter = $('quickSearch').value.trim().toLowerCase();
+  const live = new Map((state?.running ?? []).map(row => [row.id, row]));
+  // 服务器的 thread/list 可能尚未刷入新会话。活动项独立置顶，收到历史后按 ID 合并。
+  const combined = [...live.values()].map(row => recent.find(t => t.id === row.id) ?? row)
+    .concat(recent.filter(row => !live.has(row.id)));
+  for (const id of ['recent', 'quickList']) {
+    const list = $(id);
+    list.replaceChildren();
+    for (const row of combined) {
+      if (id === 'quickList' && !row.title.toLowerCase().includes(filter)) continue;
+      const b = button('', () => {
+        if (state.turnId && !state.running && row.id !== state.threadId) return openLibrary();
+        switchChat(row.id);
+      }, 'recent');
+      const running = live.get(row.id);
+      const stamp = element('small', running ? liveLabel(running) : relativeTime(row.updated));
+      if (!running) stamp.dataset.submitted = row.updated;
+      else stamp.className = running.pending ? 'waiting' : 'inProgress';
+      stamp.title = submissionTime(row.updated);
+      b.classList.toggle('selected', row.id === state.threadId);
+      b.title = row.title;
+      b.append(element('span', row.title), stamp);
+      list.append(b);
+      if (id === 'recent' && list.childElementCount === 6) break;
+    }
+    if (id === 'quickList' && !list.childElementCount) list.append(element('small', '没有匹配的聊天'));
+  }
+}
+
+function renderRunning() {
+  const running = state?.running ?? [];
+  const key = JSON.stringify([state?.threadId, running]);
+  if (runningKey === key) return;
+  runningKey = key;
+  $('activeChats').hidden = !running.length;
+  $('activeChats').textContent = running.length + ' 个执行中';
+  const pending = running.find(t => t.id !== state?.threadId && t.pending);
+  const other = $('otherRequest');
+  other.hidden = !pending;
+  other.replaceChildren();
+  if (pending) {
+    other.append(element('span', liveLabel(pending) + ' · ' + pending.title), countdown(pending, '默认处理'));
+    other.onclick = () => switchChat(pending.id);
+    other.title = '切换到 ' + pending.title;
+  }
+  recentRows();
+  if (library.open && rows.length && viewed === state?.cwd) listRows();
+}
+// 只更新相对时间标签。不会因点击、刷新或时间流逝改变记录的时间戳和排列顺序。
+setInterval(() => {
+  for (const el of document.querySelectorAll('[data-submitted]')) el.textContent = relativeTime(Number(el.dataset.submitted));
+}, 60000);
+function requestRecent() {
+  if (state?.ready) send({ type: 'browse', cursor: null, recent: true });
+}
+function nearLatest() {
+  const el = $('scroll');
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 65 || lastThread !== state?.threadId;
+}
+function renderTasks(follow = nearLatest()) {
+  const tasks = state?.tasks ?? [];
+  const timeline = $('timeline');
+  const scroll = $('scroll');
+  const previousTop = scroll.scrollTop;
+  const expanded = new Set(lastThread === state?.threadId
+    ? [...timeline.querySelectorAll('details[open]')].map(x => x.dataset.key) : []);
+  lastThread = state?.threadId;
+  $('title').textContent = !tasks.length ? '聊天' :
+    recent.find(t => t.id === state.threadId)?.title || tasks[0].entries.find(e => e.kind === 'user')?.text.slice(0, 120) || '聊天';
+  $('back').hidden = !tasks.length;
+  timeline.replaceChildren();
+  timeline.hidden = false;
+  $('tasks').replaceChildren();
+  $('empty').hidden = !!tasks.length;
+  $('count').textContent = tasks.length;
+  if (!tasks.length) $('tasks').append(element('p', '提交消息后可跟踪每次任务。'));
+  for (const [i, task] of tasks.entries()) {
+    const block = element('section', undefined, 'turn');
+    const pending = state.approvals.find(a => a.turnId === task.id);
+    const status = pending ? pending.questions ? '等待回答' : '等待审批' : words[task.status] ?? task.status;
+    const process = element('details', undefined, 'progress');
+    process.dataset.key = task.id;
+    const seconds = Math.round((task.durationMs || 0) / 1000);
+    const duration = seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒' : seconds + ' 秒';
+    process.append(element('summary', task.status === 'completed' ? '已工作 ' + duration : status));
+    for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
+    const final = [];
+    const supplements = [];
+    let initial = true;
+    const group = fileChanges(task, state, false, expanded);
+    if (group) final.push(group);
+    for (const e of task.entries) {
+      if (e.kind === 'files') continue;
+      const node = displayEntry(e, task);
+      if (expanded.has(e.id)) node.open = true;
+      if (e.kind === 'user') {
+        if (initial) block.append(node);
+        else {
+          node.classList.add('supplement');
+          node.querySelector('.message-actions').prepend(element('small', e.status === 'queued' ? '已发送，等待接收'
+            : e.status === 'unconfirmed' ? '本轮已结束，未确认接收' : '已追加'));
+          supplements.push(node);
+        }
+        initial = false;
+      }
+      else if (e.kind === 'assistant' && e.phase !== 'commentary') final.push(node);
+      else process.append(node);
+    }
+    if (process.childElementCount > 1) {
+      process.open = task.status === 'inProgress' || expanded.has(task.id);
+      block.append(process);
+    } else if (task.status !== 'completed') block.append(element('small', status, 'status ' + task.status));
+    block.append(...supplements, ...final);
+    if (task.error) block.append(element('p', task.error, 'error'));
+    timeline.append(block);
+    const row = button('', () => {
+      aside.hidden = true;
+      timeline.hidden = false; $('empty').hidden = true;
+      block.scrollIntoView({ block: 'start' });
+    }, 'task');
+    row.append(element('small', String(i + 1).padStart(2, '0') + '  ·  ' + status, task.status),
+      element('span', task.entries.find(e => e.kind === 'user')?.text.slice(0, 90) || '任务进行中'));
+    $('tasks').prepend(row);
+  }
+  pictures.collect();
+  scroll.scrollTop = follow ? scroll.scrollHeight : previousTop;
+}
+// 倒计时只负责显示，截止时间与最终决定由远端常驻服务掌握。使用双方时差校正本地显示。
+function countdown(request, label = request.defaultLabel) {
+  const el = element('small', '', 'countdown');
+  if (request.deadline) {
+    el.dataset.deadline = request.deadline;
+    el.dataset.label = label;
+  }
+  return el;
+}
+function tick() {
+  for (const el of document.querySelectorAll('[data-deadline]')) {
+    const seconds = Math.max(0, Math.ceil((Number(el.dataset.deadline) - Date.now() - clockOffset) / 1000));
+    const text = seconds ? seconds + ' 秒后' + el.dataset.label : '正在处理…';
+    if (el.textContent !== text) el.textContent = text;
+  }
+}
+setInterval(tick, 250);
+
+function renderApprovals() {
+  const wrap = $('approvals');
+  // 保持审批框及其滚动位置稳定，避免流式输出中途重建按钮导致误点。
+  const approvals = state?.approvals?.length ? state.approvals : state?.replyCard ? [state.replyCard] : [];
+  const key = approvals.map(a => a.token).join(',');
+  if (wrap.dataset.key === key) {
+    approvals.forEach((a, i) => wrap.children[i].updateQuestion?.(a));
+    return;
+  }
+  wrap.dataset.key = key;
+  const saved = new Map([...wrap.children].map(el => [el.dataset.token, el]));
+  wrap.replaceChildren();
+  for (const a of approvals) {
+    const old = saved.get(a.token);
+    if (old) { old.updateQuestion?.(a); wrap.append(old); continue; }
+    if (a.questions) {
+      wrap.append(questionForm(a, { ordinary: a === state.replyCard, element, button, tool, icon, countdown, send, error: text => {
+        failure = text;
+        controls();
+      } }));
+      continue;
+    }
+    const box = element('section', undefined, 'approval');
+    box.dataset.token = a.token;
+    const decide = decision => {
+      for (const b of box.querySelectorAll('button')) b.disabled = true;
+      send({ type: 'decide', token: a.token, decision });
+    };
+    box.append(element('b', '需要审批 · ' + a.title), countdown(a), element('p', a.reason), element('pre', a.detail),
+      button('拒绝', () => decide('decline')));
+    if (a.canAccept !== false) box.append(button('允许本次', () => decide('accept'), 'primary'));
+    wrap.append(box);
+  }
+}
+
+window.addEventListener('message', ({ data }) => {
+  if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
+  if (data.type === 'picture') { pictures.receive(data); return; }
+  if (data.type === 'models') { picker.receive(data); return; }
+  if (data.type === 'settingsResult') {
+    if (data.threadId !== state?.threadId) return;
+    if (!picker.result(data.requestId) && !permissions.result(data.requestId) && !additions.result(data.requestId)) return;
+    failure = data.error || '';
+    return controls();
+  }
+  let changedProject = false;
+  if (data.type === 'snapshot') {
+    const wasReady = state?.ready;
+    const priorTurn = state?.turnId;
+    state = data.state;
+    upgrading = !!data.upgrading;
+    mapped = !!data.mapped;
+    clockOffset = state?.serverTime ? state.serverTime - Date.now() : 0;
+    failure = data.error;
+    if (!state) sending = false;
+    const folder = data.folder ?? '';
+    const projectKey = data.projectKey ?? folder;
+    changedProject = projectKey !== lastProject;
+    if (changedProject || !state?.ready) pictures.collect(true);
+    if (changedProject) {
+      // 不允许携带上一个工程的输入、附件或预览跨越工作区切换。
+      lastProject = projectKey;
+      drafts.clear();
+      draftThread = undefined;
+      input.value = '';
+      additions.restore();
+      sending = false;
+      $('quick').hidden = true;
+      library.close();
+      recent = [];
+      runningKey = '';
+    }
+    if (state?.ready) followThread(state.threadId ?? null);
+    if (state?.ready && !wasReady) {
+      requestRecent();
+    }
+    $('project').textContent = folder.split(/[\\/]/).pop() || '工程会话';
+    $('project').title = folder;
+    $('choose').hidden = !data.multiple;
+    if (!library.open) $('scope').textContent = $('scope').title = folder;
+    const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows',
+      'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
+    $('connection').textContent = remote + ' · ' + (state?.ready ? '常驻' : failure ? '已断开' : '连接中');
+    $('connectionMenu').title = state?.ready ? '查看用量 · ' + (data.targetHost || remote) + ' · ' + state.cwd : '查看用量';
+    $('connection').title = [remote, data.targetHost, state?.cwd, state?.connections && state.connections + ' 个连接'].filter(Boolean).join(' · ');
+    $('connection').classList.toggle('online', !!state?.ready);
+    usage.update($('connection').textContent, !!state?.ready, changedProject);
+    const dl = document.querySelector('dl');
+    dl.replaceChildren();
+    for (const [name, value] of [['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
+      ['执行中会话', state?.running?.length], ['审批方式', accessNames[state?.access]],
+      ['常驻服务版本', state?.agentVersion || (state?.pid && '未报告版本')], ['宿主 PID', data.hostPid], ['服务 PID', state?.pid],
+      [data.shared ? '桥接 PID' : 'Codex PID', state?.codexPid], ['模型', state?.model && state.model + ' · ' + level(state.effort)], ['会话 ID', state?.threadId], ['执行轮次 ID', state?.turnId],
+      ['上下文', state?.context && state.context.used + ' / ' + state.context.limit]]) {
+      if (value) dl.append(element('dt', name), element('dd', value));
+    }
+    if (wasReady && !library.open && (priorTurn && !state?.turnId ||
+      lastThread !== state?.threadId && !state?.threadId)) requestRecent();
+    // 问题或审批会占用底部空间。先记住用户是否在跟随最新内容，表单布局完成后再滚动。
+    // 如果用户已经上翻阅读历史，其他设备的实时事件就不应把他拉回最下方。
+    const follow = nearLatest();
+    renderRunning();
+    renderApprovals();
+    renderChangeSummary(changedProject || state?.threadId !== lastThread);
+    tick();
+    renderTasks(follow);
+    if (data.catalog && state?.ready && !library.open) {
+      send('catalogOpened');
+      openLibrary(true);
+    }
+  } else if (data.type === 'usage') {
+    // 查询结果独立于对话渲染，避免丢失输入内容或更改任务状态。
+    usage.receive(data);
+    return;
+  } else if (data.type === 'attachment') {
+    return additions.append(data);
+  } else if (data.type === 'page' && data.recent) {
+    // 新旧后台的列表请求耗时可能不同，迟到的快速列表不能覆盖已打开的历史浏览器分页。
+    if (data.cwd !== state?.cwd) return;
+    recent = data.rows;
+    recentRows();
+    renderTasks();
+  } else if (['projects', 'page', 'preview'].includes(data.type)) {
+    libraryAnswer(data);
+  } else if (data.type === 'switched') {
+    library.close();
+    input.focus();
+    failure = '';
+    requestRecent();
+  } else if (data.type === 'goalResult') {
+    sending = false;
+    failure = data.error || '';
+    if (!failure) picker.sent();
+    input.focus();
+  } else if (data.type === 'sent') {
+    picker.sent();
+    input.value = '';
+    input.style.height = '';
+    additions.restore();
+    sending = false;
+  } else if (data.type === 'failure') {
+    sending = false;
+    for (const button of document.querySelectorAll('#approvals button')) button.disabled = false;
+    for (const form of document.querySelectorAll('#approvals .question')) form.retryQuestion();
+    if (library.open) {
+      browsing = switching = reading = false;
+      $('problem').textContent = data.message;
+      $('problem').hidden = false;
+    } else failure = data.message;
+  }
+  controls(changedProject);
+  if (data.type === 'sent') input.focus();
+});
+
+function openLibrary(global = false) {
+  $('quick').hidden = true;
+  if (!state?.ready) return;
+  library.showModal();
+  if (global) showProjects();
+  else showSessions(state.cwd);
+}
+$('project').onclick = $('browse').onclick = () => openLibrary();
+$('all').onclick = () => openLibrary(true);
+$('quickSearch').oninput = recentRows;
+$('activeChats').onclick = $('history').onclick = () => {
+  $('quick').hidden = !$('quick').hidden;
+  if (!$('quick').hidden) { $('quickSearch').value = ''; $('quickSearch').focus(); requestRecent(); }
+};
+document.addEventListener('click', e => {
+  if (!e.target.closest('#history,#quick,#activeChats')) $('quick').hidden = true;
+  if (!e.target.closest('aside,#toggle,#usageDetails')) aside.hidden = true;
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') $('quick').hidden = aside.hidden = true;
+});
+// 工程会话列表独立于实时任务。选中行只读预览，加载按钮才会触发 thread/resume。
+const library = $('library');
+let rows = [];
+let cursor = null;
+let selected = null;
+let browsing = false;
+let switching = false;
+let reading = false;
+let pages = [null];
+let older = null;
+let viewed = '';
+let verified = false;
+let projectCursor = null;
+const directories = new Map();
+
+// 全局目录按需加载，每页只接收各目录的会话数量和最新时间，无需预读任何其他工程的对话。
+function showProjects(more = false) {
+  if (!more) {
+    directories.clear();
+    projectCursor = null;
+    viewed = '';
+    selected = null;
+    $('projectSearch').value = '';
+    $('scope').textContent = '当前远端 · 全部工程';
+    $('projects').replaceChildren(element('p', '正在汇总工程…'));
+    $('totals').textContent = '';
+  }
+  $('catalog').hidden = false;
+  $('browser').hidden = true;
+  $('problem').hidden = true;
+  browsing = true;
+  libraryControls();
+  send({ type: 'projects', cursor: projectCursor });
+}
+
+function showSessions(cwd) {
+  viewed = cwd;
+  $('scope').textContent = $('scope').title = cwd;
+  $('search').value = '';
+  $('catalog').hidden = true;
+  $('browser').hidden = false;
+  listPage();
+}
+
+function projectRows() {
+  const matches = $('projectSearch').value.toLowerCase().trim();
+  const list = $('projects');
+  list.replaceChildren();
+  const groups = [...directories.values()].sort((a, b) => b.updated - a.updated);
+  for (const row of groups) {
+    if (!(row.name + ' ' + row.cwd).toLowerCase().includes(matches)) continue;
+    const choice = button('', () => showSessions(row.cwd), 'directory');
+    const name = element('strong', row.name);
+    if (row.cwd === state?.cwd) name.append(element('small', '当前工程', 'tag'));
+    const summary = [row.count + (projectCursor ? '+' : '') + ' 个会话'];
+    if (row.updated) summary.push(new Date(row.updated).toLocaleString('zh-CN'));
+    choice.append(name, element('code', row.cwd), element('small', summary.join(' · ')));
+    list.append(choice);
+  }
+  $('totals').textContent = '已发现 ' + directories.size + ' 个工程';
+  if (!list.childElementCount) list.append(element('p', '没有匹配的工程。'));
+  $('nextProjects').hidden = !projectCursor;
+}
+
+$('global').onclick = () => showProjects();
+$('local').onclick = () => showSessions(state.cwd);
+$('projectSearch').oninput = projectRows;
+$('nextProjects').onclick = () => showProjects(true);
+
+
+function libraryControls() {
+  const foreign = viewed !== state?.cwd;
+  const live = !foreign && selected === state?.threadId && state?.turnId;
+  const busy = !!state?.turnId && !state.running && !foreign && !live;
+  $('local').disabled = $('global').disabled = $('nextProjects').disabled = browsing || switching || !state?.ready;
+  $('refresh').disabled = $('more').disabled = browsing || switching || !state?.ready;
+  $('load').disabled = switching || !state?.ready || !selected || busy || !live && (reading || !verified);
+  $('older').hidden = !older;
+  $('newer').hidden = pages.length <= 1;
+  $('older').disabled = $('newer').disabled = reading || switching || !state?.ready;
+  $('help').textContent = !state?.ready ? '常驻服务已断开' : busy ? '当前任务结束后可切换会话'
+    : switching ? '正在加载会话…' : live ? '同一任务正在执行，可返回实时对话' : '只读预览 · 第 ' + pages.length + ' 页';
+  $('load').textContent = foreign ? '在所属工程加载' : selected && selected === state?.threadId && state?.model ? '回到当前会话' : '加载会话';
+}
+
+function listPage(more = false) {
+  if (!more) {
+    rows = [];
+    selected = cursor = null;
+    pages = [null];
+    older = null;
+    reading = false;
+    $('preview').replaceChildren(element('p', '选择一条会话查看内容。'));
+    $('sessions').replaceChildren(element('p', '正在读取工程会话…'));
+    $('more').hidden = true;
+  }
+  browsing = true;
+  $('problem').hidden = true;
+  libraryControls();
+  send({ type: 'browse', cursor, project: viewed });
+}
+
+function readPage() {
+  reading = true;
+  verified = false;
+  $('preview').replaceChildren(element('p', '正在读取会话…'));
+  $('problem').hidden = true;
+  libraryControls();
+  send({ type: 'preview', threadId: selected, cursor: pages.at(-1), project: viewed });
+}
+
+function listRows() {
+  const matches = $('search').value.trim().toLowerCase();
+  const list = $('sessions');
+  list.replaceChildren();
+  for (const row of rows) {
+    if (!(row.title + ' ' + row.id).toLowerCase().includes(matches)) continue;
+    const choice = button('', () => {
+      if (switching) return;
+      selected = row.id;
+      pages = [null];
+      older = null;
+      for (const other of list.children) other.classList.toggle('selected', other === choice);
+      readPage();
+    }, 'session');
+    choice.classList.toggle('selected', row.id === selected);
+    const source = { vscode: 'VS Code', exec: 'CLI', cli: 'CLI', appServer: 'App Server' }[row.source] || 'Codex';
+    const live = state?.running?.find(t => t.id === row.id);
+    const status = live ? liveLabel(live) + (row.id === state.threadId ? ' · 当前' : '') : row.id === state?.threadId ? state.turnId ? '执行中 · 当前' : '当前' : ({ active: '执行中', systemError: '异常' }[row.status] || '历史');
+    choice.title = row.title + '\n' + row.id;
+    choice.append(element('span', row.title),
+      element('small', [source, status, submissionTime(row.updated)].join(' · ')));
+    list.append(choice);
+  }
+  if (!list.childElementCount) list.append(element('p', matches ? '当前列表中没有匹配的会话。' : '此工程暂无会话。'));
+}
+
+function libraryAnswer(answer) {
+  if (!library.open) return;
+  if (answer.type === 'projects') {
+    if ($('catalog').hidden) return;
+    browsing = false;
+    for (const row of answer.projects) {
+      const old = directories.get(row.cwd);
+      if (old) {
+        old.count += row.count;
+        old.updated = Math.max(old.updated, row.updated);
+      } else directories.set(row.cwd, row);
+    }
+    projectCursor = answer.next;
+    projectRows();
+    return;
+  }
+  if (answer.cwd !== viewed) return;
+  if (answer.type === 'page') {
+    browsing = false;
+    cursor = answer.next;
+    $('more').hidden = !cursor;
+    const seen = new Set(rows.map(row => row.id));
+    rows.push(...answer.rows.filter(row => !seen.has(row.id)));
+    listRows();
+    return;
+  }
+  // 用户可能在读取期间点了另一行，丢弃上一条延迟返回的预览。
+  if (selected !== answer.threadId) return;
+  reading = false;
+  verified = true;
+  older = answer.next;
+  const preview = $('preview');
+  preview.replaceChildren(element('small', answer.threadId));
+  if (!answer.tasks.length) preview.append(element('p', '该会话暂无任务。'));
+  for (const task of answer.tasks) {
+    const block = element('section', undefined, 'turn');
+    const group = fileChanges(task, answer, true);
+    for (const e of task.entries) {
+      if (e.kind !== 'files') block.append(displayEntry(e, undefined, {
+        threadId: answer.threadId, turnId: task.id, preview: true,
+      }));
+      else if (group && !group.parentNode) block.append(group);
+    }
+    if (task.error) block.append(element('p', task.error, 'error'));
+    block.append(element('small', words[task.status] ?? task.status, task.status));
+    preview.append(block);
+  }
+  preview.scrollTop = 0;
+  pictures.collect();
+}
+
+$('search').oninput = listRows;
+$('refresh').onclick = () => $('catalog').hidden ? listPage() : showProjects();
+$('more').onclick = () => listPage(true);
+$('older').onclick = () => { pages.push(older); readPage(); };
+$('newer').onclick = () => { pages.pop(); readPage(); };
+$('close').onclick = () => library.close();
+$('load').onclick = () => {
+  if (viewed !== state.cwd) {
+    send({ type: 'openOwner', threadId: selected });
+    library.close();
+    return;
+  }
+  if (selected === state.threadId && (state.model || state.turnId)) { library.close(); renderTasks(); return; }
+  switching = true;
+  libraryControls();
+  send({ type: 'switch', threadId: selected });
+};
+library.addEventListener('close', () => pictures.collect());
+library.onclose = () => { switching = browsing = false; };
+send('ready');

@@ -1,0 +1,12 @@
+**/*
+!package.json
+!README.md
+!dist/extension.cjs
+!dist/agent.cjs
+!dist/bridge.cjs
+!dist/relay.cjs
+!dist/THIRD_PARTY.txt
+!media/index.html
+!media/remote.svg
+!media/workbench.css
+!media/chat.js

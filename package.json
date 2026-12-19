@@ -1,0 +1,276 @@
+{
+  "name": "remote-codex",
+  "displayName": "Remote Codex · 常驻助手",
+  "version": "0.1.10",
+  "publisher": "remote-codex-lab",
+  "private": true,
+  "description": "本地 Windows、WSL 和 SSH 多窗口实时共享 Codex 会话，关窗后继续执行，支持追加指令、回答和审批。",
+  "keywords": [
+    "codex",
+    "ssh",
+    "wsl",
+    "remote",
+    "agent"
+  ],
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "main": "./dist/extension.cjs",
+  "contributes": {
+    "languages": [
+      {
+        "id": "remote-codex-diff",
+        "aliases": [
+          "Remote Codex 对比"
+        ]
+      }
+    ],
+    "configurationDefaults": {
+      "[remote-codex-diff]": {
+        "diffEditor.renderSideBySide": true,
+        "diffEditor.useInlineViewWhenSpaceIsLimited": false
+      }
+    },
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "remoteCodexContainer",
+          "title": "Remote Codex",
+          "icon": "media/remote.svg"
+        }
+      ]
+    },
+    "views": {
+      "remoteCodexContainer": [
+        {
+          "type": "webview",
+          "id": "remoteCodex.chat",
+          "name": "Remote Codex"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "remoteCodex.editor",
+        "title": "在编辑器中打开聊天",
+        "category": "Remote Codex"
+      },
+      {
+        "command": "remoteCodex.open",
+        "title": "打开常驻工作台",
+        "category": "Remote Codex"
+      },
+      {
+        "command": "remoteCodex.chooseProject",
+        "title": "切换工作区工程",
+        "category": "Remote Codex"
+      },
+      {
+        "command": "remoteCodex.stop",
+        "title": "停止当前项目的常驻服务",
+        "category": "Remote Codex"
+      },
+      {
+        "command": "remoteCodex.reconnect",
+        "title": "重新连接常驻服务",
+        "category": "Remote Codex"
+      },
+      {
+        "command": "remoteCodex.enableOfficial",
+        "category": "Remote Codex",
+        "title": "启用官方界面常驻"
+      },
+      {
+        "command": "remoteCodex.disableOfficial",
+        "category": "Remote Codex",
+        "title": "恢复官方插件原设置"
+      },
+      {
+        "command": "remoteCodex.stopOfficial",
+        "category": "Remote Codex",
+        "title": "空闲时停止官方常驻服务"
+      },
+      {
+        "command": "remoteCodex.checkUpdates",
+        "category": "Remote Codex",
+        "title": "检查官方插件更新"
+      },
+      {
+        "command": "remoteCodex.projects",
+        "category": "Remote Codex",
+        "title": "查看全部工程和会话"
+      }
+    ],
+    "configuration": {
+      "title": "Remote Codex",
+      "properties": {
+        "remoteCodex.approvalTimeoutSeconds": {
+          "type": "integer",
+          "scope": "machine",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 10,
+          "description": "工作台可见时，审批和问题等待人工处理的秒数。没有可见工作台时立即执行默认操作。修改只影响新的请求。"
+        },
+        "remoteCodex.approvalAutoSelect": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": true,
+          "description": "选择题等待超时后，请当前 Codex 模型从已有选项中选择。会消耗模型用量。关闭后，工具提问按推荐项或首项处理。不会自动填写自由文本或敏感回答。"
+        },
+        "remoteCodex.defaultApproval": {
+          "type": "string",
+          "scope": "machine",
+          "enum": [
+            "accept",
+            "decline"
+          ],
+          "enumDescriptions": [
+            "允许本次。额外权限最长到本轮结束。",
+            "拒绝本次。"
+          ],
+          "default": "accept",
+          "description": "超时或没有可见工作台时对普通审批执行的操作。要求本人确认或操作详情不完整时始终拒绝自动授权。"
+        },
+        "remoteCodex.executable": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "执行端 Codex 的绝对路径。Windows 原生模式填写 codex.exe，WSL、SSH 填写 Linux 路径。留空自动查找。"
+        },
+        "remoteCodex.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "重新打开使用过 Remote Codex 的项目时自动恢复工作台。"
+        },
+        "remoteCodex.checkForUpdates": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "每天检查一次 VS Code 扩展市场中的官方插件版本。只提示，不下载，不替换运行中的后台。"
+        },
+        "remoteCodex.updateChannel": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "stable",
+            "prerelease"
+          ],
+          "default": "stable",
+          "description": "用于官方 Codex 插件更新提醒的市场渠道。预发布版用户请选择 prerelease。"
+        },
+        "remoteCodex.localBackend": {
+          "scope": "machine",
+          "description": "Windows 本地窗口的执行方式。自动优先使用 WSL 共享工程。原生模式使用 Windows 独立的 Codex 存储。",
+          "type": "string",
+          "enum": [
+            "auto",
+            "wsl",
+            "native"
+          ],
+          "default": "auto"
+        },
+        "remoteCodex.wslDistribution": {
+          "scope": "machine",
+          "description": "本地盘符工程所用的 WSL 发行版。留空采用系统默认，WSL 网络路径优先使用路径中的发行版。",
+          "type": "string",
+          "default": ""
+        },
+        "remoteCodex.sshConfigFile": {
+          "scope": "machine",
+          "description": "指定本机 OpenSSH 配置文件绝对路径。留空使用系统 SSH 默认配置。",
+          "type": "string",
+          "default": ""
+        },
+        "remoteCodex.projectMappings": {
+          "scope": "machine",
+          "description": "按本机工程绝对路径指定共享执行端。sshHost 填 SSH 别名，不填时连接 WSL。命令在 remoteFolder 执行，不同步两个目录文件。",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": [
+              "localFolder",
+              "remoteFolder"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "localFolder": {
+                "type": "string",
+                "description": "本机打开的工程绝对路径。"
+              },
+              "remoteFolder": {
+                "type": "string",
+                "description": "执行端 Linux 工程绝对路径。"
+              },
+              "sshHost": {
+                "type": "string",
+                "description": "可信 SSH 主机别名。"
+              },
+              "distribution": {
+                "type": "string",
+                "description": "WSL 发行版名。"
+              },
+              "relayPath": {
+                "type": "string",
+                "description": "自定义 SSH 主机上的 dist/relay.cjs 绝对路径，通常不需要填写。"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "tsc --noEmit && node --check media/workbench.js && node --check media/questions.js && node --check media/usage.js && node --check media/modelPicker.js && node --check media/permissions.js && node --check media/images.js && node --check media/addMenu.js && node --check media/sketch.js",
+    "test": "npm run check && npm run build && node --import tsx --test test/*.test.ts",
+    "test:wsl": "npm run build && node --import tsx test/remote.ts wsl",
+    "test:ssh": "npm run build && node --import tsx test/remote.ts ssh",
+    "vscode:prepublish": "npm run check && npm run build",
+    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license",
+    "test:official": "npm run build && node --import tsx test/official.ts",
+    "test:ui": "npm run build && python3 test/webview.py",
+    "test:desktop": "node --import tsx test/desktop.ts",
+    "test:shared": "npm run build && node --import tsx test/shared.ts",
+    "test:live": "npm run build && node --import tsx test/live.ts",
+    "test:upgrade": "npm run build && node --import tsx test/upgrade.ts",
+    "test:windows": "node scripts/test-windows.mjs"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^22.15.0",
+    "@types/vscode": "1.96.0",
+    "@types/ws": "^8.18.2",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "^0.25.0",
+    "highlight.js": "^11.13.0",
+    "markdown-it": "^14.3.4",
+    "tsx": "^4.20.3",
+    "typescript": "~5.8.3",
+    "ws": "^8.23.4"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.19"
+    }
+  }
+}

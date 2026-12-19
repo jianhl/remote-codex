@@ -1,0 +1,918 @@
+"""在 Chromium 中加载实际打包后的 Webview 资源。消息与用量均为本地示例，测试不读取用户账号。"""
+from pathlib import Path
+import os
+import time
+import base64
+from playwright.sync_api import sync_playwright, expect
+
+MEDIA = Path(__file__).resolve().parent.parent / "media"
+THEME = """
+:root {
+  --vscode-foreground:#d3d3d3; --vscode-descriptionForeground:#ababab;
+  --vscode-sideBar-background:#191a1b; --vscode-editor-background:#1f1f1f;
+  --vscode-editorWidget-background:#202123; --vscode-menu-background:#252628;
+  --vscode-button-background:#0078d4; --vscode-button-foreground:white;
+  --vscode-toolbar-hoverBackground:#ffffff17; --vscode-font-family:Arial,'Noto Sans CJK SC',sans-serif;
+  --vscode-textLink-foreground:#70b7ff; --vscode-editorWarning-foreground:#e9ac61;
+  --vscode-focusBorder:#0078d4; --vscode-widget-shadow:#0006;
+}
+"""
+USAGE = {
+    "type": "usage", "status": "ok", "plan": "plus", "lifetimeTokens": 1234567, "peakDailyTokens": 65432,
+    "groups": [{"name": "Codex", "balance": "23.50", "windows": [
+        {"kind": "primary", "minutes": 300, "usedPercent": 24, "resetsAt": 1800000000},
+        {"kind": "secondary", "minutes": 10080, "usedPercent": 61, "resetsAt": 1800259200},
+    ]}]
+}
+FOLDER = "/demo/remote-codex"
+SNAPSHOT = {"type": "snapshot", "remote": "ssh-remote", "folder": FOLDER, "multiple": False,
+            "state": {"cwd": FOLDER, "ready": True, "tasks": [], "approvals": [], "model": "GPT-6.2-Sol"}}
+
+
+def assets(route):
+    # 保留与 VS Code 相同的 CSP 约束。禁止访问任何真实网络。
+    name = route.request.url.split("/")[-1]
+    if name == "index.html":
+        html = (MEDIA / name).read_text().replace("{{source}}", "'self'").replace("{{nonce}}", "test")
+        route.fulfill(content_type="text/html", body=html.replace("{{css}}", "workbench.css").replace("{{js}}", "chat.js"))
+    elif name == "workbench.css":
+        route.fulfill(content_type="text/css", body=THEME + (MEDIA / name).read_text())
+    elif name == "chat.js":
+        route.fulfill(content_type="application/javascript", body=(MEDIA / name).read_text())
+    else:
+        route.abort()
+
+
+def run(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(2500)
+    page.route("**/*", assets)
+    page.add_init_script("window.packets=[];window.acquireVsCodeApi=()=>({postMessage:m=>window.packets.push(m)})")
+    page.goto("http://local.test/index.html")
+    send = lambda obj: page.evaluate("data=>dispatchEvent(new MessageEvent('message',{data}))", obj)
+    latest = lambda: page.evaluate("packets.filter(p=>p.type==='usage').at(-1)?.requestId")
+    menu = page.locator("#usageMenu")
+    trigger = page.locator("#connectionMenu")
+    send(SNAPSHOT)
+    send({"type": "page", "recent": True, "cwd": FOLDER, "rows": [
+        {"title": name, "id": str(n), "updated": int(time.time() * 1000) - (n+1) * 3600000} for n, name in enumerate(
+        ["验证关闭编辑器后的任务恢复", "检查工程中的历史会话", "SSH 和 WSL 连接测试"])]})
+    expect(trigger).to_contain_text("SSH")
+    assert latest() is None
+    page.locator("#computer svg").click()
+    expect(menu).to_be_visible()
+    expect(menu).to_contain_text("正在读取")
+    first = latest()
+    send({**USAGE, "requestId": first})
+    expect(menu).to_contain_text("剩余 76%")
+    expect(menu).to_contain_text("剩余 39%")
+    expect(menu).to_contain_text("1,234,567")
+    expect(menu).to_contain_text("重置")
+    expect(menu.locator("progress")).to_have_count(2)
+
+    def measure(width, height, extra=""):
+        page.set_viewport_size({"width": width, "height": height})
+        page.evaluate("()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+        # 水平滚动仅可发生在代码块或表格本身，整个页面和所有可见栏位不得被撑宽。
+        failures = page.evaluate("""extra=>{
+          const errors=[];
+          const check=(condition, ...msg)=>{if(!condition) errors.push(msg)};
+          const $=s=>document.querySelector(s);
+          const rect=s=>$(s).getBoundingClientRect();
+          const frame=rect('#composer');
+          check(frame.left>=7 && frame.left<=17 && Math.abs(innerWidth-frame.right-frame.left)<1,'输入框',frame.left,frame.right);
+          if(!$('#timeline').hidden && $('#timeline').children.length)
+            check(Math.abs(rect('#timeline').left-frame.left)<1 && Math.abs(rect('#timeline').width-frame.width)<=17,'消息宽度');
+          const boxes='html,body,#top,#scroll,#composer,#environment,.controls,#usageMenu,#connectionMenu,#project,#send'+extra;
+          for(const el of document.querySelectorAll(boxes)){
+            if(!el.getClientRects().length)continue;
+            const b=el.getBoundingClientRect();
+            check(b.left>=-0.5 && b.right<=innerWidth+0.5,el.id||el.tagName,b.left,b.right);
+            if(el.id!=='project')check(el.scrollWidth<=el.clientWidth+1,el.id||el.tagName,el.scrollWidth,el.clientWidth);
+          }
+          if($('#usageMenu').matches(':popover-open')){
+             const box=rect('#usageMenu');
+             check(box.top>=0 && box.bottom<=innerHeight,'菜单高度',box.top,box.bottom);
+          }
+          return errors;
+        }""", extra)
+        assert not failures, (width, height, failures)
+
+    widths = [240, 289, 320, 350, 375, 460, 461, 600, 840, 960, 1440]
+    for w in widths:
+        measure(w, 760)
+    measure(289, 260)
+    measure(960, 720)
+    if os.getenv("RC_UI_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["RC_UI_SHOTS"], "usage-demo.png"))
+    page.locator("#usageRefresh").click()
+    expect(menu).to_contain_text("正在读取")
+    second = latest()
+    assert first != second
+    send({**USAGE, "requestId": first})
+    expect(menu).to_contain_text("正在读取")
+    send({"type": "usage", "requestId": second, "status": "apiKey"})
+    expect(menu).to_contain_text("API Key")
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    trigger.focus()
+    page.keyboard.press("Enter")
+    expect(menu).to_contain_text("正在读取")
+    send({"type": "usage", "requestId": latest(), "status": "error"})
+    expect(menu).to_contain_text("读取用量失败")
+    page.locator("#usageRefresh").click()
+    send({"type": "usage", "requestId": latest(), "status": "cliMissing"})
+    expect(menu).to_contain_text("remoteCodex.executable")
+    page.locator("#prompt").click()
+    expect(menu).to_be_hidden()
+    page.locator("#connection").click()
+    expect(menu).to_contain_text("正在读取")
+    send({**SNAPSHOT, "state": None, "error": "已断开"})
+    expect(menu).to_contain_text("请先连接")
+    send({**USAGE, "requestId": latest()})
+    expect(menu).not_to_contain_text("76%")
+    send({**SNAPSHOT, "remote": "wsl"})
+    expect(menu).to_contain_text("WSL")
+    page.locator("#usageDetails").click()
+    expect(page.locator("aside")).to_be_visible()
+    expect(menu).to_be_hidden()
+    page.keyboard.press("Escape")
+
+    # 模拟窄屏、多根工作区、长工程名及包含不可折行代码的真实 Markdown 消息。
+    folder = FOLDER + "-" + "x" * 180
+    code = "~" * 3 + "ts\n" + "abcd" * 180 + "\n" + "~" * 3
+    task = {"id": "task", "status": "completed", "entries": [
+        {"kind": "user", "text": "问题" + "a" * 120},
+        {"kind": "assistant", "text": code + "\n\n|Title|Title|\n|---|---|\n|" + "b"*300 + "|123|"}]}
+    send({**SNAPSHOT, "remote": "wsl", "folder": folder, "multiple": True,
+          "state": {**SNAPSHOT["state"], "cwd": folder, "threadId": "t", "tasks": [task], "model": "m"*100}})
+    page.locator("#connection").click()
+    expect(menu).to_contain_text("正在读取")
+    send({**USAGE, "requestId": latest()})
+    for w in widths:
+        measure(w, 800)
+    expect(page.locator(".markdown table")).to_be_visible()
+    page.locator("#usageProjects").click()
+    expect(page.locator("#library")).to_be_visible()
+    send({"type": "projects", "projects": [{"cwd": folder, "name": "a"*120, "count": 2, "updated": 0}]})
+    for w in [240, 289, 375, 600, 700, 1440]:
+        measure(w, 660, ",#library,#library header,#catalog,#projects,.directory")
+    page.keyboard.press("Escape")
+    trigger.click()
+    expect(menu).to_be_visible()
+    send(SNAPSHOT)
+    expect(menu).to_be_hidden()
+    # 同一轮、同一文件多次编辑，另有一次新增操作。模拟打包后的视图与宿主交互。
+    path = FOLDER + '/' + 'long_name_' * 14 + 'example.py'
+    op = {"kind": "files", "status": "completed", "text": path,
+          "changes": [{"path": path, "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-old\n+new\n"}]}
+    task = {"id": "round", "status": "completed", "entries": [
+        {"kind": "user", "text": "请修改示例文件", "id": "msg"},
+        {**op, "id": "one"}, {**op, "id": "two", "changes": [
+            *op["changes"], {"path": FOLDER + "/new.ts", "kind": {"type": "add"}, "diff": "export {};\n"}]},
+        {"kind": "assistant", "text": "已完成修改。", "id": "reply"}]}
+    sample = {**SNAPSHOT, "state": {**SNAPSHOT["state"], "threadId": "thread", "tasks": [task]}}
+    send(sample)
+    group = page.locator("#timeline .changes")
+    header = group.locator(":scope > summary")
+    row = group.locator(".change").first
+    expect(group).to_have_count(1)
+    expect(header).to_contain_text("2 个文件 · 3 次编辑")
+    expect(header).to_contain_text("+3")
+    expect(header).to_contain_text("−2")
+    summary = page.locator("#changeSummary")
+    expect(summary).to_contain_text("此智能体修改了 2 个文件")
+    expect(page.locator("#changeLines")).to_have_text("+3 -2")
+    expect(page.locator("#changeList")).to_be_hidden()
+    expect(row).to_be_hidden()
+    header.click()
+    expect(row).to_be_visible()
+    row.locator("summary").click()
+    expect(row.locator("pre")).to_be_visible()
+    send(sample)
+    expect(row.locator("pre")).to_be_visible()
+    for width in widths:
+        measure(width, 760, ",.changes,.changes summary,.change,.change pre,.file-actions")
+        for buttons in group.locator(".file-actions").all():
+            first = buttons.locator(".open-file").bounding_box()
+            second = buttons.locator(".review-file").bounding_box()
+            assert first["x"] + first["width"] <= second["x"] and first["y"] == second["y"], width
+    measure(390, 760)
+    if os.getenv("RC_UI_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["RC_UI_SHOTS"], "changes.png"))
+    calls = lambda: page.evaluate("packets.filter(p=>p.type==='openDiff')")
+    expected = {"type": "openDiff", "threadId": "thread", "turnId": "round",
+                "entryId": "one", "index": 0, "preview": False}
+    opens = lambda: page.evaluate("packets.filter(p=>p.type==='openFile')")
+    open_file = {**expected, "type": "openFile"}
+    expect(group.locator("button.open-file")).to_have_count(3)
+    expect(group.locator("button.open-file + button.review-file svg")).to_have_count(3)
+    opener = row.get_by_role("button", name="在 VS Code 中打开文件 " + path.split("/")[-1])
+    review = row.get_by_role("button", name="阅览修改前后对比 " + path.split("/")[-1])
+    opener.click()
+    opener.dblclick()
+    opener.press("Enter")
+    opener.press("Space")
+    assert opens() == [open_file] * 4, opens()
+    opener.press("Control+Enter")
+    expect(row.locator("pre")).to_be_visible()
+    last = group.locator(".change").last
+    last.locator(".open-file").click()
+    expect(last.locator("pre")).to_have_count(0)
+    assert opens()[-1] == {**open_file, "entryId": "two", "index": 1}
+    assert calls() == []
+    for selector in [".addition", ".deletion", "summary code", ".diff-counts"]:
+        row.locator(selector).dblclick()
+    row.locator("pre").dblclick(position={"x": 2, "y": 2})
+    last.locator("summary").dblclick()
+    header.dblclick()
+    assert calls() == [], calls()
+    previous = opens()
+    opener.focus()
+    page.keyboard.press("Tab")
+    expect(review).to_be_focused()
+    review.press("Enter")
+    review.press("Space")
+    review.click()
+    review.dblclick()
+    assert calls() == [expected] * 4, calls()
+    assert opens() == previous
+    expect(row.locator("pre")).to_be_visible()
+    row.locator("summary").press("Control+Enter")
+    assert calls() == [expected] * 5, calls()
+    last.locator(".review-file").click()
+    expect(last.locator("pre")).to_be_hidden()
+    assert calls()[-1] == {**expected, "entryId": "two", "index": 1}
+    header.press("Control+Enter")
+    assert calls()[-1] == {k: v for k, v in expected.items() if k not in ["entryId", "index"]}
+    send({**sample, "state": {**sample["state"], "threadId": "another"}})
+    expect(row).to_be_hidden()
+    page.locator("#history").click()
+    page.locator("#browse").click()
+    send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
+        {"title": "历史示例", "updated": 1700000000000, "id": "thread"}]})
+    # 快速列表结果延迟到达时，不能覆盖正在预览的目录或混进历史分页。
+    send({"type": "page", "cwd": FOLDER, "recent": True, "rows": [
+        {"title": "快速列表", "updated": 1700000000000, "id": "quick"}]})
+    expect(page.locator("#sessions")).to_contain_text("最后提交于")
+    expect(page.locator("#sessions button")).to_have_count(1)
+    expect(page.locator("#sessions")).not_to_contain_text("快速列表")
+    page.locator("#sessions button").click()
+    send({"type": "preview", "cwd": FOLDER, "threadId": "thread", "tasks": [task], "next": None})
+    expect(page.locator("#preview .change").first).to_be_hidden()
+    page.locator("#preview .changes > summary").click()
+    page.locator("#preview .change > summary").first.dblclick()
+    assert len(calls()) == 7
+    page.locator("#preview .review-file").first.click()
+    assert calls()[-1] == {**expected, "preview": True}
+    page.locator("#preview .open-file").first.click()
+    assert opens()[-1] == {**open_file, "preview": True}
+    assert len(calls()) == 8
+    # 跨工程只读预览可查看保留的补丁，不能访问另一个工程的原文件。
+    page.locator("#global").click()
+    other = FOLDER + "-other"
+    send({"type": "projects", "projects": [{"cwd": other, "name": "另一个工程", "count": 1, "updated": 0}]})
+    page.locator("#projects .directory").click()
+    send({"type": "page", "cwd": other, "next": None, "rows": [
+        {"title": "其他会话", "updated": 1700000000000, "id": "foreign"}]})
+    page.locator("#sessions button").click()
+    send({"type": "preview", "cwd": other, "threadId": "foreign", "tasks": [task], "next": None})
+    page.locator("#preview .changes > summary").click()
+    expect(page.locator("#preview .open-file").first).to_be_disabled()
+    page.locator("#preview .review-file").first.click()
+    assert calls()[-1] == {**expected, "threadId": "foreign", "preview": True}
+    page.keyboard.press("Escape")
+    deleted = {**op, "id": "removed", "changes": [{"path": "gone.ts", "kind": {"type": "delete"}, "diff": "a\n"}]}
+    send({**sample, "state": {**sample["state"], "threadId": "another", "tasks": [{**task, "entries": [deleted]}]}})
+    header.click()
+    expect(row.locator(".open-file")).to_be_disabled()
+    expect(row.locator(".review-file")).to_be_enabled()
+    row.locator(".review-file").click()
+    assert calls()[-1] == {**expected, "threadId": "another", "entryId": "removed"}
+    page.locator('#viewChanges').click()
+    expect(page.locator('#changeList .change')).to_have_count(1)
+    page.locator('#changeList .review-file').click()
+    assert calls()[-1] == {**expected, "threadId": "another", "entryId": "removed"}
+    send(sample)
+    expect(page.locator('#changeList')).to_be_hidden()
+    page.locator('#viewChanges').click()
+    expect(page.locator('#changeList .change')).to_have_count(3)
+    page.locator('#changeList .change').first.locator('.review-file').click()
+    assert calls()[-1] == {**expected, 'entryId': 'two', 'index': 1}
+    page.locator('#changeList .change').last.locator('.open-file').click()
+    assert opens()[-1] == open_file
+    for width in widths:
+        measure(width, 740, ",#changeSummary,.summary-line,#changeList,#viewChanges,#changeList summary")
+    page.locator('#viewChanges').press("Escape")
+    expect(page.locator('#changeList')).to_be_hidden()
+    send({**sample, "state": {**sample["state"], "threadId": "another"}})
+    print("变更分组、刷新保留、切换收起、双击不触发对比、打开和阅览按钮、历史预览通过。")
+    # 四个窗口收到同一轮次，界面既能追加消息也能中断，问题在其他电脑回答后自动消失。
+    prompt = page.locator("#prompt")
+    prompt.fill("不会发往别的会话的草稿")
+    streamed = {**sample, "remote": "local-ssh", "targetHost": "test-host", "state": {
+        **sample["state"], "supportsSteer": True, "connections": 4, "turnId": "round",
+        "tasks": [{**task, "status": "inProgress"}]}}
+    send(streamed)
+    expect(prompt).to_have_value("")
+    expect(page.locator("#connection")).to_contain_text("本地 → SSH")
+    expect(page.locator("#interrupt")).to_be_visible()
+    expect(page.locator("#send")).to_be_hidden()
+    prompt.fill("   ")
+    expect(page.locator("#interrupt")).to_be_visible()
+    prompt.fill("补充")
+    expect(page.locator("#interrupt")).to_be_hidden()
+    expect(page.locator("#send")).to_be_enabled()
+    expect(page.locator("#send")).to_be_visible()
+    prompt.fill("")
+    expect(page.locator("#interrupt")).to_be_visible()
+    expect(page.locator("dl")).to_contain_text("已连接窗口4")
+    prompt.fill("追问当前任务")
+    prompt.press("Enter")
+    assert page.evaluate("packets.at(-1)") == {"type": "steer", "text": "追问当前任务",
+                                               "turnId": "round", "threadId": "thread"}
+    send({"type": "sent"})
+    expect(page.locator("#interrupt")).to_be_visible()
+    expect(page.locator("#send")).to_be_hidden()
+    waiting = {**streamed, "state": {**streamed["state"], "approvals": [
+        {"token": "test", "turnId": "round", "questions": [
+            {"question": "选择格式", "options": [{"label": "简短", "description": "结论"}], "isOther": True},
+            {"question": "补充内容", "isSecret": True}]}]}}
+    page.set_viewport_size({"width": 290, "height": 680})
+    many = [{**task, "id": "prior-" + str(n)} for n in range(8)]
+    long_chat = {**streamed, "state": {**streamed["state"], "tasks": many + [task]}}
+    long_question = {**waiting, "state": {**waiting["state"], "tasks": many + [task]}}
+    send(long_chat)
+    page.locator("#scroll").evaluate("e=>e.scrollTop=e.scrollHeight")
+    send(long_question)
+    assert page.locator("#scroll").evaluate("e=>e.scrollHeight-e.clientHeight-e.scrollTop") < 2
+    page.locator("#scroll").evaluate("e=>e.scrollTop=90")
+    send(long_chat)
+    assert page.locator("#scroll").evaluate("e=>e.scrollTop") == 90
+    send(waiting)
+    expect(page.locator(".question select")).to_have_count(0)
+    page.locator(".question .choice").click()
+    page.locator(".question .primary").click()
+    page.locator(".question input[type=password]").fill("测试回答")
+    send(waiting)
+    expect(page.locator(".question input[type=password]")).to_have_value("测试回答")
+    for width in widths:
+        measure(width, 760, ",.question,.question input")
+    page.get_by_role("button", name="上一题").click()
+    expect(page.locator(".question .choice")).to_have_attribute("aria-checked", "true")
+    page.locator(".question .primary").click()
+    expect(page.locator(".question input[type=password]")).to_have_value("测试回答")
+    page.locator(".question .primary").click()
+    assert page.evaluate("packets.at(-1)") == {"type": "answer", "token": "test", "answers": ["简短", "测试回答"]}
+    send(streamed)
+    expect(page.locator(".question")).to_have_count(0)
+    page.locator("#history").click()
+    page.locator("#browse").click()
+    send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
+        {"title": "正在执行的会话", "updated": 1700000000000, "id": "thread"}]})
+    page.locator("#sessions button").click()
+    expect(page.locator("#load")).to_be_enabled()
+    page.locator("#load").click()
+    expect(page.locator("#library")).not_to_be_visible()
+    assert page.evaluate("packets.at(-1).type") != "switch"
+    send({**sample, "state": {**sample["state"], "threadId": "another"}})
+    expect(prompt).to_have_value("不会发往别的会话的草稿")
+    print("多窗口状态、当前任务直接返回、追加、问题表单、跨会话草稿隔离通过。")
+    picker_and_pictures(page, send, measure, widths)
+    running_chat(page, send, measure, widths)
+    add_menu(page, send, measure, widths)
+    assert not errors, errors
+    print("Webview 通过，11 档宽度、短窗口、长内容、SSH/WSL、键盘、刷新、断线、工程切换及过期响应。")
+
+
+def picker_and_pictures(page, send, measure, widths):
+    # 模拟不同路径的图片请求，使用本地样例通过 VS Code 消息通道返回图片。
+    image = Path(__file__).parent / 'fixtures' / '示例.png'
+    data = base64.b64encode(image.read_bytes()).decode('ascii')
+    names = ['本地WSL', '本地SSH', '远程WSL', '远程SSH']
+    paths = [f"{FOLDER}/截图/共享-{name}.png" for name in names]
+    links = [f"![{name}](<{path}>)" for name, path in zip(names, paths)]
+    text = ("### 测试图片\n\n| Windows 本地连接 WSL | Windows 本地连接 SSH |\n"
+            "|---|---|\n| " + " | ".join(links[:2]) + " |\n| Remote WSL | Remote SSH |\n| "
+            + " | ".join(links[2:]) + " |")
+    model = {"id": "gpt-6.3-astra", "name": "GPT-6.3-Astra", "isDefault": True, "defaultEffort": "medium",
+             "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+             "tiers": [{"id": "priority", "name": "Fast", "description": "速度更快，用量增加"}]}
+    simple = {"id": "single", "name": "单档模型", "efforts": ["medium"], "defaultEffort": "medium"}
+    task = {"id": "turn-img", "status": "completed", "entries": [
+        {"id": "entry-img", "kind": "assistant", "text": text}]}
+    state = {**SNAPSHOT["state"], "threadId": "thread-img", "tasks": [task], "model": model["id"],
+             "effort": "max", "serviceTier": None, "supportsServiceTier": True, "supportsImages": True}
+    page.set_viewport_size({"width": 840, "height": 915})
+    send({**SNAPSHOT, "state": state})
+    send({"type": "models", "models": [model, simple], "defaults": {"model": model["id"], "effort": "high"}})
+    requests = "packets.filter(p=>p.type==='picture')"
+
+    def wait_request(count):
+        # Playwright 的 wait_for_function 重试时使用 eval，真实 Webview 的 nonce 策略会阻止它。
+        # 用测试进程轮询消息队列，保持 CSP 不变，同时让渲染线程执行 IntersectionObserver。
+        deadline = time.monotonic() + 3
+        while page.evaluate(requests + ".length") < count:
+            assert time.monotonic() < deadline, (count, page.evaluate(requests))
+            page.wait_for_timeout(30)
+        return page.evaluate(requests + ".at(-1)")
+
+    def picture(count, preview=False):
+        req = wait_request(count)
+        assert 'source' not in req and 'path' not in req
+        assert req['entryId'] == 'entry-img' and req['turnId'] == 'turn-img' and req['preview'] == preview
+        assert req['index'] in range(len(paths))
+        page.evaluate("""([id,s])=>dispatchEvent(new MessageEvent('message',{data:{type:'picture',requestId:id,
+            mime:'image/png',bytes:Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer}}))""", [req['requestId'], data])
+
+    for n in range(1, 5):
+        picture(n)
+    thumbs = page.locator('#timeline table .picture-thumbnail img')
+    expect(thumbs).to_have_count(4)
+    assert thumbs.evaluate_all("imgs=>imgs.every(i=>i.complete && i.naturalWidth && i.src.startsWith('blob:'))")
+    send({**SNAPSHOT, "state": state})
+    expect(thumbs).to_have_count(4)
+    assert page.evaluate(requests + ".length") == 4, '流式刷新不应重复加载'
+    for width in widths:
+        measure(width, 915, ',#timeline table,.picture-thumbnail')
+    measure(840, 915)
+    if os.getenv("RC_PICKER_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["RC_PICKER_SHOTS"], '工程图片表格.png'))
+    thumbs.first.click()
+    expect(page.locator('#pictureViewer')).to_be_visible()
+    page.locator('#pictureCanvas img').click()
+    expect(page.locator('#pictureCanvas')).to_have_class('actual')
+    page.keyboard.press('Escape')
+    expect(page.locator('#pictureViewer')).to_be_hidden()
+    print('四个图片请求、中文路径、表格等比缩放、放大、重绘缓存通过。')
+
+    trigger = page.locator('#model')
+    menu = page.locator('#modelMenu')
+    expect(trigger).to_have_text('GPT-6.3 Astra Max')
+    trigger.click()
+    expect(menu).to_be_visible()
+    expect(page.locator('#effortLabel')).to_have_text('Max')
+    expect(page.locator('#effortDots i')).to_have_count(6)
+    expect(page.locator('#effort')).to_have_value('4')
+    for width in widths:
+        measure(width, 740, ',#modelMenu,#modelMain,#effortTrack')
+    measure(289, 255, ',#modelMenu')
+    measure(600, 760)
+    if os.getenv("RC_PICKER_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["RC_PICKER_SHOTS"], '模型与推理强度.png'))
+    page.locator('#effort').press('ArrowRight')
+    expect(page.locator('#effortLabel')).to_have_text('Ultra')
+    page.locator('#effort').press('ArrowLeft')
+    page.locator('#pickModel').click()
+    page.locator('#modelRows button').filter(has_text="单档模型").click()
+    expect(page.locator('#effortTrack')).to_be_hidden()
+    expect(page.locator('#speed')).to_be_disabled()
+    page.locator('#pickModel').click()
+    page.locator('#modelRows button').filter(has_text="GPT-6.3 Astra").first.click()
+    slider = page.locator('#effort')
+    expect(slider).to_have_value('1')
+    rect = slider.bounding_box()
+    slider.click(position={'x': 14 + (rect['width']-28)*0.8, 'y': 16})
+    expect(slider).to_have_value('4')
+    page.locator('#speed').click()
+    page.locator('#modelRows button').filter(has_text='快速').click()
+    page.keyboard.press('Escape')
+    expect(menu).to_be_hidden()
+    page.locator('#prompt').fill('按选择的参数提交')
+    page.locator('#send').click()
+    packet = page.evaluate("packets.at(-1)")
+    assert [packet.get(k) for k in ('type', 'model', 'effort', 'serviceTier')] == ['send', model['id'], 'max', 'priority']
+    send({'type': 'sent'})
+    send({**SNAPSHOT, 'state': {**state, 'turnId': 'busy', 'effort': 'high'}})
+    expect(trigger).to_be_disabled()
+    expect(trigger).to_have_text('GPT-6.3 Astra 高')
+    send({**SNAPSHOT, 'state': state})
+    print('模型浮层、动态档位、键盘、点击、切换模型、快速模式、发送参数、跨窗口设置同步通过。')
+
+    page.locator('#history').click()
+    page.locator('#browse').click()
+    send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
+        {"title": "图片预览", "updated": 1700000000000, "id": "preview-img"}]})
+    page.locator('#sessions button').click()
+    send({"type": "preview", "cwd": FOLDER, "threadId": "preview-img", "tasks": [task], "next": None})
+    for n in range(5, 9):
+        if n > 6:
+            page.locator('#preview').evaluate("el=>el.scrollTop=el.scrollHeight")
+        picture(n, True)
+    expect(page.locator('#preview .picture-thumbnail img')).to_have_count(4)
+    page.locator('#preview .picture-thumbnail').first.click()
+    expect(page.locator('#pictureViewer')).to_be_visible()
+    page.locator('#closePicture').click()
+    expect(page.locator('#library')).to_be_visible()
+    page.locator('#close').click()
+    blocked = {"kind": "assistant", "id": "entry-img", "text":
+               "![外链](https://example.org/image.png)\n\n`![代码](pic.png)`\n\n![已删除](missing.png)"}
+    send({**SNAPSHOT, 'state': {**state, 'tasks': [{**task, 'entries': [blocked]}]}})
+    req = wait_request(9)
+    assert req["index"] == 1
+    send({"type": "picture", "requestId": req['requestId'], "error": "文件不存在"})
+    expect(page.locator('#timeline')).to_contain_text("已删除 · 文件不存在")
+    expect(page.locator('#timeline img')).to_have_count(0)
+    expect(page.locator('#alert')).to_be_hidden()
+    print('历史页图片、嵌套预览、外链拦截、代码块和缺失文件提示通过。')
+
+
+def running_chat(page, send, measure, widths):
+    last = lambda: page.evaluate("packets.at(-1)")
+    mode = page.locator('#mode')
+    menu = page.locator('#options')
+    model = page.locator('#model')
+    prompt = page.locator('#prompt')
+    page.emulate_media(color_scheme='dark')
+    fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsSteer': True, 'supportsServiceTier': True, 'access': 'full', 'running': []}
+    send({**SNAPSHOT, 'state': fresh})
+    measure(520, 650)
+    expect(mode).to_have_text('完全访问')
+    expect(model).to_have_text('GPT-6.3 Astra Max')
+    mode.click()
+    expect(menu).to_be_visible()
+    expect(menu.locator('[data-access=full]')).to_have_attribute('aria-pressed', 'true')
+    for w in widths:
+        measure(w, 550, ',#options,#options button,#mode,#model em')
+    measure(289, 240, ',#options,#mode,#model em')
+    measure(520, 460)
+    if os.getenv('RC_LIVE_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_LIVE_SHOTS'], '审批方式.png'))
+    menu.locator('[data-access=auto]').click()
+    expect(mode).to_have_text('帮我批准')
+    prompt.fill('检查工程中的测试')
+    prompt.press('Enter')
+    assert last()['type'] == 'send' and last()['access'] == 'auto'
+    send({'type': 'sent'})
+    now = int(time.time()*1000)
+    task = {'id': 'v1', 'status': 'inProgress', 'entries': [
+        {'id': 'u1', 'kind': 'user', 'text': '检查工程中的测试'},
+        {'id': 'm1', 'kind': 'assistant', 'text': '正在核对测试环境和运行参数。', 'phase': 'commentary'},
+        {'id': 'c1', 'kind': 'command', 'text': 'npm test', 'status': 'inProgress'},
+        {'id': 'u2', 'kind': 'user', 'text': '也检查 SSH 重连。'}]}
+    live = {**fresh, 'threadId': 'a', 'turnId': 'v1', 'tasks': [task], 'access': 'auto',
+            'running': [{'id': 'a', 'title': '检查工程中的测试'}, {'id': 'b', 'title': '核对文件变更'}],
+            'live': {'model': 'gpt-6.3-astra', 'effort': 'max', 'access': 'auto'}}
+    send({**SNAPSHOT, 'state': live})
+    expect(page.locator('#new')).to_be_enabled()
+    expect(page.locator('#activeChats')).to_have_text('2 个执行中')
+    expect(page.locator('.supplement')).to_contain_text('已追加')
+    expect(mode).to_be_enabled()
+    expect(model).to_be_enabled()
+    prompt.fill('继续检查超时回退')
+    mode.click()
+    menu.locator('[data-access=full]').click()
+    packet = last()
+    assert packet == {'type': 'settings', 'threadId': 'a', 'turnId': 'v1', 'access': 'full', 'requestId': packet['requestId']}
+    live['access'] = 'full'
+    send({**SNAPSHOT, 'state': live})
+    send({'type': 'settingsResult', 'threadId': 'a', 'requestId': packet['requestId']})
+    expect(page.locator('#settingsNote')).to_contain_text('本轮仍为帮我批准，下轮切换为完全访问')
+    model.click()
+    page.locator('#effort').press('ArrowLeft')
+    change = last()
+    assert change['type'] == 'settings' and change['effort'] == 'xhigh' and change['turnId'] == 'v1'
+    send({'type': 'settingsResult', 'threadId': 'a', 'requestId': change['requestId'], 'error': '当前模型不支持'})
+    expect(model).to_have_text('GPT-6.3 Astra Max')
+    expect(page.locator('#alert')).to_contain_text('当前模型不支持')
+    page.locator('#pickModel').click()
+    page.locator('#modelRows button').filter(has_text='单档模型').click()
+    picked = last()
+    assert picked['type'] == 'settings' and picked['model'] == 'single' and picked['effort'] == 'medium'
+    page.keyboard.press('Escape')
+    send({'type': 'settingsResult', 'threadId': 'a', 'requestId': picked['requestId'], 'error': '模型不可用'})
+    expect(prompt).to_have_value('继续检查超时回退')
+    prompt.press('Enter')
+    assert last() == {'type': 'steer', 'turnId': 'v1', 'threadId': 'a', 'text': '继续检查超时回退'}
+    send({'type': 'sent'})
+    # 模拟远端时钟快五分钟。必须按服务端时间计算，不能把十秒显示成五分钟。
+    now += 300000
+    live['serverTime'] = now
+    live['running'][1].update({'pending': 'question', 'deadline': now+10000})
+    live['approvals'] = [{'token': 'app', 'title': '执行命令', 'turnId': 'v1', 'defaultLabel': '允许本次',
+                          'reason': '需要访问工作区外的测试数据。', 'detail': 'npm run test:ssh', 'deadline': now+10000}]
+    send({**SNAPSHOT, 'state': live})
+    expect(page.locator('.approval .countdown')).to_have_text('10 秒后允许本次')
+    expect(page.locator('#otherRequest')).to_contain_text('待回答')
+    for w in widths:
+        measure(w, 740, ',#activeChats,#otherRequest,#mode,#model em,.approval')
+        assert page.locator('#model em').is_visible()
+    measure(396, 710)
+    if os.getenv('RC_LIVE_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_LIVE_SHOTS'], '运行中会话.png'))
+    page.locator('.approval .primary').click()
+    assert last() == {'type': 'decide', 'token': 'app', 'decision': 'accept'}
+    page.locator('#otherRequest').click()
+    assert last() == {'type': 'switch', 'threadId': 'b'}
+    live['approvals'] = [{'token': 'q', 'turnId': 'v1', 'questions': [{'question': '选择输出格式',
+                          'options': [{'label': '简要'}, {'label': '详细（推荐）'}]}],
+                          'defaultAnswers': ['详细（推荐）'], 'defaultLabel': '提交默认选项', 'deadline': now+10000}]
+    send({**SNAPSHOT, 'state': live})
+    expect(page.locator('.choice').last).to_have_attribute('aria-checked', 'true')
+    page.locator('.choice').last.press("ArrowUp")
+    send({**SNAPSHOT, 'state': live})
+    expect(page.locator('.choice').first).to_have_attribute('aria-checked', 'true')
+    page.locator('.question textarea').fill('我需要一份摘要和两个例子')
+    send({**SNAPSHOT, 'state': {**live, 'approvals': [{**live['approvals'][0], 'deadline': None, 'choosing': True}]}})
+    expect(page.locator('.question .countdown')).to_contain_text('ChatGPT 正在选择')
+    expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
+    page.locator('.question textarea').press('Enter')
+    assert last() == {'type': 'answer', 'token': 'q', 'answers': ['我需要一份摘要和两个例子']}
+    task = {'id': 'v1', 'status': 'completed', 'entries': [
+        {'kind': 'user', 'id': 'first', 'text': '准备发布扩展'},
+        {'kind': 'assistant', 'id': 'second', 'text':
+            '有两处需要你在账号页面操作，**不用发送密码或令牌**。\n\n'
+            '1. 请点 [创建 GitHub 空仓库](https://github.com/new)，保留预填的私有设置。\n'
+            '2. 请登录 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)，创建或选择发布者。\n\n'
+            '哪一步完成了都可以告诉我，我会继续处理本地工程。'}]}
+    card = {'token': 'reply', 'turnId': 'v1', 'numbered': True, 'questions': [
+        {'question': '接下来先处理哪一项？', 'isOther': True,
+         'options': [{'label': '创建 GitHub 空仓库', 'description': '保留预填的私有设置。'},
+                     {'label': '登录 Marketplace 管理页', 'description': '创建或选择发布者。'}]}],
+        'deadline': int(time.time()*1000) + 10000, 'defaultLabel': '由 ChatGPT 推荐，确认后发送'}
+    def show_card(c):
+        send({**SNAPSHOT, 'state': {**fresh, 'tasks': [task], 'threadId': 'a', 'replyCard': c}})
+    show_card(card)
+    prompt.fill("主输入框的独立草稿")
+    expect(page.locator('.question .countdown')).to_contain_text('由 ChatGPT 推荐')
+    for w in widths:
+        measure(w, 770, ',.question,.question-body,.choice,.choice-list,.question textarea,.question-footer')
+    measure(410, 840)
+    before = page.evaluate('packets.filter(p=>p.type==="reply" || p.type==="send").length')
+    suggestion = {**card, 'deadline': None, 'suggested': ['登录 Marketplace 管理页'], 'note': 'ChatGPT 已推荐，确认后发送'}
+    show_card(suggestion)
+    expect(page.locator('.choice').last).to_have_attribute('aria-checked', 'true')
+    if os.getenv('RC_UI_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], 'reply.png'))
+    assert page.evaluate('packets.filter(p=>p.type==="reply" || p.type==="send").length') == before
+    page.locator('.choice').first.click()
+    show_card(suggestion)
+    expect(page.locator('.choice').first).to_have_attribute('aria-checked', 'true')
+    page.locator('.question .primary').click()
+    assert last() == {'type': 'reply', 'token': 'reply', 'answers': ['创建 GitHub 空仓库']}
+    show_card({**card, 'token': 'manual'})
+    page.locator('.question textarea').fill('先处理本地工程')
+    show_card({**suggestion, 'token': 'manual'})
+    expect(page.locator('.question textarea')).to_have_value('先处理本地工程')
+    expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
+    expect(prompt).to_have_value('主输入框的独立草稿')
+    page.locator('.question .primary').click()
+    assert last() == {'type': 'reply', 'token': 'manual', 'answers': ['先处理本地工程']}
+    print('可点击选项、手动输入、推荐待确认、草稿保留和多题切换通过。')
+    page.locator('#new').click()
+    assert last() == {'type': 'switch', 'threadId': None}
+    send({**SNAPSHOT, 'state': {**fresh, 'running': live['running']}})
+    send({'type': 'switched'})
+    expect(mode).to_have_text('完全访问')
+    page.locator('#activeChats').click()
+    page.locator('#quickList .recent').filter(has_text='核对文件变更').click()
+    assert last() == {'type': 'switch', 'threadId': 'b'}
+    # 两轮共八个文件。只统计已完成的修改，第二轮的同名文件必须沿用第一轮的计数。
+    changes = [{'path': f'src/module{n}.ts', 'kind': {'type': 'add'}, 'diff': 'export {};\n' * 18}
+               for n in range(8)]
+    patch = {'path': FOLDER + '/src/module0.ts', 'kind': {'type': 'update'},
+             'diff': '@@ -1,19 +1,3 @@\n' + '-a\n' * 19 + '+b\n' * 3}
+    def files(i, items, status='completed'):
+        return {'id': i, 'kind': 'files', 'text': '', 'changes': items, 'status': status}
+    tasks = [{'id': 'v0', 'status': 'completed', 'entries': [files('first', changes)]},
+             {'id': 'v1', 'status': 'inProgress', 'entries': [files('last', [patch]), files('failed', [patch], 'declined')]}]
+    combined = {**fresh, 'plan': True, 'threadId': 'layout', 'turnId': 'v1', 'tasks': tasks}
+    send({**SNAPSHOT, 'remote': 'wsl', 'state': combined})
+    expect(page.locator('#changeFiles')).to_have_text('此智能体修改了 8 个文件')
+    expect(page.locator('#changeLines')).to_have_text('+147 -19')
+    expect(page.locator('#interrupt')).to_be_visible()
+    expect(page.locator('#send')).to_be_hidden()
+    for w in widths:
+        measure(w, 760, ',#changeSummary,.summary-line,#viewChanges,#planMode,#model,#interrupt')
+    def save(name):
+        if os.getenv('RC_UI_SHOTS'):
+            page.locator('footer').screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], name + '.png'))
+    measure(860, 700)
+    page.mouse.move(10, 100)
+    save('汇总与计划')
+    page.locator('#planMode').hover()
+    save('悬停关闭计划')
+    page.mouse.move(10, 100)
+    prompt.fill('请补充测试')
+    expect(page.locator('#send')).to_be_visible()
+    expect(page.locator('#interrupt')).to_be_hidden()
+    save('追加发送')
+    page.locator('#viewChanges').click()
+    expect(page.locator('#changeList .change')).to_have_count(9)
+    page.locator('#changeList .review-file').last.click()
+    assert last()=={'type':'openDiff','threadId':'layout','turnId':'v0','entryId':'first','index':0,'preview':False}
+    save('查看变更')
+    page.locator('#viewChanges').click()
+    page.locator('#send').click()
+    assert last()=={'type':'steer','threadId':'layout','turnId':'v1','text':'请补充测试'}
+    send({'type':'sent'})
+    expect(page.locator('#interrupt')).to_be_visible()
+    page.locator('#interrupt').click()
+    assert last()=={'type':'interrupt','threadId':'layout','turnId':'v1'}
+    send({**SNAPSHOT, 'state':fresh})
+    expect(page.locator('#changeSummary')).to_be_hidden()
+    print('跨轮汇总、计划按钮悬停、停止与追加切换通过。')
+    print('运行中修改审核、切换模型和强度、回退、补充、倒计时、默认答案、后台会话切换通过。')
+
+
+def add_menu(page, send, measure, widths):
+    # 与截图相同的示例目录仅用于离线视觉测试；扩展代码读真实执行账号。
+    fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsSteer': True, 'access': 'full', 'running': []}
+    send({**SNAPSHOT, 'state': fresh, 'projectKey': 'add'})
+    latest = lambda key: page.evaluate("key=>packets.filter(p=>p.type===key).at(-1)?.requestId", key)
+    last = lambda: page.evaluate("packets.at(-1)")
+    def wait_for(expression):
+        for _ in range(50):
+            if page.evaluate(expression):
+                return
+            page.wait_for_timeout(40)
+        raise AssertionError(expression)
+    def answer(kind, items):
+        send({'type': kind, 'items': items, 'requestId': latest(kind)})
+    def show():
+        trigger.click()
+        expect(trigger).to_have_attribute('aria-expanded', 'true')
+        answer('plugins', plugins)
+        answer('apps', apps)
+    def shot(name):
+        if os.getenv('RC_LIVE_SHOTS'):
+            page.screenshot(path=os.path.join(os.environ['RC_LIVE_SHOTS'], name + '.png'))
+    plugins = [{'type': 'plugin', 'id': slug + '@test', 'name': name, 'description': detail} for slug, name, detail in [
+        ('pages', 'Pages', 'Create and edit pages and spaces'),
+        ('work-pets', 'Pets', 'Create and manage ChatGPT pets'),
+        ('plugin-management', 'Plugin Management', 'Search and manage plugins.'),
+        ('sites', 'Sites', 'Build and deploy websites'),
+        ('visualize', 'Visualize', 'Create interactive visuals')]]
+    apps = [{'type': 'app', 'id': 'app-' + str(i), 'name': name, 'description': detail}
+            for i, (name, detail) in enumerate([
+        ('Automations', 'Use Automations to create, update, and list scheduled tasks and reminders.'),
+        ('Codex Document Control', 'Discover and control connected document sessions from Codex.'),
+        ('Hotline', 'Look up local helpline information for the user based on country inferred from the conversation.')])]
+    trigger = page.locator('#add')
+    menu = page.locator('#addMenu')
+    prompt = page.locator('#prompt')
+    chips = page.locator('#attachments .add-chip')
+    expect(page.locator('#options [data-access]')).to_have_count(3)
+    page.locator('#mode').click()
+    expect(page.locator('#options [data-access=full]')).to_have_attribute('aria-pressed', 'true')
+    page.keyboard.press('Escape')
+    show()
+    expect(page.locator('#addMain > button span')).to_have_text(['文件和文件夹', '目标', '计划模式', '绘图'])
+    for w in widths:
+        measure(w, 555, ',#addMenu,.add-row,#fileSearch')
+        assert menu.evaluate("""box=>{const b=box.getBoundingClientRect(), c=document.getElementById('composer').getBoundingClientRect();
+            return b.top>=0 && Math.abs(b.bottom+5-c.top)<1 && Math.abs(b.width-c.width)<1 && Math.abs(b.left-c.left)<1}""")
+    measure(240, 245, ',#addMenu,.add-row')
+    measure(560, 510)
+    page.locator('#addSketch').hover()
+    shot('添加菜单')
+    measure(810, 510)
+    menu.evaluate('e=>e.scrollTop=e.scrollHeight')
+    page.locator('#apps button').last.hover()
+    assert page.locator('#apps button span').last.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+    shot('添加菜单-下拉')
+    page.locator('#apps button').first.click()
+    expect(chips).to_have_count(1)
+    show()
+    page.locator('#plugins button').first.click()
+    show()
+    page.locator('#addPlan').click()
+    expect(chips).to_have_count(2)
+    plan = page.locator('#planMode')
+    expect(plan).to_be_visible()
+    expect(plan).to_have_text('计划')
+    expect(prompt).to_have_attribute('placeholder', '描述你的任务以生成计划…')
+    plan.hover()
+    expect(plan.locator('svg')).to_be_hidden()
+    assert plan.evaluate("e=>getComputedStyle(e,'::after').content") == '"关闭计划模式"'
+    plan.click()
+    expect(plan).to_be_hidden()
+    show()
+    page.locator('#addPlan').click()
+    show()
+    page.locator('#addFile').click()
+    expect(page.locator('#fileNav')).to_be_visible()
+    wait_for("packets.some(p=>p.type==='files')")
+    folder = {'type': 'folder', 'path': 'src'}
+    answer('files', [folder])
+    page.locator('#fileResults .add-row').click()
+    page.locator('#fileResults button[aria-label="打开 src"]').click()
+    wait_for("packets.at(-1).directory==='src'")
+    old = latest('files')
+    search = page.locator('#fileSearch')
+    search.fill('中文')
+    wait_for("packets.at(-1).search==='中文'")
+    file = {'type': 'file', 'path': 'src/中文示例.txt'}
+    answer('files', [file])
+    send({'type': 'files', 'requestId': old, 'items': [folder]})
+    expect(page.locator('#fileResults')).to_contain_text('中文示例.txt')
+    search.press('Enter')
+    page.locator('#fileDone').click()
+    expect(chips).to_have_count(4)
+    show()
+    page.locator('#addSketch').click()
+    expect(page.locator('#saveSketch')).to_be_disabled()
+    box = page.locator('#sketch').bounding_box()
+    def draw():
+        page.mouse.move(box['x']+10, box['y']+25)
+        page.mouse.down()
+        page.mouse.move(box['x']+110, box['y']+45, steps=10)
+        page.mouse.up()
+    draw()
+    page.locator('#undoSketch').click()
+    expect(page.locator('#saveSketch')).to_be_disabled()
+    draw()
+    page.locator('#saveSketch').click()
+    expect(chips).to_have_count(5)
+    prompt.fill('参考草图和工程')
+    prompt.press('Enter')
+    submitted = last()
+    assert submitted['type']=='send' and submitted['plan'] and submitted['access']=='full'
+    assert submitted['attachments'][:4] == [{'type': 'app', 'id': 'app-0'}, {'type': 'plugin', 'id': 'pages@test'}, folder, file]
+    assert submitted['attachments'][4]['url'].startswith('data:image/png;base64,iVBORw0KGgo')
+    assert 'strokes' not in submitted['attachments'][4]
+    send({'type': 'failure', 'message': '测试失败，草稿保留'})
+    expect(chips).to_have_count(5)
+    send({**SNAPSHOT, 'state': {**fresh, 'threadId': 'b'}, 'projectKey': 'add'})
+    expect(chips).to_have_count(0)
+    send({**SNAPSHOT, 'state': fresh, 'projectKey': 'add'})
+    expect(chips).to_have_count(5)
+    expect(plan).to_be_visible()
+    prompt.press('Enter')
+    send({'type': 'sent'})
+    expect(chips).to_have_count(0)
+    show()
+    page.locator('#addGoal').click()
+    page.locator('#objective').fill('跟踪测试')
+    page.locator('#saveGoal').click()
+    assert last()['type']=='goal' and last()['objective']=='跟踪测试'
+    active = {**fresh, 'threadId': 'a', 'turnId': 'v1', 'goal': {'objective': '跟踪测试', 'status': 'active'}}
+    send({**SNAPSHOT, 'state': active, 'projectKey': 'add'})
+    send({'type': 'goalResult'})
+    expect(chips).to_contain_text('跟踪测试')
+    chips.locator('button').click()
+    page.locator('#clearGoal').click()
+    assert last()['objective'] is None and last()['threadId']=='a'
+    active.pop('goal')
+    send({**SNAPSHOT, 'state': active, 'projectKey': 'add'})
+    send({'type': 'goalResult'})
+    show()
+    page.locator('#addPlan').click()
+    assert last()['type']=='settings' and last()['plan'] and last()['turnId']=='v1'
+    send({'type': 'settingsResult', 'requestId': last()['requestId'], 'threadId': 'a'})
+    send({**SNAPSHOT, 'state': {**active, 'plan': True}, 'projectKey': 'add'})
+    expect(plan).to_be_visible()
+    plan.click()
+    assert last()['type']=='settings' and last()['plan'] is False and last()['turnId']=='v1'
+    send({'type': 'settingsResult', 'requestId': last()['requestId'], 'threadId': 'a'})
+    send({**SNAPSHOT, 'state': active, 'projectKey': 'add'})
+    expect(plan).to_be_hidden()
+    show()
+    search.fill('菜单')
+    wait_for("packets.at(-1).search==='菜单'")
+    answer('files', [file])
+    page.locator('#fileResults .add-row').click()
+    page.locator('#send').click()
+    assert last()['type']=='steer' and last()['attachments']==[file] and 'plan' not in last()
+    send({'type': 'sent'})
+    trigger.focus()
+    trigger.press('Enter')
+    expect(trigger).to_have_attribute('aria-expanded', 'true')
+    trigger.press('ArrowDown')
+    expect(page.locator('#addFile')).to_be_focused()
+    page.keyboard.type('foo')
+    expect(search).to_have_value('foo')
+    wait_for("packets.at(-1).search==='foo'")
+    search.fill('')
+    page.keyboard.press('Escape')
+    expect(menu).to_be_hidden()
+    # 旧服务完成任务前，仍要打开菜单，不能把一次点击直接送到文件选择器。
+    legacy = {**SNAPSHOT['state'], 'threadId': 'a', 'turnId': 'v1', 'pid': 123}
+    send({**SNAPSHOT, 'state': legacy, 'projectKey': 'legacy'})
+    page.locator('#mode').click()
+    expect(page.locator('#options [data-access]')).to_have_count(3)
+    expect(page.locator('#options [data-access=full]')).to_be_disabled()
+    expect(page.locator('#environment')).to_be_hidden()
+    page.keyboard.press('Escape')
+    trigger.click()
+    expect(menu).to_be_visible()
+    expect(page.locator('#addGoal')).to_be_disabled()
+    expect(page.locator('#addSketch')).to_be_disabled()
+    expect(page.locator('#environment')).to_be_hidden()
+    page.keyboard.press('Escape')
+    send({**SNAPSHOT, 'state': fresh, 'projectKey': 'legacy'})
+    expect(page.locator('#environment')).to_be_visible()
+    expect(page.locator('#mode')).to_have_text('完全访问')
+    show()
+    expect(page.locator('#addGoal')).to_be_enabled()
+    expect(page.locator('#addSketch')).to_be_enabled()
+    page.keyboard.press('Escape')
+    print('添加与审批菜单、下拉分组、文件夹和文件搜索、草图、目标、计划、工具提及、草稿恢复和追加通过。')
+
+
+with sync_playwright() as p:
+    with p.chromium.launch() as browser:
+        run(browser.new_page(timezone_id="Asia/Shanghai", locale="zh-CN"))
