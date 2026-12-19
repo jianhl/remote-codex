@@ -3,6 +3,7 @@
   "displayName": "Remote Codex · 常驻助手",
   "version": "0.1.11",
   "publisher": "remote-codex-lab",
+  "license": "MIT",
   "icon": "media/icon.png",
   "private": true,
   "repository": {
@@ -266,7 +267,7 @@
     "test:wsl": "npm run build && node --import tsx test/remote.ts wsl",
     "test:ssh": "npm run build && node --import tsx test/remote.ts ssh",
     "vscode:prepublish": "npm run check && npm run build",
-    "package": "vsce package --no-dependencies --skip-license",
+    "package": "vsce package --no-dependencies",
     "test:official": "npm run build && node --import tsx test/official.ts",
     "test:ui": "npm run build && python3 test/webview.py",
     "test:desktop": "node --import tsx test/desktop.ts",

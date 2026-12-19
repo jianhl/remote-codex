@@ -6,6 +6,8 @@
 
 Remote Codex 是独立开发的第三方扩展。它通过 [Codex App Server](https://developers.openai.com/codex/app-server/) 工作，不包含 OpenAI 官方扩展或 Codex 二进制文件。
 
+本项目采用 [MIT 许可证](https://github.com/jianhl/remote-codex/blob/main/LICENSE)，允许商用、修改和再分发。复制或分发本软件的全部或实质性部分时，请保留原版权声明和许可声明。第三方依赖沿用各自的许可证。
+
 ## 快速开始
 
 1. 使用 VS Code 1.96 或以上版本，打开受信任的工程。在执行任务的主机上安装并登录支持 App Server 的 Codex CLI，也可以使用已安装的官方扩展提供的 CLI。

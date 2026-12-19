@@ -2,6 +2,7 @@
 !package.json
 !README.md
 !CHANGELOG.md
+!LICENSE
 !dist/extension.cjs
 !dist/agent.cjs
 !dist/bridge.cjs
