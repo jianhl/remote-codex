@@ -126,7 +126,7 @@ class Workbench {
     this.bar.backgroundColor = pending || state?.approvals.length
       ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     const remote = this.target?.kind === 'ssh' ? 'local-ssh' : this.target?.kind === 'wsl' ? 'local-wsl'
-      : vscode.env.remoteName ?? (process.platform === 'win32' ? 'windows' : 'linux');
+      : vscode.env.remoteName ?? (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux');
     const data = {
       type: 'snapshot', state, error: this.error, remote, upgrading: this.upgrading, mapped: this.mapped,
       folder: state?.cwd ?? this.target?.folder, hostPid: process.pid,
@@ -198,8 +198,6 @@ class Workbench {
     let target: Target;
     try {
       target = await resolveTarget(folder.uri.fsPath, preferences());
-      if (target.kind === 'native' && !['linux', 'win32'].includes(process.platform))
-        throw new Error('此系统请配置 remoteCodex.projectMappings 连接 SSH 工程。');
     } catch (e) {
       if (binding !== this.binding) return;
       this.disconnect();

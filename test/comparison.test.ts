@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,7 +8,7 @@ import { comparison, currentFile, workspaceFile, workspaceText } from '../src/co
 import { validQuery, type FileChange } from '../src/protocol';
 
 function folder(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), 'remote-codex-diff-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'remote-codex-diff-'));
   const cwd = join(root, 'project');
   mkdirSync(cwd);
   t.after(() => rmSync(root, { recursive: true, force: true }));

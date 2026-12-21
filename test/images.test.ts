@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -50,7 +50,7 @@ test('网页只能取真实回复中的图片，拒绝手填路径、其他会�
 });
 
 test('执行端检查路径、软链接、文件签名、文件类型和大小，兼容空格及 file URI', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'remote-image-'));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'remote-image-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, '项目');
   mkdirSync(root);

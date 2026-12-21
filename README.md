@@ -2,7 +2,7 @@
 
 [在 VS Code 扩展市场安装](https://marketplace.visualstudio.com/items?itemName=remote-codex-lab.remote-codex) · [GitHub 源码](https://github.com/jianhl/remote-codex) · [更新记录](https://github.com/jianhl/remote-codex/blob/main/CHANGELOG.md) · [反馈问题](https://github.com/jianhl/remote-codex/issues)
 
-在 VS Code 中提交 Codex 任务后，即使关闭窗口，任务也能在 Windows 本机、WSL 或 SSH 连接的 Linux 主机上继续运行。再次打开同一工程，可以查看结果、补充指令或在其他窗口接手。执行主机和后台进程必须保持运行。
+在 VS Code 中提交 Codex 任务后，即使关闭窗口，任务也能在 macOS、Windows、Linux 本机、WSL 或通过 SSH 连接的 Linux 主机上继续运行。再次打开同一工程，可以查看结果、补充指令或在其他窗口接手。执行主机和后台进程必须保持运行。
 
 Remote Codex 是独立开发的第三方扩展。它通过 [Codex App Server](https://developers.openai.com/codex/app-server/) 工作，不包含 OpenAI 官方扩展或 Codex 二进制文件。
 
@@ -21,6 +21,12 @@ Remote Codex 是独立开发的第三方扩展。它通过 [Codex App Server](ht
 | 官方 Codex 侧栏 | 启用常驻后照常聊天。使用官方插件的模型选择、工具、差异视图、审批与会话列表。 |
 | Remote Codex 的“查看全部工程和会话” | 按目录浏览当前远端的 Codex 会话，预览历史、定位所属工程、继续已有会话。 |
 | Remote Codex 侧栏和“在编辑器中打开聊天” | 中文自研工作台，也可以脱离官方插件独立运行。提供常用对话、任务与审批功能，覆盖范围见下文。 |
+
+## 0.1.12 在 macOS 打开本地工程
+
+直接打开受信任的本地文件夹，再打开 **Remote Codex** 侧栏。看到 **macOS · 常驻** 即表示已连接本机。普通本地工程无需填写 `remoteCodex.projectMappings`。如果曾为这个文件夹添加 SSH 映射，想改回本机执行时，请只移除对应的映射并重新连接。
+
+扩展会查找 PATH、官方 Codex 扩展自带的程序、nvm、Homebrew 和 Codex.app。若仍提示找不到 Codex，请在 macOS 终端运行 `command -v codex`，把返回的可执行文件绝对路径填入 VS Code 用户设置 `remoteCodex.executable`，再执行 **Remote Codex: 重新连接常驻服务**。`remoteCodex.localBackend` 仅适用于 Windows。官方侧栏常驻桥接仍需 Linux 执行端。
 
 ## 0.1.11 在回复正文中选择
 
@@ -213,7 +219,7 @@ codex login status
 
 ## 独立工作台
 
-只安装 Remote Codex 也能使用。在目标 Linux 上准备可用的 Codex CLI 和登录配置，点击状态栏进入自研工作台。可选择模型、推理强度、审批方式和访问范围，附加当前文件或选区，查看 Markdown、代码、执行步骤、命令输出及文件差异。按 Enter 发送，Shift+Enter 换行。选择右上角的任务按钮可定位某轮对话及查看服务信息。
+只安装 Remote Codex 也能使用。在执行任务的主机上准备可用的 Codex CLI 和登录配置，点击状态栏进入自研工作台。可选择模型、推理强度、审批方式和访问范围，附加当前文件或选区，查看 Markdown、代码、执行步骤、命令输出及文件差异。按 Enter 发送，Shift+Enter 换行。选择右上角的任务按钮可定位某轮对话及查看服务信息。
 
 - 一个工程共用一个后台，每个会话同一时间执行一轮。窗口断开时后台保留状态。重复连接不会重发任务。断线时使用 **重新连接常驻服务**，不用时执行 **停止当前项目的常驻服务**。在官方模式下该命令仅停止项目适配进程。
 - 新聊天默认完全访问。工作区写入模式允许 Codex 在沙箱内修改工程文件，部分操作无需确认。审批仅针对当前请求，额外权限最长到本轮结束。未支持的交互（例如某些 MCP 表单）请使用官方界面。中断不会撤销已执行的操作。

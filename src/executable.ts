@@ -42,6 +42,7 @@ function officialLocations(root: string): string[] {
 export function findCodex(options: Options = {}) {
   const setting = options.setting?.trim();
   const win = process.platform === 'win32';
+  const mac = process.platform === 'darwin';
   if (setting) {
     if (!isAbsolute(setting) || !runnable(setting))
       throw new Error('remoteCodex.executable 需要执行端可运行的绝对路径，请检查 ' + setting);
@@ -51,10 +52,10 @@ export function findCodex(options: Options = {}) {
   const name = win ? 'codex.exe' : 'codex';
   const roots = options.extensionRoots ?? [
     ...(process.env.VSCODE_AGENT_FOLDER ? [join(process.env.VSCODE_AGENT_FOLDER, 'extensions')] : []),
-    ...(win ? ['.vscode', '.vscode-insiders', '.vscode-server', '.vscode-server-insiders']
+    ...(win || mac ? ['.vscode', '.vscode-insiders', '.vscode-server', '.vscode-server-insiders']
       : ['.vscode-server', '.vscode-server-insiders', '.vscode', '.vscode-insiders']).map(dir => join(home, dir, 'extensions')),
   ];
-  const bin = (win ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux')
+  const bin = (win ? 'windows' : mac ? 'macos' : 'linux')
     + '-' + (process.arch === 'arm64' ? 'aarch64' : 'x86_64');
   const path = (options.path ?? process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
   // 不通过 shell 解析 npm 的 .cmd 包装，优先使用真实的编译版程序。
@@ -77,6 +78,14 @@ export function findCodex(options: Options = {}) {
       const file = versions.map(v => join(nvm, v, 'bin', name)).find(runnable);
       if (file) return file;
     } catch { /* 未安装 nvm */ }
+    if (mac) {
+      // 从访达或 Dock 启动的 VS Code 可能没有加载 Homebrew 的 PATH。
+      const app = 'Codex.app/Contents/Resources/codex';
+      const file = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex',
+        join(home, 'Applications', app), join('/Applications', app)].find(runnable);
+      if (file) return file;
+      throw new Error('macOS 本机未找到 Codex。请安装官方 Codex 扩展或 CLI，或将 remoteCodex.executable 设为本机 codex 的绝对路径。');
+    }
   } else {
     // Windows 全局 npm 安装通常只有 codex.cmd，直接查找包中的原生可执行文件。
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { ensurePrivate, pipeToken, projectPaths, type Paths } from './paths';
+import { ensurePrivate, pipeToken, projectPaths, tryMacLock, type Paths } from './paths';
 import { idleForUpgrade, needsServiceUpgrade, type Action, type Answer, type Packet, type Presence, type Query, type State } from './protocol';
 
 interface Waiting {
@@ -145,13 +145,18 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
   catch (e) {
     if (!start || !absent(e)) throw e;
   }
-  if (upgradePid && process.platform === 'linux') {
+  if ((upgradePid && process.platform === 'linux') || process.platform === 'darwin') {
     // 旧进程先关闭套接字，后释放工程锁。只在当前连接里等待，不把等待锁的启动命令留在后台。
     // 若另一个窗口先取得锁，直接加入它，避免它以后正常退出时又启动一份常驻进程。
     const lock = projectLock(paths);
     for (let n = 0; n < 50; n++) {
-      try { await execute('/usr/bin/flock', ['-n', lock, '/bin/true']); break; }
-      catch (e) { if ((e as { code?: number }).code !== 1) throw e; }
+      if (process.platform === 'darwin') {
+        const fd = tryMacLock(lock);
+        if (fd !== undefined) { closeSync(fd); break; }
+      } else {
+        try { await execute('/usr/bin/flock', ['-n', lock, '/bin/true']); break; }
+        catch (e) { if ((e as { code?: number }).code !== 1) throw e; }
+      }
       await delay(80);
       try { return await attempt(); }
       catch (e) { if (!absent(e)) throw e; }

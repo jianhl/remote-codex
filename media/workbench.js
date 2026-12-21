@@ -642,7 +642,7 @@ window.addEventListener('message', ({ data }) => {
     $('project').title = folder;
     $('choose').hidden = !data.multiple;
     if (!library.open) $('scope').textContent = $('scope').title = folder;
-    const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows',
+    const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows', macos: 'macOS',
       'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
     $('connection').textContent = remote + ' · ' + (state?.ready ? '常驻' : failure ? '已断开' : '连接中');
     $('connectionMenu').title = state?.ready ? '查看用量 · ' + (data.targetHost || remote) + ' · ' + state.cwd : '查看用量';

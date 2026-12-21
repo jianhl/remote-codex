@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -14,7 +14,7 @@
   "bugs": {
     "url": "https://github.com/jianhl/remote-codex/issues"
   },
-  "description": "本地 Windows、WSL 和 SSH 多窗口实时共享 Codex 会话，关窗后继续执行，支持追加指令、回答和审批。",
+  "description": "在 macOS、Windows、Linux、WSL 和 SSH 工程中跨窗口共享 Codex 会话，关窗后继续执行，支持追加指令、回答和审批。",
   "keywords": [
     "codex",
     "ssh",
@@ -175,7 +175,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "执行端 Codex 的绝对路径。Windows 原生模式填写 codex.exe，WSL、SSH 填写 Linux 路径。留空自动查找。"
+          "description": "执行端 Codex 的绝对路径。留空自动查找。macOS 和 Linux 填写本机 codex 路径，Windows 原生模式填写 codex.exe 路径，WSL、SSH 填写目标 Linux 路径。"
         },
         "remoteCodex.autoOpen": {
           "type": "boolean",
@@ -223,7 +223,7 @@
         },
         "remoteCodex.projectMappings": {
           "scope": "machine",
-          "description": "按本机工程绝对路径指定共享执行端。sshHost 填 SSH 别名，不填时连接 WSL。命令在 remoteFolder 执行，不同步两个目录文件。",
+          "description": "可选。仅需在本地窗口连接另一执行端时配置。sshHost 填 SSH 别名，Windows 可留空以连接 WSL。命令在 remoteFolder 执行，不同步两个目录文件。",
           "type": "array",
           "default": [],
           "items": {

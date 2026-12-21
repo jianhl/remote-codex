@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,7 +9,7 @@ import type { Rpc } from '../src/rpc';
 import { Session } from '../src/session';
 
 function setup(t: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), 'test-project-'));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'test-project-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const index = join(dir, 'index');
   const calls: [string, object][] = [];

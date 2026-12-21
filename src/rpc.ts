@@ -63,9 +63,12 @@ export class AppServer implements Rpc {
   constructor(executable: string, cwd: string,
     onEvent: (method: string, params: Params, id?: Id) => void,
     private readonly onExit: (reason: string) => void) {
-    // nvm 的 codex 可能通过 /usr/bin/env node 启动，确保能够找到同一安装目录的解释器。
+    // npm 的 codex 可能通过 /usr/bin/env node 启动，确保能够找到同一安装目录的解释器。
     const env = { ...process.env };
-    if (process.platform === 'linux' && executable.includes('/.nvm/versions/node/')) env.PATH = [dirname(executable), env.PATH].filter(Boolean).join(delimiter);
+    const bin = dirname(executable);
+    if ((process.platform !== 'win32' && bin.includes('/.nvm/versions/node/')) ||
+        (process.platform === 'darwin' && ['/opt/homebrew/bin', '/usr/local/bin'].includes(bin)))
+      env.PATH = [bin, env.PATH].filter(Boolean).join(delimiter);
     this.proc = spawn(executable, ['app-server'], { cwd, env, stdio: 'pipe', shell: false, windowsHide: true });
     // 始终消费 stderr，避免管道写满阻塞 Codex。仅保留末尾的诊断，不写入聊天记录。
     let diagnostic = '';

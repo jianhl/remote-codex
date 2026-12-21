@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -18,12 +18,32 @@ export function projectPaths(folder: string, home = homedir(), shared = false, c
   if (create) ensurePrivate(root, dir);
   // Windows 使用本机命名管道。管道名包含用户目录摘要，不把所在工程的明文路径放进名字。
   const owner = createHash('sha256').update(home.toLowerCase()).digest('hex').slice(0, 16);
-  const socket = windows ? '\\\\.\\pipe\\remote-codex-' + owner + '-' + key : join(dir, 'agent.sock');
+  let socket = windows ? '\\\\.\\pipe\\remote-codex-' + owner + '-' + key : join(dir, 'agent.sock');
+  // macOS 的 sockaddr_un.sun_path 只有 104 字节，须为结尾的 NUL 留一个字节。
+  if (process.platform === 'darwin' && Buffer.byteLength(socket) > 103) {
+    const short = join('/tmp', 'remote-codex-' + process.getuid!() + '-' + owner);
+    if (create) ensurePrivate(short);
+    socket = join(short, key + '.sock');
+  }
   if (!windows && Buffer.byteLength(socket) > 107) throw new Error('用户目录过长，超出 Linux 套接字路径上限');
   return { key, cwd, dir, socket, shared, index: join(dir, 'threads.json'), lock: join(dir, 'lock'),
     log: join(dir, 'startup.log') };
 }
 export type Paths = ReturnType<typeof projectPaths>;
+
+/** macOS 没有系统自带的 flock 命令。Darwin 的 open(2) 可以原子地打开并独占锁定文件。
+ * 锁随描述符关闭或进程退出释放，即使服务异常退出也不需要清理锁文件。
+ */
+export function tryMacLock(file: string) {
+  if (process.platform !== 'darwin') throw new Error('O_EXLOCK 仅适用于 macOS');
+  const O_EXLOCK = 0x20; // Darwin <sys/fcntl.h>，Node 的 fs.constants 未导出此标志。
+  try {
+    return openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_EXLOCK, 0o600);
+  } catch (e) {
+    if (['EAGAIN', 'EWOULDBLOCK'].includes((e as NodeJS.ErrnoException).code!)) return;
+    throw e;
+  }
+}
 
 export function ensurePrivate(...folders: string[]) {
   for (const path of folders) {

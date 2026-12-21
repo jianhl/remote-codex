@@ -103,11 +103,19 @@ async function readText(cwd: string, actual: string) {
   const handle = await open(actual, windows ? constants.O_RDONLY :
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > maxSize || !inside(cwd, await realpath(windows ? actual : '/proc/self/fd/' + handle.fd))) return;
-    const bytes = Buffer.alloc(stat.size + 1);
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.size > maxSize) return;
+    const linux = process.platform === 'linux';
+    const current = await realpath(linux ? '/proc/self/fd/' + handle.fd : actual);
+    if (!inside(cwd, current)) return;
+    if (!linux) {
+      // macOS 和 Windows 没有 /proc/self/fd，核对当前路径和已打开的文件是否仍然一致。
+      const info = await stat(current);
+      if (info.dev !== opened.dev || info.ino !== opened.ino) return;
+    }
+    const bytes = Buffer.alloc(opened.size + 1);
     const n = (await handle.read(bytes, 0, bytes.length, 0)).bytesRead;
-    if (n !== stat.size || bytes.subarray(0, n).includes(0)) return;
+    if (n !== opened.size || bytes.subarray(0, n).includes(0)) return;
     try {
       return new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, n)).replace(/\r\n/g, '\n');
     } catch { return; } // 非 UTF-8 文件不返回部分解码的快照，仍可在原工程内打开。

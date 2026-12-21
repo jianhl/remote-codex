@@ -54,6 +54,8 @@ def run(page):
     latest = lambda: page.evaluate("packets.filter(p=>p.type==='usage').at(-1)?.requestId")
     menu = page.locator("#usageMenu")
     trigger = page.locator("#connectionMenu")
+    send({**SNAPSHOT, "remote": "macos"})
+    expect(page.locator("#connection")).to_have_text("macOS · 常驻")
     send(SNAPSHOT)
     send({"type": "page", "recent": True, "cwd": FOLDER, "rows": [
         {"title": name, "id": str(n), "updated": int(time.time() * 1000) - (n+1) * 3600000} for n, name in enumerate(

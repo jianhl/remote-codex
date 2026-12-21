@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Client } from '../src/client';
+import { connectTarget, resolveTarget } from '../src/target';
 import { projectPaths } from '../src/paths';
 import { idleForUpgrade, needsServiceUpgrade, type State } from '../src/protocol';
 import { until } from './fixture';
@@ -78,9 +79,11 @@ lines.on('line', raw => {
     rmSync(folder, { recursive: true, force: true });
     rmSync(paths.dir, { recursive: true, force: true });
   });
-  const start = () => ({ executable: fake, agentFile: join(__dirname, '../dist/agent.cjs') });
+  const target = await resolveTarget(folder, { executable: fake });
+  assert.equal(target.kind, 'native');
+  assert.equal(target.folder, paths.cwd);
   await Promise.all([0, 1].map(async n => {
-    clients[n] = await Client.connect(paths, s => { states[n] = s; }, () => {}, start);
+    clients[n] = await connectTarget(target, s => { states[n] = s; }, () => {}, false, join(__dirname, '../dist'));
   }));
   await until(() => states[0]?.ready && states[1]?.ready, '两个窗口均就绪');
   assert.equal(states[0].pid, states[1].pid);

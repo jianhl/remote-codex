@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -35,7 +35,7 @@ test('添加操作拒绝越界路径、任意工具 URI、大图、空目标和�
 });
 
 test('浏览和搜索固定执行端根目录，目录仅作引用，文件替换成外部链接后禁止提交', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'rc-file-'));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'rc-file-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'project');
   const folder = join(cwd, '子目录');
@@ -97,7 +97,7 @@ test('插件与应用读取去重、过滤、分页，提交时按会话核对�
 });
 
 test('用户主动设置和清除目标不重复发言，恢复计划模式及目标，通知按会话路由', async t => {
-  const cwd = mkdtempSync(join(tmpdir(), 'rc-goal-'));
+  const cwd = mkdtempSync(join(realpathSync(tmpdir()), 'rc-goal-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const binding = join(cwd, 'index.json');
   const calls: string[] = [];

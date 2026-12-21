@@ -4,11 +4,10 @@
  */
 import { findCodex } from '../src/executable';
 import { createServer, type ServerResponse } from 'node:http';
-import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export async function until<T>(get: () => T | undefined | null | false, description: string, timeout = 20000) {
@@ -59,31 +58,9 @@ function finish(res: ServerResponse, approval: boolean, patch?: string, ask = fa
   return text;
 }
 
-/** 官方扩展更新可能删除旧版 PATH 中的目录。端到端测试也要能定位当前安装版本。 */
-function testCli() {
-  const path = process.env.RC_CODEX || spawnSync('which', ['codex'], { encoding: 'utf8' }).stdout?.trim();
-  if (path) {
-    if (!isAbsolute(path)) throw new Error('RC_CODEX 必须填写绝对路径。');
-    accessSync(path, constants.X_OK);
-    return path;
-  }
-  try {
-    const base = join(homedir(), '.vscode-server', 'extensions');
-    const entries: { identifier: { id: string }; relativeLocation: string }[] =
-      JSON.parse(readFileSync(join(base, 'extensions.json'), 'utf8'));
-    const ext = entries.find(e => e.identifier.id === 'openai.chatgpt');
-    if (ext && /^openai\.chatgpt-[\w.-]+$/.test(ext.relativeLocation)) {
-      const cli = join(base, ext.relativeLocation, 'bin', process.arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64', 'codex');
-      accessSync(cli, constants.X_OK);
-      return cli;
-    }
-  } catch { /* 没有安装官方扩展的测试机可以用 RC_CODEX 指定真实 CLI。 */ }
-  throw new Error('未找到测试用 Codex，请在 PATH 中安装或设置 RC_CODEX。');
-}
-
 export async function createFixture() {
   const windows = process.platform === 'win32';
-  const cli = windows ? findCodex({ setting: process.env.RC_CODEX }) : testCli();
+  const cli = findCodex({ setting: process.env.RC_CODEX });
   const dir = mkdtempSync(join(homedir(), '.remote-codex-test-'));
   const cwd = join(dir, 'project');
   const home = join(dir, 'codex-home');

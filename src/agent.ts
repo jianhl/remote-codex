@@ -1,16 +1,21 @@
 import { createServer, type Socket } from 'node:net';
-import { rmSync } from 'node:fs';
+import { closeSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { AppServer } from './rpc';
 import { Session } from './session';
 import { message, validAction, validPresence, validQuery, type Packet } from './protocol';
-import { pipeToken, projectPaths } from './paths';
+import { pipeToken, projectPaths, tryMacLock } from './paths';
 
-// Linux 只有持有 flock 的进程可清理旧套接字。Windows 由命名管道的监听权决定唯一启动者。
+// Linux 启动器通过 flock 加锁，macOS 在本进程中加锁，Windows 由命名管道决定唯一启动者。
 const windows = process.platform === 'win32';
 if (!windows) process.umask(0o077);
 const [, , executable, folder] = process.argv;
 const paths = projectPaths(folder, undefined, process.argv[4] === 'official');
+if (process.platform === 'darwin') {
+  const fd = tryMacLock(paths.lock);
+  if (fd === undefined) process.exit(0);
+  process.once('exit', () => closeSync(fd));
+}
 const clients = new Set<Socket>();
 let closing = false;
 let timer: NodeJS.Timeout | undefined;

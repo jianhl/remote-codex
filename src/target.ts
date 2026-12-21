@@ -80,7 +80,10 @@ export async function resolveTarget(folder: string, settings: Preferences): Prom
       hasWSL = !!result.stdout.toString('utf16le').trim();
     } catch { /* 没有安装发行版时仍可使用 Windows 原生 CLI。 */ }
   }
-  return selectTarget(local, settings, windows, hasWSL);
+  const target = selectTarget(local, settings, windows, hasWSL);
+  if (target.kind === 'native' && !['darwin', 'linux', 'win32'].includes(process.platform))
+    throw new Error(`Remote Codex 暂不支持在 ${process.platform} 本机运行。可通过 SSH 连接 Linux 工程。`);
+  return target;
 }
 
 // 非交互式 WSL 和 SSH 往往不加载用户的 nvm 配置。先尝试 VS Code Server 自带的 Node，
