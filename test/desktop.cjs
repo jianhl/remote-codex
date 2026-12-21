@@ -79,7 +79,7 @@ async function run() {
       await page.keyboard.press('Escape');
       await page.locator('.monaco-modal-editor-block').first().waitFor({ state: 'hidden' });
     }
-    if (mode === 'unc' || diff || (development && legacy === 'questions')) {
+    if (mode === 'unc' || diff || legacy === 'context' || (development && legacy === 'questions')) {
       await page.locator('.statusbar-item').filter({ hasText: 'Remote Codex' }).first().click();
     } else {
       await page.keyboard.press('F1');
@@ -89,6 +89,21 @@ async function run() {
     const frame = await wait(async () => {
       for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0)) return f;
     }, 'Remote Codex Webview');
+    if (legacy === 'context') {
+      // 从真实文本编辑器转到侧栏，确保 VS Code 的选区、焦点和标签事件均到达扩展宿主。
+      for (const [name, marker] of [['two.ts', 'second-tab-marker'], ['one.ts', 'ide-selection-marker']]) {
+        await page.keyboard.press('Control+p');
+        await page.locator('.quick-input-widget input').first().fill('src/' + name);
+        await page.locator('.quick-input-list .monaco-list-row').filter({ hasText: name }).first().click();
+        await page.locator('.monaco-editor .view-lines').filter({ hasText: marker }).first().click();
+      }
+      await page.keyboard.press('Control+a');
+      const prompt = frame.locator('#prompt');
+      await prompt.fill('核对当前编辑器');
+      await prompt.press('Enter');
+      await frame.locator('#timeline .assistant').filter({ hasText: '已核对编辑器上下文' }).waitFor();
+      return;
+    }
     if (legacy === 'questions') {
       const card = frame.locator('.question');
       const choices = frame.locator('#timeline .reply-options .choice');
@@ -217,11 +232,11 @@ async function run() {
     assert.ok((await frame.locator('#connection').innerText()).includes(mode === 'ssh' ? 'SSH' : 'WSL'));
     const model = frame.locator('#model');
     const access = frame.locator('#mode');
-    assert.equal(await access.innerText(), '完全访问');
+    if (legacy === 'fresh') assert.equal(await access.innerText(), '跟随 Codex');
     await access.click();
     await frame.locator('#options').waitFor();
     assert.equal(await frame.locator('#options [data-access]:visible:enabled').count(), 3);
-    assert.equal(await frame.locator('#options [data-access=full]').getAttribute('aria-pressed'), 'true');
+    if (legacy === 'fresh') assert.equal(await frame.locator('#options [data-access=full]').getAttribute('aria-pressed'), 'false');
     await access.click();
     // 文件只放在 WSL/SSH 的执行目录。Windows 映射目录为空，避免搜索误用本机路径。
     await frame.locator('#add').click();
@@ -304,7 +319,7 @@ async function run() {
     await wait(async () => (await model.innerText()).includes('高'), '运行中选择高强度');
     await frame.locator('#new').click();
     await frame.locator('#interrupt').waitFor({ state: 'hidden' });
-    assert.equal(await access.innerText(), '完全访问');
+    assert.equal(await access.innerText(), '跟随 Codex');
     await submit('第二条会话独立运行');
     const pending = frame.locator('#otherRequest');
     await pending.waitFor();

@@ -1,12 +1,13 @@
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
+import { additionalContext } from './ideContext';
 import { Approvals } from './approvals';
 import { Replies } from './replies';
 import { Additions, files } from './additions';
 import { accessFrom, applySettings, modelOptions, selection, startOptions, turnOptions, updateSettings } from './settings';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { message, validAccess, version, type Access, type Action, type Answer, type Entry, type Id, type Project, type Query,
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { message, version, type Action, type Answer, type Entry, type Id, type Project, type Query,
   type Presence, type Settings, type State, type Task } from './protocol';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, submittedAt } from './history';
@@ -84,9 +85,8 @@ export class Session {
   private active: State;
   get state() { return this.active; }
   private readonly views = new Map<object, State>();
-  private readonly visible = new Map<object, Presence>();
+  private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
-  private readonly access = new Map<string, Access>();
   readonly approvals: Approvals;
   private readonly replies: Replies;
   private readonly discovered = new Map<string, string>();
@@ -116,26 +116,34 @@ export class Session {
   private blank(cwd: string, codexPid?: number, history: State['history'] = []): State {
     return { cwd, pid: process.pid, agentVersion: version, codexPid, shared: this.shared, executionHost: process.env.WSL_DISTRO_NAME || hostname(),
       history, ready: true, threadId: null, turnId: null,
-      supportsUsage: true, supportsSubmissionTime: true, supportsSteer: true, supportsSettings: true, supportsAdd: true,
+      supportsOfficialProtocol: true, supportsUsage: true, supportsSubmissionTime: true, supportsSteer: true, supportsSettings: true, supportsAdd: true,
       supportsImages: true, supportsChangeText: true, supportsQuestionCards: true, supportsFirstChoice: true, supportsServiceTier: true,
-      access: 'full', model: '', tasks: [], approvals: [], notice: '' };
+      access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
   }
 
   attach(client: object) { this.views.set(client, this.active); }
 
   presence(client: object, settings: Presence) {
-    this.visible.delete(client);
-    if (settings.visible && this.views.has(client)) this.visible.set(client, settings);
-    this.refreshPresence(settings);
+    if (!this.views.has(client)) return;
+    this.presences.delete(client);
+    this.presences.set(client, settings);
+    this.refreshPresence();
   }
 
   // 只有正在显示该会话的工作台才能答题。切换、隐藏和断开都可能令一个会话无人查看。
-  private refreshPresence(last?: Presence) {
+  private refreshPresence() {
     const viewers = new Map<State, Presence>();
-    for (const [client, settings] of this.visible) {
-      const s = this.views.get(client);
-      if (s) viewers.set(s, settings);
-      last = settings;
+    // 同一工程的任一窗口要求人工处理时，其他窗口不能靠后连入或切换焦点开启代签。
+    // 后台仍保留已上报但暂时隐藏的窗口。未上报配置的只读查询连接不改变审批方式。
+    const manual = this.shared || [...this.presences.values()].some(p => p.approvalMode !== 'automatic');
+    let last: Presence | undefined;
+    for (const [client, settings] of this.presences) {
+      const effective: Presence = manual ? { ...settings, approvalMode: 'official' } : settings;
+      if (effective.visible) {
+        const s = this.views.get(client);
+        if (s) viewers.set(s, effective);
+      }
+      if (!last?.visible || effective.visible) last = effective;
     }
     this.approvals.presence(last, viewers);
     for (const s of this.threads.values()) if (!viewers.has(s)) this.replies.unattended(s);
@@ -147,7 +155,7 @@ export class Session {
   }
   detach(client: object) {
     this.views.delete(client);
-    if (this.visible.delete(client)) this.refreshPresence();
+    if (this.presences.delete(client)) this.refreshPresence();
     this.prune();
   }
 
@@ -167,24 +175,24 @@ export class Session {
     const s = this.views.get(client) ?? this.active;
     const running: NonNullable<State['running']> = [];
     for (const [id, thread] of this.threads) {
-      if (!thread.turnId && !thread.approvals.length) continue;
+      if (!thread.turnId && !thread.approvals.length && thread.goal?.status !== 'active') continue;
       const first = thread.tasks[0]?.entries.find(e => e.kind === 'user');
       const a = thread.approvals[0];
       running.push({ id, title: first?.text.trim().slice(0, 100) || '正在执行的会话',
         pending: a && (a.questions ? 'question' : 'approval'), deadline: a?.deadline });
     }
-    return { ...s, ready: this.active.ready, connections: this.views.size, running, serverTime: Date.now() };
+    return { ...s, ready: this.active.ready, automaticApprovals: !this.shared && this.approvals.automatic, connections: this.views.size, running, serverTime: Date.now() };
   }
 
-  async restore() {
-    if (existsSync(this.index)) {
-      const data = JSON.parse(readFileSync(this.index, 'utf8'));
+  async restore(alternate?: string) {
+    // 同一执行用户、工程和 CODEX_HOME 切换入口时，读取最近使用的索引。仍需在 resume 前核对真实目录。
+    const index = alternate && existsSync(alternate) && (!existsSync(this.index) ||
+      statSync(alternate).mtimeMs > statSync(this.index).mtimeMs) ? alternate : this.index;
+    if (existsSync(index)) {
+      const data = JSON.parse(readFileSync(index, 'utf8'));
       if (data.cwd !== this.state.cwd || !Array.isArray(data.history)) throw new Error('项目绑定损坏或路径不匹配');
       // 旧索引的时间可能是一次点击。保留归属关系，但绝不将这样的时间用作提交时间。
       this.state.history = data.submissionTimes ? data.history : data.history.map(({ id }: { id: string }) => ({ id, updated: 0 }));
-      for (const [id, value] of Object.entries(data.access ?? {})) {
-        if (validAccess(value)) this.access.set(id, value);
-      }
       if (data.active) {
         // 上次打开的外部 CLI 会话未必在本地发送过消息。恢复仍须通过 thread/read 校验所属目录。
         this.discovered.set(data.active, this.state.cwd);
@@ -207,9 +215,7 @@ export class Session {
       if (i !== -1) history.splice(i, 1);
       history.unshift({ id: threadId, updated: submitted });
     }
-    if (threadId && validAccess(s.access) && !this.shared) this.access.set(threadId, s.access);
-    const data = { cwd, active: this.active.threadId, submissionTimes: true, history,
-      access: Object.fromEntries(this.access) };
+    const data = { cwd, active: this.active.threadId, submissionTimes: true, history };
     // 先写临时文件，再在同一文件系统内原子替换。索引里不另存对话、审批内容或密钥。
     writeFileSync(this.index + '.tmp', JSON.stringify(data), { mode: 0o600 });
     renameSync(this.index + '.tmp', this.index);
@@ -337,12 +343,12 @@ export class Session {
   }
   private async resume(id: string, s: State) {
     await this.checkProject(id);
-    s.access = this.shared ? 'custom' : this.access.get(id) ?? 'full';
+    s.access = 'custom';
     this.loading = { id, events: [] };
     try {
       const result = await this.rpc.request<ThreadResult>('thread/resume',
-        // 官方客户端可能正在运行这个线程。加入会话不能覆盖其现有审批策略和工作目录。
-        { ...(this.shared ? {} : startOptions(s.cwd, this.access.get(id) ?? 'full')), threadId: id, excludeTurns: true });
+        // 只订阅既有线程，不把旧索引里记录的权限或模型写回 Codex。
+        { threadId: id, excludeTurns: true });
       if (result.thread.id !== id) throw new Error('返回的会话 ID 不匹配');
       // 旧版或关闭目标功能的执行端仍可打开历史。加载过程中到达的目标通知会在 finally 里覆盖旧值。
       const [turns, goal] = await Promise.all([this.turns(id),
@@ -360,19 +366,20 @@ export class Session {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
     if (action.type === 'questionInput') {
-      if (client && !this.visible.has(client)) return;
+      if (client && !this.presences.get(client)?.visible) return;
       if (s.replyCard?.token === action.token) this.replies.edit(s, action.token);
       else this.approvals.edit(s, action.token);
       return;
     }
-    if (action.type === 'answer' || action.type === 'decide') return this.approvals.act(s, action);
+    if (action.type === 'answer' || action.type === 'decide' || action.type === 'elicit'
+      || action.type === 'approvalOption') return this.approvals.act(s, action);
     if (action.type === 'reply') {
       const text = this.replies.response(s, action.token, action.answers);
       if (!text) return;
-      action = { type: 'send', threadId: s.threadId, text };
+      action = { type: 'send', threadId: s.threadId, text, ide: action.ide };
     }
     if (action.type === 'stop') {
-      if ([...this.threads.values()].some(t => t.turnId || t.approvals.length))
+      if ([...this.threads.values()].some(t => t.turnId || t.approvals.length || t.goal?.status === 'active'))
         throw new Error('请先完成或中断当前工程的所有任务');
       return;
     }
@@ -383,7 +390,7 @@ export class Session {
       if (id && !cached) await this.resume(id, next);
       if (client && this.views.has(client)) this.views.set(client, next);
       this.active = next;
-      if (client && this.visible.has(client)) this.refreshPresence();
+      if (client && this.presences.get(client)?.visible) this.refreshPresence();
       this.save(next);
       this.prune();
       return;
@@ -398,7 +405,7 @@ export class Session {
       const clientUserMessageId = randomUUID();
       const { text, input } = await this.additions.input(s.threadId, action.text, action.attachments, this.disabledPlugins.get(s));
       await this.rpc.request('turn/steer', { threadId: action.threadId, expectedTurnId: action.turnId,
-        clientUserMessageId, input });
+        clientUserMessageId, input, additionalContext: additionalContext(action.ide) });
       // steer 确认和 userMessage 可能任意顺序抵达。等待模型接收时也要让各窗口看到已提交的补充。
       if (task && s.turnId === action.turnId && !task.entries.some(e => e.kind === 'user' && !previous.has(e.id)
         && (e.clientId ? e.clientId === clientUserMessageId : e.text === text))) {
@@ -450,8 +457,8 @@ export class Session {
       action.attachments, this.disabledPlugins.get(s)) : undefined;
     const creating = !s.threadId;
     if (creating) {
-      const result = await this.rpc.request<ThreadResult>('thread/start', startOptions(s.cwd, access ?? 'full'));
-      s.access = access ?? 'full';
+      const result = await this.rpc.request<ThreadResult>('thread/start', startOptions(s.cwd, { ...modelOptions(action), access }));
+      s.access = access ?? 'inherit';
       this.bind(s, result, []);
       this.active = s;
       this.save(s);
@@ -482,7 +489,8 @@ export class Session {
     if (s.turnId || s.approvals.length) throw new Error('任务已启动，草稿已保留，请确认后追加。');
     const previousResult = s.autoResult;
     const { turn } = await this.rpc.request<{ turn: WireTurn }>('turn/start', {
-      threadId: s.threadId, input: submission!.input, ...turnOptions(s, overrides),
+      threadId: s.threadId, input: submission!.input, clientUserMessageId: randomUUID(),
+      additionalContext: additionalContext(action.ide), ...turnOptions(s, overrides),
     });
     const started = turn.startedAt ?? s.tasks.find(task => task.id === turn.id)?.startedAt;
     this.deferred.delete(s);
@@ -552,6 +560,7 @@ export class Session {
     // 只按 threadId 路由。即使另一会话产生相同的 itemId 或 turnId，也不能混入当前对话。
     const s = p.threadId && this.threads.get(p.threadId);
     if (!s) {
+      // 共享后台上的其他线程有自己的订阅者。不能抢答或拒绝其他窗口的 RPC。
       if (id !== undefined && !this.shared) this.rpc.unsupported(id, method);
       return;
     }

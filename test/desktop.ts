@@ -20,13 +20,14 @@ async function main() {
   const mode = process.argv[2] || 'wsl';
   const diff = ['diff', 'inline', 'narrow'].includes(process.argv[3]);
   const questions = process.argv[3] === 'questions';
-  const legacy = diff || questions ? undefined : process.argv[3];
+  const context = process.argv[3] === 'context';
+  const legacy = diff || questions || context ? undefined : process.argv[3];
   const previous = legacy ? '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
     : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
   const busy = legacy === 'busy';
   const prior = busy ? 1 : 0;
   const remote = mode === 'remote-wsl';
-  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions) && !previous);
+  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions || context) && !previous);
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const vsix = join(process.cwd(), pkg.name + '-' + pkg.version + '.vsix');
   assert.ok(existsSync(vsix), '请先运行 npm run package');
@@ -83,6 +84,7 @@ async function main() {
       ...(process.argv[3] === 'inline' && { 'diffEditor.renderSideBySide': false }),
       ...(process.argv[3] === 'narrow' && { 'diffEditor.renderSideBySideInlineBreakpoint': 5000 }),
       'remoteCodex.executable': f.executable, 'remoteCodex.localBackend': 'wsl',
+      ...(!context && { 'remoteCodex.approvalMode': 'automatic' }),
       ...(questions && { 'remoteCodex.approvalTimeoutSeconds': 3 }),
       // 独立测试配置仅允许本机 WSL 的 UNC 主机，直接打开目录时不提供工程映射。
       'security.allowedUNCHosts': mode === 'unc' ? ['wsl.localhost'] : [],
@@ -133,6 +135,11 @@ async function main() {
       assert.equal(readFileSync(gone, 'utf8'), 'const value = 2;\n');
       rmSync(gone); // 模拟在修改完成后从工程外部删除，历史记录仍是一条普通修改。
     }
+    if (context) {
+      mkdirSync(join(f.cwd, 'src'), { recursive: true });
+      writeFileSync(join(f.cwd, 'src/one.ts'), '// ide-selection-marker\n');
+      writeFileSync(join(f.cwd, 'src/two.ts'), '// second-tab-marker\n');
+    }
     const authority = 'vscode-remote://wsl+' + process.env.WSL_DISTRO_NAME;
     const project = remote ? authority + f.cwd : win(mode === 'unc' ? f.cwd : local);
     const child = spawn('node.exe', [win(join(__dirname, 'desktop.cjs')), win(driver), win(dir), project,
@@ -142,6 +149,19 @@ async function main() {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('桌面窗口退出码 ' + code)));
     });
+    if (context) {
+      const request = async () => {
+        await until(() => f.count || child.exitCode !== null, '从当前编辑器提交消息', 60000);
+        if (!f.count) return;
+        await f.waitRequest();
+        f.release(false, undefined, '已核对编辑器上下文');
+      };
+      await Promise.all([done, request()]);
+      assert.deepEqual(f.ide, { path: true, selection: true, tabs: true, untrusted: true });
+      assert.equal(f.count, 1);
+      console.log('真实 VS Code 编辑器的工程路径、选区和已打开标签已通过 CLI 发送到隔离模型服务。');
+      return;
+    }
     if (questions) {
       const runCards = async () => {
         await until(() => f.count, '工作台请求问题卡片', 60000);
@@ -233,7 +253,7 @@ async function main() {
     await done;
     await task;
     assert.equal(f.count, prior + 4);
-    console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与 10 秒默认审批通过');
+    console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与独立自动模式的 10 秒审批通过');
   } finally {
     ssh?.close();
     f.close();

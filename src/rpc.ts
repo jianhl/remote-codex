@@ -3,6 +3,19 @@ import { dirname, delimiter } from 'node:path';
 import { createInterface } from 'node:readline';
 import { version, type Entry, type FileChange, type Goal, type Id, type Question } from './protocol';
 
+/** 对齐 VS Code 扩展 26.51215。官方桥接尊重来访客户端的原始参数。
+ * 工作台只有在宿主开启遥测时才沿用该启动选项，CLI 的显式配置仍然优先。 */
+export function appServerArgs(analytics = false) {
+  return ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true', 'app-server',
+    ...(analytics ? ['--analytics-default-enabled'] : [])];
+}
+
+// 保留真实客户端标识，让服务端能够区分独立连接。声明支持必须本人确认的审批。
+export const clientCapabilities = {
+  experimentalApi: true, requiredHumanApproval: true, requestAttestation: false,
+  extensions: { 'openai/elicitation': { form: {} } }, mcpServerOpenaiFormElicitation: true,
+};
+
 // 只描述本扩展用到的 v2 字段。新增通知允许透传，升级 CLI 时无须打包整套生成类型。
 export interface WireItem {
   questions?: Entry['questions'] | null;
@@ -18,6 +31,7 @@ export interface WireTurn {
   items?: WireItem[]; error?: { message: string } | null;
 }
 export interface WireAccess {
+  activePermissionProfile?: { id: string } | null;
   approvalPolicy?: unknown;
   approvalsReviewer?: string;
   sandboxPolicy?: { type: string };
@@ -30,6 +44,9 @@ export interface Params {
   kind?: string;
   availableDecisions?: unknown[] | null;
   questions?: Question[];
+  isBlocking?: boolean;
+  mode?: string; message?: string; serverName?: string; url?: string;
+  requestedSchema?: unknown; _meta?: { autoResolutionMs?: number } | null;
   threadId?: string; turnId?: string; itemId?: string; turn?: WireTurn; item?: WireItem;
   changes?: FileChange[];
   delta?: string; requestId?: Id; error?: { message: string }; willRetry?: boolean;
@@ -62,14 +79,14 @@ export class AppServer implements Rpc {
 
   constructor(executable: string, cwd: string,
     onEvent: (method: string, params: Params, id?: Id) => void,
-    private readonly onExit: (reason: string) => void) {
+    private readonly onExit: (reason: string) => void, analytics = false) {
     // npm 的 codex 可能通过 /usr/bin/env node 启动，确保能够找到同一安装目录的解释器。
     const env = { ...process.env };
     const bin = dirname(executable);
     if ((process.platform !== 'win32' && bin.includes('/.nvm/versions/node/')) ||
         (process.platform === 'darwin' && ['/opt/homebrew/bin', '/usr/local/bin'].includes(bin)))
       env.PATH = [bin, env.PATH].filter(Boolean).join(delimiter);
-    this.proc = spawn(executable, ['app-server'], { cwd, env, stdio: 'pipe', shell: false, windowsHide: true });
+    this.proc = spawn(executable, appServerArgs(analytics), { cwd, env, stdio: 'pipe', shell: false, windowsHide: true });
     // 始终消费 stderr，避免管道写满阻塞 Codex。仅保留末尾的诊断，不写入聊天记录。
     let diagnostic = '';
     this.proc.stderr.setEncoding('utf8').on('data', chunk => {
@@ -108,8 +125,7 @@ export class AppServer implements Rpc {
   async initialize(timeoutMs?: number) {
     await this.request('initialize', {
       clientInfo: { name: 'remote_codex_vscode', title: 'Remote Codex', version },
-      // project/list 仍属实验接口。声明只支持人工的一次性命令审批。
-      capabilities: { experimentalApi: true, requiredHumanApproval: true },
+      capabilities: clientCapabilities,
     }, timeoutMs);
     this.write({ method: 'initialized', params: {} });
   }

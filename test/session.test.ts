@@ -15,13 +15,13 @@ function setup(t: TestContext) {
   const calls: [string, object][] = [];
   const replies: [Id, object][] = [];
   const thread = { id: 't1', cwd: dir };
-  const result = { thread, model: 'test' };
+  const result = { thread, model: 'test', sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never' };
   const turn = { id: 'v1', items: [], status: 'inProgress' as const };
   const rpc: Rpc = {
     async request<T>(method: string, params: object) {
       calls.push([method, params]);
       const values: Record<string, unknown> = {
-        'thread/start': result, 'thread/read': result, 'thread/resume': result, 'thread/turns/list': { data: [] }, 'thread/goal/get': { goal: null },
+        'thread/start': result, 'thread/read': result, 'thread/resume': { ...result, sandbox: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' }, 'thread/turns/list': { data: [] }, 'thread/goal/get': { goal: null },
         'turn/start': { turn }, 'turn/interrupt': {},
       };
       ok(method in values, '不应发起 ' + method);
@@ -31,7 +31,7 @@ function setup(t: TestContext) {
     unsupported(id, method) { replies.push([id, { unsupported: method }]); },
   };
   const session = new Session(rpc, dir, index);
-  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 10, decision: 'accept' });
+  session.approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 10, decision: 'accept' });
   const start = async () => {
     await session.restore();
     await session.act({ type: 'send', threadId: null, text: '测试中文' });
@@ -49,10 +49,12 @@ test('工作区绑定只保存标识，不保存明文输入；沙箱和审核�
   const { start, index, calls, dir } = setup(t);
   equal(existsSync(index), false);
   await start();
+  const id = (calls[1][1] as { clientUserMessageId: string }).clientUserMessageId;
+  match(id, /^[a-f0-9-]{36}$/);
   deepEqual(calls, [
-    ['thread/start', { cwd: dir, approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: 'danger-full-access',
-      config: { 'features.default_mode_request_user_input': true, 'features.step_model_switching': true } }],
-    ['turn/start', { threadId: 't1', input: [{ type: 'text', text: '测试中文', text_elements: [] }] }],
+    ['thread/start', { cwd: dir, threadSource: 'user' }],
+    ['turn/start', { threadId: 't1', clientUserMessageId: id, additionalContext: {},
+      input: [{ type: 'text', text: '测试中文', text_elements: [] }] }],
   ]);
   const raw = readFileSync(index, 'utf8');
   equal(raw.includes('测试中文'), false);
@@ -360,12 +362,32 @@ test('最后一个窗口离开时按顺序选首项，跳过纯文本和秘密�
   equal(s.approvals.length, 0);
 });
 
+test('多个窗口审批设置冲突时优先等待人工决定，隐藏和断连不能替已发出的请求授权', async t => {
+  const { start, session, s, replies } = setup(t);
+  await start();
+  const a = {}, b = {};
+  const auto = { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 10, decision: 'accept' } as const;
+  session.attach(a);
+  session.attach(b);
+  session.presence(a, { ...auto, approvalMode: 'official', visible: false });
+  session.presence(b, auto);
+  equal(session.snapshot(b).automaticApprovals, false);
+  session.event('item/commandExecution/requestApproval', cmd, 10);
+  equal(s.approvals[0].deadline, undefined);
+  session.detach(a);
+  equal(session.snapshot(b).automaticApprovals, true);
+  session.detach(b);
+  deepEqual(replies, []);
+  await session.act({ type: 'decide', token: s.approvals[0].token, decision: 'decline' });
+  deepEqual(replies, [[10, { decision: 'decline' }]]);
+});
+
 test('只有查看当前会话的工作台才会让选择题等待，别的会话仍能处理普通审批', async t => {
   const { start, session, s, replies, complete } = setup(t);
   await start();
   const client = {};
   session.attach(client);
-  session.presence(client, { type: 'presence', visible: true, timeoutSeconds: 20, decision: 'decline' });
+  session.presence(client, { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 20, decision: 'decline' });
   await session.act({ type: 'switch', threadId: null }, client);
   const questions = [{ id: 'format', question: '格式', header: '', isOther: true, isSecret: false,
     options: [{ label: '简短', description: '' }, { label: '详细（推荐）', description: '' }] }];
@@ -391,7 +413,7 @@ test('另一会话不能取消本题计时，输入后等最后一位查看者�
   const a = {}, b = {};
   for (const client of [a, b]) {
     session.attach(client);
-    session.presence(client, { type: 'presence', visible: true, timeoutSeconds: 1, decision: 'accept' });
+    session.presence(client, { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 1, decision: 'accept' });
   }
   const questions = [{ id: 'test', question: '选择', header: '', isOther: false, isSecret: false,
     options: [{ label: '第一', description: '' }, { label: '第二', description: '' }] }];
@@ -416,14 +438,14 @@ test('另一会话不能取消本题计时，输入后等最后一位查看者�
 test('切换设置不会重启倒计时，服务端撤回、轮次结束和手工决定均取消默认回复', async t => {
   const { start, session, replies, s, complete } = setup(t);
   await start();
-  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 1, decision: 'decline' });
+  session.approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 1, decision: 'decline' });
   session.event('item/commandExecution/requestApproval', cmd, 'first');
   const deadline = s.approvals[0].deadline;
   session.event('item/commandExecution/requestApproval', cmd, 'withdrawn');
   session.event('serverRequest/resolved', { threadId: ref.threadId, requestId: 'withdrawn' });
   session.event('item/commandExecution/requestApproval', cmd, 'manual');
   await session.act({ type: 'decide', token: s.approvals[1].token, decision: 'accept' });
-  session.approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 10, decision: 'accept' });
+  session.approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 10, decision: 'accept' });
   equal(s.approvals[0].deadline, deadline);
   await new Promise(resolve => setTimeout(resolve, 1100));
   session.event('item/commandExecution/requestApproval', cmd, 'ended');
@@ -453,8 +475,7 @@ test('审批人可在本轮切换，沙箱只改下轮，过期切换不能影�
   equal(s.access, 'auto');
   equal(s.live?.access, 'full');
   deepEqual(calls.at(-1), ['thread/settings/update', { threadId: 't1', approvalPolicy: 'on-request',
-    approvalsReviewer: 'auto_review', sandboxPolicy: { type: 'workspaceWrite', writableRoots: [dir],
-      networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true } }]);
+    approvalsReviewer: 'auto_review', permissions: ':workspace' }]);
   session.event('turn/completed', { threadId: 't1', turn: { id: 'v1', status: 'completed' } });
   session.event('turn/started', { threadId: 't1', turn: { id: 'v2', status: 'inProgress' } });
   equal(s.live?.access, 'auto');
@@ -464,7 +485,7 @@ test('审批人可在本轮切换，沙箱只改下轮，过期切换不能影�
   const next = new Session(rpc, dir, index);
   await next.restore();
   equal(next.state.access, 'ask');
-  equal((calls.find(c => c[0] === 'thread/resume')?.[1] as { sandbox: string }).sandbox, 'workspace-write');
+  deepEqual(calls.find(c => c[0] === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true });
 });
 
 test('旧版没有设置接口时暂存到下一轮，配置被拒绝时不篡改当前权限', async t => {
@@ -486,9 +507,11 @@ test('旧版没有设置接口时暂存到下一轮，配置被拒绝时不篡�
   complete();
   match(s.settingsNote!, /下轮/);
   await session.act({ type: 'send', threadId: 't1', text: '下一轮' });
-  deepEqual(calls.at(-1), ['turn/start', { threadId: 't1',
+  const { clientUserMessageId } = calls.at(-1)![1] as { clientUserMessageId: string };
+  match(clientUserMessageId, /^[a-f0-9-]{36}$/);
+  deepEqual(calls.at(-1), ['turn/start', { threadId: 't1', additionalContext: {}, clientUserMessageId,
     input: [{ type: 'text', text: '下一轮', text_elements: [] }], approvalPolicy: 'on-request',
-    approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly', networkAccess: false } }]);
+    approvalsReviewer: 'user', permissions: ':read-only' }]);
   equal(s.settingsNote, undefined);
 });
 
@@ -502,14 +525,17 @@ test('同一补充的回执和事件乱序不会重复展示，中断不能误�
   let before = false;
   rpc.request = async <T>(method: string, params: object) => {
     equal(method, 'turn/steer');
-    const p = params as { expectedTurnId: string; clientUserMessageId: string };
+    const p = params as { expectedTurnId: string; clientUserMessageId: string; additionalContext: object };
     equal(p.expectedTurnId, ref.turnId);
+    deepEqual(p.additionalContext, before ? {} : { ide_context: { kind: 'untrusted', name: 'ide_context',
+      value: '# Context from my IDE setup:\n\n## Active file: a.ts\n\n## Active selection of the file:\n追加选区' } });
+    equal(JSON.stringify(s.tasks).includes('追加选区'), false);
     clientId = p.clientUserMessageId;
     if (before) echo();
     return {} as T;
   };
   const steer = { type: 'steer', ...ref, text: '再检查一下' } as const;
-  await session.act(steer);
+  await session.act({ ...steer, ide: { activeFile: 'a.ts', openTabs: [], selection: '追加选区' } });
   equal(s.tasks[0].entries[0].status, 'queued');
   echo();
   echo();

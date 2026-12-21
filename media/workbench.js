@@ -1,6 +1,7 @@
 import { createMarkdown } from '../src/markdown.ts';
 import { idleForUpgrade, needsServiceUpgrade } from '../src/protocol.ts';
 import { setupPictures } from './images.js';
+import { formControls } from './elicitation.js';
 import { questionForm } from './questions.js';
 import { setupAddMenu } from './addMenu.js';
 import { setupPermissions, accessNames } from './permissions.js';
@@ -590,15 +591,32 @@ function renderApprovals() {
       for (const b of box.querySelectorAll('button')) b.disabled = true;
       send({ type: 'decide', token: a.token, decision });
     };
-    box.append(element('b', '需要审批 · ' + a.title), countdown(a), element('p', a.reason), element('pre', a.detail),
-      button('拒绝', () => decide('decline')));
-    if (a.canAccept !== false) box.append(button('允许本次', () => decide('accept'), 'primary'));
+    box.append(element('b', a.form ? a.title : '需要审批 · ' + a.title), countdown(a), element('p', a.reason));
+    if (a.detail) box.append(element('pre', a.detail));
+    if (a.form) formControls(box, a, { element, button, send });
+    else if (a.options) {
+      a.options.forEach((option, index) => {
+        if (option.detail) box.append(element('pre', option.detail));
+        box.append(button(option.label, () => {
+          for (const b of box.querySelectorAll('button')) b.disabled = true;
+          send({ type: 'approvalOption', token: a.token, index });
+        }, option.label === '允许本次' ? 'primary' : ''));
+      });
+    } else {
+      box.append(button('拒绝', () => decide('decline')));
+      if (a.canAccept !== false) box.append(button('允许本次', () => decide('accept'), 'primary'));
+    }
     wrap.append(box);
   }
 }
 
 window.addEventListener('message', ({ data }) => {
   if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
+  if (data.type === 'approvalCancelled') {
+    for (const section of $('approvals').children) if (section.dataset.token === data.token)
+      for (const b of section.querySelectorAll('button')) b.disabled = false;
+    return;
+  }
   if (data.type === 'picture') { pictures.receive(data); return; }
   if (data.type === 'models') { picker.receive(data); return; }
   if (data.type === 'settingsResult') {
@@ -652,7 +670,8 @@ window.addEventListener('message', ({ data }) => {
     const dl = document.querySelector('dl');
     dl.replaceChildren();
     for (const [name, value] of [['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
-      ['执行中会话', state?.running?.length], ['审批方式', accessNames[state?.access]],
+      ['后台模式', data.shared ? '共享官方常驻服务' : '独立常驻服务'], ['编辑器上下文', data.ideContext],
+      ['执行中会话', state?.running?.length], ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],
       ['常驻服务版本', state?.agentVersion || (state?.pid && '未报告版本')], ['宿主 PID', data.hostPid], ['服务 PID', state?.pid],
       [data.shared ? '桥接 PID' : 'Codex PID', state?.codexPid], ['模型', state?.model && state.model + ' · ' + level(state.effort)], ['会话 ID', state?.threadId], ['执行轮次 ID', state?.turnId],
       ['上下文', state?.context && state.context.used + ' / ' + state.context.limit]]) {

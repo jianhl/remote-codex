@@ -70,7 +70,7 @@ export class Client {
   dispose() { this.close(); }
 }
 
-export type Start = () => { executable: string; agentFile: string };
+export type Start = () => { executable: string; agentFile: string; analytics?: boolean };
 const execute = promisify(execFile);
 
 function projectLock(paths: Paths) {
@@ -81,7 +81,7 @@ function projectLock(paths: Paths) {
  *  使用同一条连接重新读取快照并提交 stop，旧服务在自己的操作队列中还会再次检查任务和审批。
  *  绝不按 PID 杀进程，也不重发原来的消息。另一个窗口已经升级或刚刚提交任务时继续加入即可。
  */
-async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected: number, mapped: boolean) {
+async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected: number | undefined, mapped: boolean) {
   let control!: Client;
   const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
   const timer = setTimeout(() => socket.destroy(), 5000);
@@ -89,7 +89,9 @@ async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected
     const s = await new Promise<State | undefined>(resolve => {
       control = new Client(socket, socket, () => socket.destroy(), resolve, () => resolve(undefined));
     });
-    if (!s || s.pid !== expected || s.cwd !== paths.cwd || !needsServiceUpgrade(s, mapped) || !idleForUpgrade(s)) return;
+    if (!s || s.cwd !== paths.cwd || !needsServiceUpgrade(s, mapped, paths.shared) || !idleForUpgrade(s)) return;
+    // 映射窗口首次接入时还没有旧 PID，仅允许在刚读取快照的同一连接上迁移独立服务。
+    if (expected !== undefined ? s.pid !== expected : !paths.shared || s.shared !== false) return;
     // CLI 已被移动、路径失效或中转端漏装 agent 时保留原进程，仍可用旧功能。
     const next = start();
     accessSync(next.executable, constants.X_OK);
@@ -136,16 +138,19 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
       return dial(other.socket);
     }
   };
-  if (start && upgradePid) {
-    // 仅升级当前模式的套接字。不能因另一模式也能连接，就把它切换到不同的会话索引。
-    const old = await dial(paths.socket).catch(e => { if (!absent(e)) throw e; });
+  // 映射端才能确定目标 CODEX_HOME 是否已启用桥接，本地窗口无法预先请求迁移。
+  const migrate = paths.shared && other && !existsSync(paths.socket) && existsSync(other.socket);
+  if (start && (upgradePid || migrate)) {
+    // 主动升级必须仍是上一次快照中的 PID。首次接入也只尝试迁移空闲的独立服务。
+    // 反向切换不自动停止其他窗口依赖的官方连接。
+    const old = await (paths.shared ? attempt() : dial(paths.socket)).catch(e => { if (!absent(e)) throw e; });
     if (old) await retireLegacy(old, paths, start, upgradePid, mapped);
   }
   try { return await attempt(); }
   catch (e) {
     if (!start || !absent(e)) throw e;
   }
-  if ((upgradePid && process.platform === 'linux') || process.platform === 'darwin') {
+  if (((upgradePid || migrate) && process.platform === 'linux') || process.platform === 'darwin') {
     // 旧进程先关闭套接字，后释放工程锁。只在当前连接里等待，不把等待锁的启动命令留在后台。
     // 若另一个窗口先取得锁，直接加入它，避免它以后正常退出时又启动一份常驻进程。
     const lock = projectLock(paths);
@@ -179,7 +184,7 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
 function launch(paths: Paths, options: ReturnType<Start>, onError: (e: Error) => void) {
   // VS Code Remote 自带 Node，可直接运行随 VSIX 打包的常驻入口。无需在目标机器安装 npm。
   const command = [process.execPath, options.agentFile, options.executable, paths.cwd,
-    paths.shared ? 'official' : 'standalone'];
+    paths.shared ? 'official' : 'standalone', ...(options.analytics ? ['--analytics-default-enabled'] : [])];
   if (process.platform === 'linux') {
     // 两种模式保留各自的历史索引，但同一工程只能有一个持锁的 Remote Codex 执行者。
     command.unshift('/usr/bin/flock', '-n', '-F', projectLock(paths));

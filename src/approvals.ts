@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AutoChoice, firstOption } from './autoChoice';
+import { elicitation, formResult } from './elicitation';
 import type { Action, Approval, AutoSelectMode, Decision, Id, Presence, Question, State } from './protocol';
 import type { Params, Rpc } from './rpc';
 
@@ -10,8 +11,41 @@ interface Pending {
   permissions?: unknown;
   automatic: Decision;
   mode: AutoSelectMode | false;
+  timed: boolean;
+  decisions: unknown[];
   timer?: NodeJS.Timeout;
   selection?: AbortController;
+}
+
+/** 网页只能选择后台核对过的项。跨会话规则的完整内容由后台保存，界面不能自行拼装策略。
+ * 本人确认绝不接受长期授权。未提供具体列表时，命令只保留本次允许与拒绝。 */
+function approvalOptions(method: string, p: Params) {
+  const permission = method === 'item/permissions/requestApproval';
+  const choices = p.availableDecisions ?? (permission || method === 'item/fileChange/requestApproval'
+    ? ['accept', 'acceptForSession', 'decline', ...(!permission ? ['cancel'] : [])] : ['accept', 'decline']);
+  const options: NonNullable<Approval['options']> = [];
+  const decisions: unknown[] = [];
+  for (const value of Array.isArray(choices) ? choices : []) {
+    if (value === 'accept') options.push({ label: permission ? '允许本轮' : '允许本次' });
+    else if (value === 'decline') options.push({ label: '拒绝' });
+    else if (value === 'cancel') options.push({ label: '取消任务' });
+    else if (p.kind === 'humanCommand') continue;
+    else if (value === 'acceptForSession') options.push({ label: '本会话允许', confirm: true });
+    else if (value && typeof value === 'object' && !permission && 'acceptWithExecpolicyAmendment' in value)
+      options.push({ label: '允许并保存命令规则', confirm: true, detail: JSON.stringify(value.acceptWithExecpolicyAmendment) });
+    else if (value && typeof value === 'object' && !permission && 'applyNetworkPolicyAmendment' in value)
+      options.push({ label: '应用网络规则', confirm: true, detail: JSON.stringify(value.applyNetworkPolicyAmendment) });
+    else continue;
+    decisions.push(value);
+  }
+  // 该版官方客户端即使只收到 cancel 也会提供 Deny。decline 仅拒绝这条命令，cancel 会中断整轮。
+  // 此处只补拒绝，绝不能据此新增服务端未给出的允许、会话授权或持久化选项。
+  if (method === 'item/commandExecution/requestApproval' && decisions.includes('cancel') && !decisions.includes('decline')) {
+    const index = decisions.indexOf('cancel');
+    decisions.splice(index, 0, 'decline');
+    options.splice(index, 0, { label: '拒绝' });
+  }
+  return { decisions, options };
 }
 
 function recommended(q: Question) {
@@ -34,7 +68,7 @@ function submissionLabel(answers: (string | null)[], first = false) {
  */
 export class Approvals {
   private readonly pending = new Map<string, Pending>();
-  private settings: Presence = { type: 'presence', visible: false, timeoutSeconds: 10, decision: 'accept' };
+  private settings: Presence = { type: 'presence', visible: false, timeoutSeconds: 10, decision: 'decline' };
   private viewers?: ReadonlyMap<State, Presence>;
   readonly model: AutoChoice;
 
@@ -42,13 +76,15 @@ export class Approvals {
     this.model = new AutoChoice(rpc);
   }
 
+  get automatic() { return this.settings.approvalMode === 'automatic'; }
+
   private visible(s: State) {
     return this.viewers?.has(s) ?? this.settings.visible;
   }
 
   replyTimeout(s: State): { delay: number; mode: AutoSelectMode } | undefined {
     const settings = this.viewers?.get(s) ?? this.settings;
-    if (settings.autoSelect === false) return;
+    if (s.shared || settings.approvalMode !== 'automatic' || settings.autoSelect === false) return;
     return this.visible(s) ? { delay: settings.timeoutSeconds * 1000, mode: settings.autoSelectMode ?? 'first' }
       : { delay: 0, mode: 'first' };
   }
@@ -59,9 +95,11 @@ export class Approvals {
   }
 
   presence(settings?: Presence, viewers?: ReadonlyMap<State, Presence>) {
+    const before = this.automatic;
     this.settings = settings ?? { ...this.settings, visible: false };
     this.viewers = viewers;
-    for (const r of this.pending.values()) if (!this.canWait(r)) this.resolveDefault(r);
+    if (before !== this.automatic) this.changed();
+    for (const r of this.pending.values()) if (r.timed && !this.canWait(r)) this.resolveDefault(r);
   }
 
   edit(s: State, token: string) {
@@ -92,10 +130,11 @@ export class Approvals {
     this.rpc.reply(r.id, result);
   }
 
-  private decide(r: Pending, decision: Decision) {
-    if (decision === 'accept' && !r.approval.canAccept) throw new Error('服务端未提供一次性允许选项');
+  private decide(r: Pending, decision: unknown) {
+    if (!r.decisions.includes(decision)) throw new Error('服务端未提供此审批选项');
     this.respond(r, r.permissions !== undefined
-      ? { permissions: decision === 'accept' ? r.permissions : {}, scope: 'turn' }
+      ? { permissions: decision === 'accept' || decision === 'acceptForSession' ? r.permissions : {},
+        scope: decision === 'acceptForSession' ? 'session' : 'turn' }
       : { decision });
   }
 
@@ -134,10 +173,19 @@ export class Approvals {
     this.changed();
   }
 
-  act(s: State, action: Extract<Action, { type: 'answer' | 'decide' }>) {
+  act(s: State, action: Extract<Action, { type: 'answer' | 'decide' | 'elicit' | 'approvalOption' }>) {
     const r = this.pending.get(action.token);
     if (!r || r.state !== s) throw new Error('请求已处理、已切换或已失效');
     const questions = r.approval.questions;
+    if (action.type === 'elicit') {
+      if (!r.approval.form) throw new Error('该请求不是表单');
+      return this.respond(r, formResult(r.approval.form, action.action, action.values));
+    }
+    if (r.approval.form) throw new Error('请通过原表单操作');
+    if (action.type === 'approvalOption') {
+      if (!r.approval.options?.[action.index]) throw new Error('审批选项无效');
+      return this.decide(r, r.decisions[action.index]);
+    }
     if (action.type === 'decide') {
       if (questions) throw new Error('该请求需要回答问题');
       return this.decide(r, action.decision);
@@ -161,20 +209,34 @@ export class Approvals {
     const item = task?.entries.find(e => e.id === p.itemId);
     const a: Approval = { token: randomUUID(), title: '', detail: '', reason: p.reason ?? '', turnId: p.turnId ?? '' };
     const settings = method === 'item/tool/requestUserInput' ? this.viewers?.get(s) ?? this.settings : this.settings;
-    const mode = settings.autoSelect === false ? false : settings.autoSelectMode ?? 'first';
+    const timed = !s.shared && settings.approvalMode === 'automatic' && method !== 'mcpServer/elicitation/request';
+    const mode = !timed || settings.autoSelect === false ? false : settings.autoSelectMode ?? 'first';
     let permissions: unknown;
     switch (method) {
+      case 'mcpServer/elicitation/request':
+        a.form = elicitation(p);
+        a.title = 'MCP · ' + (p.serverName || '工具请求');
+        a.reason = p.message ?? '';
+        if (a.form.officialOnly) a.detail = s.shared
+          ? '此请求需要官方界面的专用控件，请在官方 Codex 侧栏打开同一会话处理。'
+          : '独立工作台无法完成此专用请求。可拒绝或取消后，在官方 Codex 侧栏重新发起。';
+        break;
       case 'item/tool/requestUserInput': {
-        if (!task || !p.questions?.length || p.questions.length > 32) return this.rpc.reply(id, { answers: {} });
+        if (!task || !p.questions?.length || p.questions.length > 32) {
+          if (s.shared) { s.notice = '无法核对提问，请在官方侧栏处理。'; return; }
+          return this.rpc.reply(id, { answers: {} });
+        }
         a.title = '回答问题';
         a.questions = p.questions;
+        if (!timed) break;
         a.defaultAnswers = p.questions.map(mode === 'first' ? firstOption : recommended);
         a.autoSelect = !!mode && a.defaultAnswers.some(Boolean);
         a.defaultLabel = submissionLabel(a.defaultAnswers, mode === 'first');
         break;
       }
       case 'item/commandExecution/requestApproval': {
-        a.title = p.networkApprovalContext ? '网络访问' : '执行命令';
+        a.title = p.kind === 'humanCommand' ? '需要本人确认' : p.kind === 'writeStdin' ? '向终端输入'
+          : p.networkApprovalContext ? '网络访问' : '执行命令';
         const command = (p.command ?? (item?.kind === 'command' ? item.text : '')).trim();
         a.detail = !command && !p.networkApprovalContext ? '' : [p.cwd, command,
           p.networkApprovalContext && JSON.stringify(p.networkApprovalContext),
@@ -187,26 +249,56 @@ export class Approvals {
           ? [p.grantRoot, item.output].filter(Boolean).join('\n') : '';
         break;
       case 'item/permissions/requestApproval':
-        a.title = '授权至本次任务结束';
+        a.title = '申请额外权限';
         permissions = p.permissions ?? {};
         a.detail = JSON.stringify(permissions, null, 2);
         break;
       default:
-        this.rpc.unsupported(id, method);
-        s.notice = '当前版本无法处理请求 ' + method;
+        if (!s.shared) this.rpc.unsupported(id, method);
+        s.notice = '当前版本无法处理请求 ' + method + (s.shared ? '，请在官方侧栏处理。' : '');
         return;
     }
-    if (!task || (!a.questions && !a.detail.trim())) {
+    // MCP 提问可能不属于某轮，服务端以 requestId 而非 turnId 标识它。
+    if (!a.form && (!task || (!a.questions && !a.detail.trim()))) {
+      if (s.shared) { s.notice = '审批缺少有效的任务或操作详情，请在官方侧栏处理。'; return; }
       this.rpc.reply(id, permissions !== undefined ? { permissions: {}, scope: 'turn' } : { decision: 'decline' });
       s.notice = '审批缺少有效的任务或操作详情，已拒绝。';
       return;
     }
     // humanCommand 是 App Server 明确要求本人确认的请求。即使处于完全访问，也不自动代签。
-    a.canAccept = p.availableDecisions == null || p.availableDecisions.includes('accept');
+    const { options, decisions } = a.questions || a.form ? { options: undefined, decisions: [] as unknown[] } : approvalOptions(method, p);
+    if (options && !options.length) {
+      // 服务端没有给出可识别的决定。共享时不可替官方窗口回复，独立时返回协议错误。
+      if (!s.shared) this.rpc.unsupported(id, method);
+      s.notice = s.shared ? '没有可用的审批选项，请在官方侧栏处理。' : '执行端未提供可识别的审批选项。';
+      return;
+    }
+    a.options = options;
+    a.canAccept = decisions.includes('accept');
     const automatic = a.canAccept && p.kind !== 'humanCommand' ? settings.decision : 'decline';
-    a.defaultLabel ??= automatic === 'accept' ? '允许本次' : '拒绝本次';
-    const r: Pending = { id, state: s, approval: a, permissions, automatic, mode };
+    const r: Pending = { id, state: s, approval: a, permissions, automatic, mode, decisions,
+      timed: timed && (!!a.questions || decisions.includes(automatic)) };
     this.pending.set(a.token, r);
+    if (!r.timed) {
+      // 官方扩展固定等待 90 秒后跳过非阻塞工具问题。阻塞问题和权限申请必须保持待处理。
+      // MCP 只遵循协议明确给出的自动拒绝期限，绝不能用超时批准表单或执行授权。
+      s.approvals.push(a);
+      const timeout = a.questions && p.isBlocking !== true ? 90000
+        : a.form && !a.form.officialOnly ? p._meta?.autoResolutionMs : undefined;
+      if (timeout && Number.isInteger(timeout) && timeout >= 5000 && timeout <= 300000) {
+        a.deadline = Date.now() + timeout;
+        a.defaultLabel = a.questions ? '跳过，不代选' : '拒绝本次';
+        r.timer = setTimeout(() => {
+          if (!this.pending.has(a.token)) return;
+          this.respond(r, a.form ? formResult(a.form, 'decline') : { answers: {} });
+          s.autoResult = '等待超时 · ' + a.title + ' · ' + a.defaultLabel;
+          this.changed();
+        }, timeout);
+        r.timer.unref();
+      }
+      return;
+    }
+    a.defaultLabel ??= automatic === 'accept' ? '允许本次' : '拒绝本次';
     if (!this.canWait(r)) return this.resolveDefault(r);
     const choose = r.mode === 'model' && a.autoSelect;
     if (choose) a.defaultLabel = '由 ChatGPT 自动选择';

@@ -66,7 +66,7 @@ test('模型选择只接受题目中存在的序号，秘密和自由文本不�
 
 test('超时按原顺序提交各题首项，忽略推荐标记、空标签、敏感题与手写题，不调用模型', async () => {
   const { s, results, requests, approvals } = setup();
-  const presence = { type: 'presence', visible: true, timeoutSeconds: 0.01, decision: 'accept' } as const;
+  const presence = { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 0.01, decision: 'accept' } as const;
   approvals.presence(presence);
   const questions = [
     { ...question, options: [{ label: '简短 ', description: '' }, { label: '详细（推荐）', description: '' }] },
@@ -91,7 +91,7 @@ test('超时按原顺序提交各题首项，忽略推荐标记、空标签、�
 
 test('工具问题在超时前人工选择、跳过或撤回时取消自动提交', async () => {
   const { s, results, requests, approvals } = setup();
-  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.005, decision: 'decline' });
+  approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 0.005, decision: 'decline' });
   for (const id of [1, 2, 3]) {
     approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, id);
     if (id === 3) approvals.withdraw(s, undefined, id);
@@ -107,7 +107,7 @@ test('工具问题在超时前人工选择、跳过或撤回时取消自动提�
 test('求推荐期间手动答复或撤回只会取消临时线程，迟到的推荐无效', async () => {
   for (const withdraw of [false, true]) {
     const { s, results, approvals, complete, requests } = setup();
-    approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
+    approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
     approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, 12);
     const card = s.approvals[0];
     await delay(15);
@@ -124,7 +124,7 @@ test('求推荐期间手动答复或撤回只会取消临时线程，迟到的�
 });
 
 test('模型不可用时明确标明回退，关闭自动选择不创建模型请求', async () => {
-  const presence = { type: 'presence', visible: true, timeoutSeconds: 1, decision: 'accept' } as const;
+  const presence = { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 1, decision: 'accept' } as const;
   equal(validPresence({ ...presence, autoSelect: 'yes' }), false);
   equal(validPresence({ ...presence, autoSelectMode: 'bad' }), false);
   equal(validPresence({ ...presence, autoSelectMode: 'first' }), true);
@@ -162,7 +162,7 @@ test('普通回复只在确认后转为新消息，关闭和查看历史不会�
 
 test('普通列表到时只选中第一项，保留同一令牌和确认机会，不发新消息', async () => {
   const { s, model, requests, approvals } = setup();
-  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.005, decision: 'accept' });
+  approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 0.005, decision: 'accept' });
   const replies = new Replies(model, () => {});
   s.turnId = null;
   s.tasks[0].status = 'completed';
@@ -205,7 +205,7 @@ test('普通选择题输入后关闭超时，最后一个窗口离开则立即�
 
 test('已经开始的模型选择也会被输入打断，未提交文字不会送给模型', async () => {
   const { s, approvals, complete, results } = setup();
-  approvals.presence({ type: 'presence', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
+  approvals.presence({ type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 0.001, decision: 'accept', autoSelectMode: 'model' });
   approvals.receive(s, 'item/tool/requestUserInput', { turnId: 'v', questions: [question] }, 1);
   const q = s.approvals[0];
   await delay(15);

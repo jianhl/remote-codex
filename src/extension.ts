@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { officialEnabled, registerOfficial } from './official';
 import { launcher } from './runtime';
 import { legacyPage } from './history';
+import { RecentEditors } from './ideContext';
 import { DiffEditor } from './diffEditor';
 import { readProjectImage } from './images';
 import { pictureSource } from './pictureSource';
@@ -22,6 +23,7 @@ function preferences(): Preferences {
     executable: config.get<string>('executable')?.trim(),
     bundled: vscode.extensions.getExtension('openai.chatgpt')?.extensionPath,
     shared: officialEnabled(),
+    analytics: vscode.env.isTelemetryEnabled,
     backend: config.get('localBackend'),
     distribution: config.get('wslDistribution'),
     // 远程宿主已经位于工程所在主机，禁止继续套用本地映射造成二次跳转。
@@ -29,9 +31,9 @@ function preferences(): Preferences {
     sshConfig: config.get('sshConfigFile'),
   };
 }
-function executable(preferBundled = false) {
+function executable() {
   const prefs = preferences();
-  return findCodex({ setting: prefs.executable, bundled: prefs.bundled, preferBundled });
+  return findCodex({ setting: prefs.executable, bundled: prefs.bundled, preferBundled: true });
 }
 
 function html(webview: vscode.Webview, media: vscode.Uri) {
@@ -46,6 +48,7 @@ function html(webview: vscode.Webview, media: vscode.Uri) {
 
 class Workbench {
   private readonly diff: DiffEditor;
+  private readonly editors = new RecentEditors();
   private catalog = false;
   private panel?: vscode.WebviewPanel;
   private view?: vscode.WebviewView;
@@ -68,6 +71,8 @@ class Workbench {
 
   constructor(private context: vscode.ExtensionContext) {
     this.diff = new DiffEditor(context);
+    this.editors.remember(vscode.window.activeTextEditor);
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(editor => this.editors.remember(editor)));
     context.subscriptions.push(vscode.window.registerWebviewViewProvider('remoteCodex.chat', {
       resolveWebviewView: async view => {
         this.view = view;
@@ -82,7 +87,7 @@ class Workbench {
       },
     }, { webviewOptions: { retainContextWhenHidden: true } }));
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
-      if (e.affectsConfiguration('remoteCodex')) this.reportPresence();
+      if (e.affectsConfiguration('remoteCodex')) { this.reportPresence(); this.update(); }
     }));
     this.bar.command = 'remoteCodex.open';
     this.bar.tooltip = '打开 Remote Codex 常驻工作台';
@@ -100,16 +105,24 @@ class Workbench {
     const config = vscode.workspace.getConfiguration('remoteCodex');
     const seconds = config.get<number>('approvalTimeoutSeconds');
     const timeoutSeconds = Number.isInteger(seconds) && seconds! >= 1 && seconds! <= 3600 ? seconds! : 10;
-    const decision = config.get('defaultApproval') === 'decline' ? 'decline' : 'accept';
+    const approvalMode = config.get('approvalMode') === 'automatic' && !this.state.shared ? 'automatic' : 'official';
+    // 旧服务无法等待人工批准。升级前宁可拒绝一次，也不能在用户启用官方规则后自动授权。
+    const decision = approvalMode === 'automatic' && config.get('defaultApproval') === 'accept' ? 'accept' : 'decline';
     const autoSelectMode = config.get('approvalAutoSelectMode') === 'model' ? 'model' : 'first';
     // 有任务运行时旧服务暂不能升级，避免首项模式在旧服务上意外请求模型。
     const autoSelect = config.get('approvalAutoSelect', true) && (autoSelectMode === 'model' || !!this.state.supportsFirstChoice);
-    const key = JSON.stringify([visible, timeoutSeconds, decision, autoSelect, autoSelectMode]);
+    const key = JSON.stringify([visible, timeoutSeconds, decision, autoSelect, autoSelectMode, approvalMode]);
     if (this.lastPresence === key) return;
     this.lastPresence = key;
-    void client.send({ type: 'presence', visible, timeoutSeconds, decision, autoSelect, autoSelectMode }).catch(() => {
+    void client.send({ type: 'presence', visible, timeoutSeconds, decision, autoSelect, autoSelectMode, approvalMode }).catch(() => {
       if (client === this.client) this.lastPresence = '';
     });
+  }
+
+  private autoContext() {
+    const setting = vscode.workspace.getConfiguration('remoteCodex').get<string>('ideContext', 'project');
+    return this.state?.supportsOfficialProtocol && vscode.workspace.isTrusted
+      && (setting === 'includeMapped' || setting === 'project' && !this.mapped);
   }
 
   private get mapped() {
@@ -133,6 +146,9 @@ class Workbench {
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution, this.target?.local, this.target?.folder]),
       targetHost: this.target?.host || state?.executionHost || this.target?.distribution || hostname(),
       shared: state?.shared ?? this.target?.settings.shared,
+      interaction: !state?.supportsOfficialProtocol ? '旧版服务' : state.automaticApprovals
+        ? '工作台自动处理' : '官方规则',
+      ideContext: this.autoContext() ? '当前工程' : '关闭',
       multiple: (vscode.workspace.workspaceFolders?.length ?? 0) > 1,
     };
     void this.view?.webview.postMessage(data);
@@ -240,7 +256,7 @@ class Workbench {
       this.state = state;
       if (state.ready) {
         this.upgrading = false;
-        if (needsServiceUpgrade(state, this.mapped) && idleForUpgrade(state)) {
+        if (needsServiceUpgrade(state, this.mapped, target.settings.shared) && idleForUpgrade(state)) {
           if (!attempted) {
             // WSL/SSH 会先收到第一份快照，再返回客户端。两者齐备才可发起交接。
             if (this.client) void this.attach(state.pid);
@@ -403,6 +419,15 @@ class Workbench {
 
   private async receive(data: unknown, webview: vscode.Webview) {
     if (data && typeof data === 'object' && 'type' in data) {
+      if (data.type === 'openElicitation' && 'token' in data) {
+        // 地址取自仍有效的请求，绝不把网页提供的字符串当成外部命令或 URL。
+        const url = this.state?.approvals.find(a => a.token === data.token)?.form?.url;
+        if (!url || !url.startsWith('https://')) throw new Error('链接已失效。');
+        if (await vscode.window.showWarningMessage('打开工具提供的外部链接？', { modal: true, detail: url }, '打开')
+          && this.state?.approvals.some(a => a.token === data.token && a.form?.url === url))
+          await vscode.env.openExternal(vscode.Uri.parse(url, true));
+        return;
+      }
       if (data.type === 'picture') return this.picture(data as Record<string, unknown>, webview);
       // 网页只能引用已有的图片或文件变更，不能绕过记录核对，直接让执行端读取任意路径。
       if (data.type === 'image' || data.type === 'changeText') return;
@@ -534,6 +559,22 @@ class Workbench {
     const client = this.client;
     if (!this.state.supportsAdd && (data.type === 'goal' || 'plan' in data || 'attachments' in data))
       throw new Error('请在任务完成后重启工程的常驻服务，再使用添加功能。');
+    if (data.type === 'approvalOption') {
+      // 请求令牌限定会话与选项。扩大授权范围或保存规则时，在宿主中展示服务器原文再确认一次。
+      const request = this.state.approvals.find(a => a.token === data.token);
+      const option = request?.options?.[data.index];
+      if (!request || !option) throw new Error('审批已处理或已失效。');
+      if (option.confirm) {
+        const confirmed = await vscode.window.showWarningMessage(option.label + '？',
+          { modal: true, detail: [request.reason, request.detail, option.detail].filter(Boolean).join('\n') }, '确认');
+        if (!confirmed) {
+          void webview.postMessage({ type: 'approvalCancelled', token: data.token });
+          return;
+        }
+        if (client !== this.client || !this.state?.approvals.some(a => a.token === data.token))
+          throw new Error('审批已失效，请核对会话状态。');
+      }
+    }
     if (data.type === 'goal') {
       // 目标可能直接启动一轮，不能使用清空输入框的 sent 回执。
       let error: string | undefined;
@@ -556,6 +597,10 @@ class Workbench {
     if (!this.state.supportsSubmissionTime && data.type === 'switch' && data.threadId)
       await client.send({ type: 'browse', cursor: null, find: data.threadId });
     if (client !== this.client) return;
+    if (data.type === 'send' || data.type === 'steer' || data.type === 'reply') {
+      // 自动注入只在宿主完成。手工映射可能是另一份源码，除非用户明确选择，否则不传递本地选区。
+      data.ide = this.target && this.autoContext() ? this.editors.capture(this.target.local, vscode.window) : undefined;
+    }
     await client.send(data);
     if (client !== this.client) return;
     if (data.type === 'send' || data.type === 'steer') void webview?.postMessage({ type: 'sent' });
@@ -590,7 +635,7 @@ class Workbench {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  registerOfficial(context, () => executable(true));
+  registerOfficial(context, executable);
   const workbench = new Workbench(context);
   const safe = (action: () => Promise<void>) => () =>
     action().catch(e => vscode.window.showErrorMessage('Remote Codex · ' + message(e)));

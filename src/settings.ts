@@ -7,29 +7,28 @@ function review(access: Access) {
     approvalsReviewer: access === 'auto' ? 'auto_review' : 'user' };
 }
 
-export function startOptions(cwd: string, access: Access) {
-  const sandbox = access === 'full' ? 'danger-full-access' : access === 'readOnly' ? 'read-only' : 'workspace-write';
-  // 两个实验能力只覆盖本次 Remote Codex 线程。共享已有官方线程时不会调用这里。
-  return { cwd, ...review(access), sandbox, config: {
-    'features.default_mode_request_user_input': true, 'features.step_model_switching': true,
-  } };
+function permissionOptions(access: Access) {
+  const permissions = access === 'full' ? ':danger-full-access' : access === 'readOnly' ? ':read-only' : ':workspace';
+  return { ...review(access), permissions };
+}
+
+/** 未明确选权限时交给 App Server 结合项目、用户配置和组织策略解析。
+ * 指定模式用官方内建权限配置，不另造可写目录，也不强开实验功能。 */
+export function startOptions(cwd: string, settings: Settings) {
+  const { access, model, serviceTier } = settings;
+  return { cwd, threadSource: 'user', ...(model && { model }), ...(serviceTier !== undefined && { serviceTier }),
+    ...(access && { ...permissionOptions(access), runtimeWorkspaceRoots: [cwd] }) };
 }
 
 export function accessFrom(wire: WireAccess): State['access'] {
   const type = (wire.sandboxPolicy ?? wire.sandbox)?.type;
   if (!type) return undefined;
+  const profile = wire.activePermissionProfile?.id;
+  if (profile && ![':workspace', ':read-only', ':danger-full-access'].includes(profile)) return 'custom';
   if (type === 'readOnly') return 'readOnly';
   if (type === 'dangerFullAccess' && wire.approvalPolicy === 'never') return 'full';
   if (type !== 'workspaceWrite' || wire.approvalPolicy !== 'on-request') return 'custom';
   return ['auto_review', 'guardian_subagent'].includes(wire.approvalsReviewer ?? '') ? 'auto' : 'ask';
-}
-
-function permissionOptions(cwd: string, access: Access) {
-  const sandboxPolicy = access === 'full' ? { type: 'dangerFullAccess' }
-    : access === 'readOnly' ? { type: 'readOnly', networkAccess: false }
-      : { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false,
-          excludeTmpdirEnvVar: true, excludeSlashTmp: true };
-  return { ...review(access), sandboxPolicy };
 }
 
 export function modelOptions({ model, effort, serviceTier }: ModelDefaults): ModelDefaults {
@@ -45,7 +44,7 @@ export function turnOptions(s: State, settings: Settings) {
     settings: { model: settings.model || s.model, reasoning_effort: settings.effort ?? s.effort ?? null,
       developer_instructions: null },
   };
-  return { ...modelOptions(settings), ...(settings.access && permissionOptions(s.cwd, settings.access)),
+  return { ...modelOptions(settings), ...(settings.access && permissionOptions(settings.access)),
     ...(collaborationMode && { collaborationMode }) };
 }
 

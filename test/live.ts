@@ -15,7 +15,7 @@ async function main() {
   const users: Client[] = [];
   const states: State[] = [];
   const presence = (visible: boolean, timeoutSeconds = 10) =>
-    ({ type: 'presence', visible, timeoutSeconds, decision: 'accept' } as const);
+    ({ type: 'presence', approvalMode: 'automatic', visible, timeoutSeconds, decision: 'accept' } as const);
   try {
     for (const i of [0, 1]) {
       users[i] = await Client.connect(paths, s => { states[i] = s; }, () => {},
@@ -29,7 +29,7 @@ async function main() {
     const model = catalog.models.find(m => m.efforts.includes('max') && m.tiers?.some(t => t.id === 'priority'));
     assert.ok(model);
     const original = catalog.models.find(m => m.id !== model.id && m.efforts.includes('high'))!;
-    await a.send({ type: 'send', text: '第一条会话', threadId: null, model: original.id, effort: 'high' });
+    await a.send({ type: 'send', text: '第一条会话', threadId: null, access: 'full', model: original.id, effort: 'high' });
     await f.waitRequest();
     const { threadId, turnId } = states[0];
     assert.ok(threadId && turnId);

@@ -87,23 +87,26 @@ async function main() {
     assert.equal(f.count, 1);
     console.log(`${mode} 宿主 ${first.hostPid} → ${second.hostPid}，服务 ${pid}，Codex ${codexPid}，离线完成且未重发`);
 
-    // 短命宿主已全部断开。刻意用工作区模式触发真实审批，不能依赖网页或轮询连接替用户计时。
+    // 短命宿主断开后，官方规则保留待处理的请求，另一个宿主只能用原有令牌回复。
     const marker = join(f.cwd, 'approved.txt');
     for (const question of [false, true]) {
       f.setNext('wait');
       await visit({ type: 'send', threadId, text: '测试离线默认处理', access: 'ask', serviceTier: null });
       await f.waitRequest();
       assert.notEqual(f.lastModel.tier, 'priority');
-      const before = Date.now();
       if (question) f.ask();
       else f.release(true);
+      const pending = (await waitState(s => !!s.approvals.length)).approvals[0];
+      assert.equal((await visit()).state.approvals[0].token, pending.token);
+      if (!question) assert.equal(existsSync(marker), false);
+      await visit(question ? { type: 'answer', token: pending.token, answers: ['详细'] }
+        : { type: 'decide', token: pending.token, decision: 'accept' });
       const done = await waitState(s => !s.turnId);
-      assert.ok(Date.now() - before < 9000, '离线时不应等待 10 秒');
       assert.equal(done.approvals.length, 0);
-      assert.match(done.autoResult ?? '', question ? /已提交第 1 项.*简短/ : /允许本次/);
+      assert.equal(done.autoResult, undefined);
       if (!question) assert.equal(readFileSync(marker, 'utf8'), 'remote-codex-approved');
     }
-    console.log(mode + ' 无可见窗口的普通审批、选择题立即完成，实际文件内容正确');
+    console.log(mode + ' 离线审批和提问等待人工接手，实际文件内容正确');
 
     f.setNext('wait');
     const running = await visit({ type: 'send', threadId, text: '等待中断' });

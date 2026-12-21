@@ -62,13 +62,13 @@ async function check(oldVersion: string) {
     const page = await upgraded.client.send({ type: 'files', directory: '' });
     assert.equal(page?.type, 'files');
     await upgraded.client.send({ type: 'switch', threadId: null });
-    assert.equal(upgraded.state.access, 'full');
+    assert.equal(upgraded.state.access, 'inherit');
     assert.equal(joined.state.threadId, id);
     await upgraded.client.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '升级后正常退出');
     await delay(700);
     assert.equal(existsSync(paths.socket), false, '重复升级不能在退出后再次启动进程');
-    console.log(oldVersion + ' → ' + version + '，运行中保护、错误路径、并发更新、原会话和权限恢复、默认完全访问通过');
+    console.log(oldVersion + ' → ' + version + '，运行中保护、错误路径、并发更新、原会话和权限恢复、默认跟随 Codex 通过');
   } finally {
     for (const client of clients) client.dispose();
     if (existsSync(paths.socket)) {
@@ -86,7 +86,7 @@ async function check(oldVersion: string) {
 }
 async function main() {
   const versions = process.argv.slice(2);
-  for (const previous of versions.length ? versions : ['0.1.1', '0.1.5']) {
+  for (const previous of versions.length ? versions : ['0.1.11', '0.1.12']) {
     assert.match(previous, /^\d+\.\d+\.\d+$/);
     await check(previous);
   }

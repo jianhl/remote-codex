@@ -71,6 +71,7 @@ export async function createFixture() {
   let count = 0;
   let lastModel: { model?: string; effort?: string; tier?: string } = {};
   let lastInput = { plan: false, image: false, projectFile: false };
+  let ide = { path: false, selection: false, tabs: false, untrusted: false };
   let next: 'wait' | 'answer' | 'approval' = 'wait';
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || !req.url?.endsWith('/responses')) {
@@ -85,6 +86,9 @@ export async function createFixture() {
       lastModel = { model: body.model, effort: body.reasoning?.effort, tier: body.service_tier };
       // 只检查内置模式和测试文件是否真的抵达模型端，避免把请求内容写入日志。
       const input = JSON.stringify(body.input);
+      // 只比对测试标记，不把请求内容或工作区选区写入日志。
+      ide = { path: input.includes('Active file: src/one.ts'), selection: input.includes('ide-selection-marker'),
+        tabs: input.includes('two.ts: src/two.ts'), untrusted: input.includes('ide_context') };
       lastInput = { plan: /# Plan Mode|in Plan mode/i.test(input), image: input.includes('"input_image"'),
         projectFile: input.includes('菜单检查.txt') };
     }
@@ -121,6 +125,9 @@ exec ${quote(cli)} "$@"
 model_provider = "loopback"
 check_for_update_on_startup = false
 [features]
+# 显式开启测试场景所需能力。工作台遵循执行端配置，不能单独为某个界面修改实验功能。
+step_model_switching = true
+default_mode_request_user_input = true
 plugins = false
 remote_plugin = false
 [model_providers.loopback]
@@ -135,6 +142,7 @@ trust_level = "trusted"
   return {
     dir, cwd, executable,
     get count() { return count; },
+    get ide() { return ide; },
     get lastModel() { return lastModel; },
     get lastInput() { return lastInput; },
     setNext(value: typeof next) { next = value; },

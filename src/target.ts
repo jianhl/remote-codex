@@ -7,7 +7,7 @@ import { name, publisher } from '../package.json';
 import { Client } from './client';
 import { findCodex } from './executable';
 import { projectPaths } from './paths';
-import { launcher } from './runtime';
+import { bridgeForProject, launcher } from './runtime';
 import type { State } from './protocol';
 
 export interface Mapping {
@@ -25,6 +25,7 @@ export interface Preferences {
   bundled?: string;
   sshConfig?: string;
   shared?: boolean;
+  analytics?: boolean;
 }
 
 export interface Target {
@@ -109,7 +110,7 @@ const encode = (text: string) => Buffer.from(text).toString('base64');
 
 export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number) {
   const { kind, folder, settings } = target;
-  const payload = encode(JSON.stringify({ folder, convert: target.convert, stop, upgradePid,
+  const payload = encode(JSON.stringify({ folder, convert: target.convert, stop, upgradePid, analytics: settings.analytics,
     executable: settings.executable?.startsWith('/') ? settings.executable : undefined }));
   if (kind === 'wsl') {
     const distribution = target.distribution?.trim();
@@ -134,9 +135,11 @@ export async function connectTarget(target: Target, onState: (state: State) => v
   stop = false, bundleDir = __dirname, upgradePid?: number): Promise<Client> {
   const { settings, local } = target;
   if (target.kind === 'native') {
-    const paths = projectPaths(local, undefined, settings.shared);
+    const bridge = settings.shared ? launcher : bridgeForProject(settings.executable);
+    const paths = projectPaths(local, undefined, !!bridge);
     return Client.connect(paths, onState, onClose, stop ? undefined : () => ({
-      executable: settings.shared ? launcher : findCodex({ setting: settings.executable, bundled: settings.bundled }),
+      executable: bridge ?? findCodex({ setting: settings.executable, bundled: settings.bundled, preferBundled: true }),
+      analytics: settings.analytics,
       agentFile: join(bundleDir, 'agent.cjs'),
     }), upgradePid);
   }

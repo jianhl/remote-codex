@@ -528,7 +528,7 @@ def running_chat(page, send, measure, widths):
     prompt = page.locator('#prompt')
     page.emulate_media(color_scheme='dark')
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True,
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsOfficialProtocol': True,
              'supportsSteer': True, 'supportsServiceTier': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': fresh})
     measure(520, 650)
@@ -626,6 +626,38 @@ def running_chat(page, send, measure, widths):
     expect(page.locator('.choice[aria-checked=true]')).to_have_count(0)
     page.locator('.question textarea').press('Enter')
     assert last() == {'type': 'answer', 'token': 'q', 'answers': ['我需要一份摘要和两个例子']}
+    # MCP 输入只回给当前表单。重复快照不重建字段，也不能通过标题或链接注入网页内容。
+    form = {'token': 'form1', 'title': 'MCP · demo', 'turnId': 'v1', 'reason': '<img src="no-external">',
+            'form': {'fields': [
+                {'type': 'string', 'key': 'who', 'title': '姓名', 'required': True},
+                {'type': 'integer', 'key': 'count', 'title': '数量', 'required': True, 'min': 1, 'max': 10},
+                {'type': 'boolean', 'key': 'flag', 'title': '启用', 'required': True},
+                {'type': 'array', 'key': 'keys', 'title': '分组', 'required': True,
+                 'choices': [{'value': 'one', 'label': '第一组'}, {'value': 'two', 'label': '第二组'}]}]}}
+    def show_request(item):
+        send({**SNAPSHOT, 'state': {**live, 'approvals': [item]}})
+    show_request(form)
+    expect(page.locator('.elicitation img')).to_have_count(0)
+    page.locator('.elicitation [aria-label="姓名"]').fill('测试')
+    show_request(form)
+    expect(page.locator('.elicitation [aria-label="姓名"]')).to_have_value('测试')
+    page.locator('.elicitation [aria-label="数量"]').fill('4')
+    page.locator('.elicitation [aria-label="启用"]').select_option(label='否')
+    page.locator('.elicitation [aria-label="分组"]').select_option(['0', '1'])
+    page.locator('.elicitation .primary').click()
+    assert last() == {'type': 'elicit', 'action': 'accept', 'token': 'form1', 'values': ['测试', 4, False, ['one', 'two']]}
+    show_request({**form, 'token': 'url', 'form': {'url': 'https://example.com/test'}})
+    page.locator('.elicitation').get_by_text('在浏览器打开').click()
+    assert last() == {'type': 'openElicitation', 'token': 'url'}
+    show_request({**form, 'token': 'auth', 'form': {'officialOnly': True}})
+    expect(page.locator('.elicitation .primary')).to_have_count(0)
+    show_request({'token': 'opt', 'title': '执行命令', 'detail': 'echo test', 'options': [
+        {'label': '允许本次'}, {'label': '本会话允许', 'confirm': True}, {'label': '取消任务'}]})
+    page.locator('.approval').get_by_text('本会话允许').click()
+    assert last() == {'type': 'approvalOption', 'token': 'opt', 'index': 1}
+    send({'type': 'approvalCancelled', 'token': 'opt'})
+    expect(page.locator('.approval button').first).to_be_enabled()
+    print('MCP 表单、只读链接、专用验证、审批选项及取消确认通过。')
     task = {'id': 'v1', 'status': 'completed', 'entries': [
         {'kind': 'user', 'id': 'first', 'text': '准备发布扩展'},
         {'kind': 'assistant', 'id': 'second', 'text':
@@ -763,8 +795,17 @@ def running_chat(page, send, measure, widths):
 def add_menu(page, send, measure, widths):
     # 与截图相同的示例目录仅用于离线视觉测试；扩展代码读真实执行账号。
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True,
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsOfficialProtocol': True,
              'supportsSteer': True, 'access': 'full', 'running': []}
+    send({**SNAPSHOT, 'state': {**fresh, 'access': 'inherit'}, 'projectKey': 'access'})
+    expect(page.locator('#mode')).to_have_text('跟随 Codex')
+    page.locator('#mode').click()
+    expect(page.locator('#inheritAccess')).to_be_hidden()
+    page.locator('#options [data-access=ask]').click()
+    expect(page.locator('#mode')).to_have_text('请求批准')
+    page.locator('#mode').click()
+    page.locator('#inheritAccess').click()
+    expect(page.locator('#mode')).to_have_text('跟随 Codex')
     send({**SNAPSHOT, 'state': fresh, 'projectKey': 'add'})
     latest = lambda key: page.evaluate("key=>packets.filter(p=>p.type===key).at(-1)?.requestId", key)
     last = lambda: page.evaluate("packets.at(-1)")

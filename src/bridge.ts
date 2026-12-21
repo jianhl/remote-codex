@@ -14,10 +14,10 @@ import { ensurePrivate } from './paths';
 import { message } from './protocol';
 
 const args = process.argv.slice(2);
-const config = JSON.parse(readFileSync(join(__dirname, 'cli.json'), 'utf8')) as { executable: string };
 
 // 每个 CODEX_HOME 独立一个官方后台，隔离不同登录和测试环境。实际工程目录仍由官方会话决定。
 const { dir, socket, log } = endpoint(__dirname);
+const configFile = join(dir, 'cli.json');
 
 function connect(): Promise<WebSocket> {
   // 这是 Codex 内置的本地控制套接字。整个路径中没有额外 TCP 服务或公网端口。
@@ -30,20 +30,20 @@ function connect(): Promise<WebSocket> {
   });
 }
 
-async function openServer() {
+async function openServer(executable: string) {
   ensurePrivate(dir);
   try { return await connect(); }
   catch (e) {
     if (!['ENOENT', 'ECONNREFUSED'].includes((e as NodeJS.ErrnoException).code!)) throw e;
   }
   // 旧版本刚被市场移除时，已有服务仍可连接。只有需要启动进程才要求该文件存在。
-  if (!existsSync(config.executable)) throw new Error('请重新运行“启用官方界面常驻”以刷新 CLI 路径。');
+  if (!existsSync(executable)) throw new Error('请重新运行“启用官方界面常驻”以刷新 CLI 路径。');
   let failure: Error | undefined;
   // 保留官方传入的配置参数，唯一变动是让 app-server 自己持有持久的监听端点。
   const pass = args.filter(arg => arg !== '--stdio' && arg !== '--listen=stdio://');
   const i = pass.indexOf('--listen');
   if (i >= 0) pass.splice(i, 2);
-  detached({ dir, log }, ['/usr/bin/flock', '-n', '-F', join(dir, 'lock'), config.executable,
+  detached({ dir, log }, ['/usr/bin/flock', '-n', '-F', join(dir, 'lock'), executable,
     ...pass, '--listen', 'unix://' + socket], e => { failure = e; });
   for (let n = 0; n < 120; n++) {
     await delay(80);
@@ -54,18 +54,20 @@ async function openServer() {
 }
 
 async function main() {
+  if (!existsSync(configFile)) throw new Error('当前 CODEX_HOME 尚未配置启动器，请在对应窗口重新启用官方界面常驻。');
+  const { executable } = JSON.parse(readFileSync(configFile, 'utf8')) as { executable: string };
   const command = args.indexOf('app-server');
   const listen = args.indexOf('--listen');
   if (command < 0 || (listen >= 0 && args[listen + 1] !== 'stdio://')
       || args.some(x => x.startsWith('--listen=') && x !== '--listen=stdio://') || args.includes('--help')
       || ['daemon', 'proxy', 'generate-ts', 'generate-json-schema'].includes(args[command + 1])) {
     // 版本探测、登录等普通 CLI 调用保持原行为。
-    const child = spawn(config.executable, args, { stdio: 'inherit' });
+    const child = spawn(executable, args, { stdio: 'inherit' });
     child.once('error', e => { console.error(e.message); process.exitCode = 1; });
     child.once('exit', code => { process.exitCode = code ?? 1; });
     return;
   }
-  const ws = await openServer();
+  const ws = await openServer(executable);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let finished = false;
   const detach = () => {

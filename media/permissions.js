@@ -3,8 +3,9 @@ const $ = id => document.getElementById(id);
 const menu = $('options');
 const trigger = $('mode');
 const choices = [...menu.querySelectorAll('[data-access]')];
+const inherit = $('inheritAccess');
 const readOnly = document.querySelector('#info [data-access="readOnly"]');
-export const accessNames = { ask: '请求批准', auto: '帮我批准', full: '完全访问', readOnly: '只读', custom: '自定义' };
+export const accessNames = { ask: '请求批准', auto: '帮我批准', full: '完全访问', readOnly: '只读', custom: '自定义', inherit: '跟随 Codex' };
 const open = () => menu.matches(':popover-open');
 
 function place() {
@@ -20,10 +21,12 @@ export function setupPermissions(send, change) {
   let state;
   let draft;
   let pending;
-  const selected = () => draft ?? state?.access ?? (!state?.ready || state.supportsSettings ? 'full' : 'ask');
+  const selected = () => draft ?? state?.access ?? (state?.supportsOfficialProtocol ? 'inherit' : state?.supportsSettings ? 'full' : 'ask');
 
   function draw() {
     const access = selected();
+    inherit.hidden = !state?.supportsOfficialProtocol || !!state.threadId || !draft;
+    inherit.disabled = trigger.disabled;
     trigger.dataset.access = access;
     trigger.textContent = accessNames[access] || '自定义';
     trigger.title = '审批方式 · ' + trigger.textContent;
@@ -46,6 +49,13 @@ export function setupPermissions(send, change) {
     draw();
     trigger.focus();
   };
+  inherit.onclick = () => {
+    if (state.threadId || !state.supportsOfficialProtocol) return;
+    menu.hidePopover();
+    draft = undefined;
+    draw();
+    trigger.focus();
+  };
   $('permissionsHelp').onclick = () => { menu.hidePopover(); send('permissionsHelp'); };
   $('approvalSettings').onclick = () => send('approvalSettings');
   menu.addEventListener('toggle', () => {
@@ -55,7 +65,7 @@ export function setupPermissions(send, change) {
   menu.onkeydown = trigger.onkeydown = e => {
     if (!open() || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
     e.preventDefault();
-    const buttons = choices.filter(b => !b.disabled);
+    const buttons = [inherit, ...choices].filter(b => !b.hidden && !b.disabled);
     if (!buttons.length) return;
     const index = buttons.indexOf(document.activeElement);
     const next = index < 0 && e.key === 'ArrowUp' ? buttons.length - 1 :
@@ -81,7 +91,7 @@ export function setupPermissions(send, change) {
     selection() {
       // 不向旧后台暗示它已经拥有完全访问权限。
       if (!state.supportsSettings) return { readOnly: selected() === 'readOnly' };
-      return !state.threadId ? { access: selected() } : {};
+      return !state.threadId && selected() !== 'inherit' ? { access: selected() } : {};
     },
   };
 }

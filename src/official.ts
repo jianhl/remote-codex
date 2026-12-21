@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { join } from 'node:path';
-import { installBridge, launcher } from './runtime';
+import { installBridge, launcher, setBridgeEnabled } from './runtime';
 import { stopIdle } from './maintenance';
 import { compareVersion, latestVersion } from './updates';
 import { message } from './protocol';
@@ -52,10 +52,12 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
       // 保存 null 和没有设置这两种不同的情况。重复启用只刷新程序，不覆盖最初的备份。
       if (old !== launcher) await state.update(previous, { value: old });
       await config().update(cli, launcher, vscode.ConfigurationTarget.Global);
+      setBridgeEnabled(true);
     } else {
       const saved = state.get<{ value?: string | null }>(previous);
       if (!saved) throw new Error('此窗口没有原配置备份，请在最初启用常驻的远端恢复设置。');
       await config().update(cli, saved.value, vscode.ConfigurationTarget.Global);
+      setBridgeEnabled(false);
       await state.update(previous, undefined);
     }
     const restart = await vscode.window.showInformationMessage(
@@ -97,6 +99,7 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
   async function refresh() {
     if (!officialEnabled()) return;
     repair();
+    setBridgeEnabled(true);
     const installed = extension()!.packageJSON.version;
     const old = state.get<string>('official.installed');
     await state.update('official.installed', installed);
@@ -107,6 +110,7 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
   const command = (name: string, run: () => Promise<void>) => vscode.commands.registerCommand('remoteCodex.' + name,
     () => run().catch(e => vscode.window.showErrorMessage('Remote Codex · ' + message(e))));
   const updatePaths = () => void refresh().catch(e => vscode.window.showWarningMessage('Remote Codex · ' + message(e)));
+  let pointedAtBridge = process.platform === 'linux' && config().get(cli) === launcher;
   const timer = setInterval(() => void check(), 3600000);
   context.subscriptions.push(
     command('enableOfficial', () => change(true)),
@@ -123,7 +127,16 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
     }),
     vscode.extensions.onDidChange(updatePaths),
     vscode.workspace.onDidChangeConfiguration(ev => {
-      if (ev.affectsConfiguration('remoteCodex.executable')) updatePaths();
+      if (process.platform === 'linux' && ev.affectsConfiguration('chatgpt.cliExecutable')) {
+        // 用户也可能直接重置应用级 CLI 路径。撤销本窗口写过的启用标记，保留已经运行的任务。
+        const current = config().get(cli) === launcher;
+        if (pointedAtBridge && !current) {
+          try { setBridgeEnabled(false); }
+          catch (e) { void vscode.window.showWarningMessage('未能刷新常驻状态，' + message(e)); }
+        }
+        pointedAtBridge = current;
+        if (current) updatePaths();
+      } else if (ev.affectsConfiguration('remoteCodex.executable')) updatePaths();
       if (ev.affectsConfiguration('remoteCodex.updateChannel') || ev.affectsConfiguration('remoteCodex.checkForUpdates')) void check();
     }),
     { dispose: () => clearInterval(timer) },

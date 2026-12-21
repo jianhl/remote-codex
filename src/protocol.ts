@@ -1,3 +1,5 @@
+import type { Elicitation, FormAction } from './elicitation';
+import type { IdeContext } from './ideContext';
 import type { Usage } from './usage';
 
 export { version } from '../package.json';
@@ -19,13 +21,14 @@ export type ToolRef = { type: 'app' | 'plugin'; id: string };
 export type CatalogItem = ToolRef & { name: string; description: string; icon?: string };
 export type Attachment = FileRef | ToolRef | { type: 'sketch'; url: string };
 export interface Goal { objective: string; status: string }
-interface Submission { text: string; attachments?: Attachment[] }
+interface Submission { text: string; attachments?: Attachment[]; ide?: IdeContext }
 // 仅由扩展宿主根据 VS Code 的可见性事件和用户设置发送。不能把网页消息当作前端在线凭据。
 export interface Presence {
   type: 'presence';
   visible: boolean;
   timeoutSeconds: number;
   decision: Decision;
+  approvalMode?: 'official' | 'automatic';
   autoSelect?: boolean;
   autoSelectMode?: AutoSelectMode;
 }
@@ -33,16 +36,19 @@ export function validPresence(value: unknown): value is Presence {
   const p = value as Presence;
   return p?.type === 'presence' && typeof p.visible === 'boolean' && Number.isInteger(p.timeoutSeconds)
     && p.timeoutSeconds >= 1 && p.timeoutSeconds <= 3600 && (p.decision === 'accept' || p.decision === 'decline')
+    && (p.approvalMode === undefined || p.approvalMode === 'official' || p.approvalMode === 'automatic')
     && (p.autoSelect === undefined || typeof p.autoSelect === 'boolean')
     && (p.autoSelectMode === undefined || p.autoSelectMode === 'first' || p.autoSelectMode === 'model');
 }
 export type Action =
+  | FormAction
+  | { type: 'approvalOption'; token: string; index: number }
   | ({ type: 'send'; threadId: string | null; readOnly?: boolean } & Settings & Submission)
   | ({ type: 'goal'; threadId: string | null; objective: string | null } & Settings)
   | ({ type: 'settings'; threadId: string; turnId: string | null } & Settings)
   | ({ type: 'steer'; threadId: string; turnId: string } & Submission)
   | { type: 'answer'; token: string; answers: string[] | null }
-  | { type: 'reply'; token: string; answers: string[] | null }
+  | { type: 'reply'; token: string; answers: string[] | null; ide?: IdeContext }
   | { type: 'questionInput'; token: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
@@ -170,6 +176,8 @@ export interface ReplyCard {
   note?: string;
 }
 export interface Approval {
+  form?: Elicitation;
+  options?: { label: string; detail?: string; confirm?: boolean }[];
   autoSelect?: boolean;
   editing?: boolean;
   deadline?: number;
@@ -195,13 +203,15 @@ export interface State {
   // 同一工程的活动列表只有标题与待处理状态。每个窗口只接收自己选中线程的消息正文。
   running?: { id: string; title: string; pending?: 'approval' | 'question'; deadline?: number }[];
   serverTime?: number;
+  supportsOfficialProtocol?: boolean;
+  automaticApprovals?: boolean;
   supportsSettings?: boolean;
   supportsAdd?: boolean;
   goal?: Goal;
   plan?: boolean;
-  access?: Access | 'custom';
+  access?: Access | 'custom' | 'inherit';
   // 线程选择与执行中的有效设置可能不同，例如已选择完全访问，当前轮仍在工作区沙箱内。
-  live?: ModelDefaults & { access?: Access | 'custom'; plan?: boolean };
+  live?: ModelDefaults & { access?: Access | 'custom' | 'inherit'; plan?: boolean };
   settingsNote?: string;
   autoResult?: string;
   replyCard?: ReplyCard;
@@ -234,8 +244,8 @@ export interface State {
 }
 
 /** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
-export function needsServiceUpgrade(s: State, mapped = false) {
-  return !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
+export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
+  return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || (mapped && !s.supportsChangeText);
 }
 
@@ -296,6 +306,12 @@ export function validAction(value: unknown): value is Action {
           typeof a.serviceTier === 'string' && /^[\w.-]{1,64}$/.test(a.serviceTier));
     case 'steer': return typeof a.threadId === 'string' && typeof a.turnId === 'string'
       && validSubmission(a);
+    case 'elicit':
+      return typeof a.token === 'string' && !!a.token && ['accept', 'decline', 'cancel'].includes(a.action)
+        && (a.values === undefined || Array.isArray(a.values) && a.values.length <= 64
+          && JSON.stringify(a.values).length <= 128000);
+    case 'approvalOption':
+      return typeof a.token === 'string' && !!a.token && Number.isSafeInteger(a.index) && a.index >= 0;
     case 'questionInput': return typeof a.token === 'string' && !!a.token && a.token.length <= 128;
     case 'reply':
     case 'answer': return typeof a.token === 'string' && (a.answers === null ||

@@ -65,7 +65,7 @@
             <button id="add" title="添加" aria-label="添加" popovertarget="addMenu"
               aria-controls="addMenu" aria-expanded="false" aria-haspopup="dialog" disabled></button>
             <button id="mode" title="审批方式" aria-label="审批方式" popovertarget="options"
-              aria-controls="options" aria-expanded="false" aria-haspopup="dialog" disabled>完全访问</button>
+              aria-controls="options" aria-expanded="false" aria-haspopup="dialog" disabled>跟随 Codex</button>
             <button id="planMode" aria-label="关闭计划模式" hidden><span>计划</span></button>
             <div class="grow"></div>
             <button id="model" title="选择模型和推理强度" aria-label="模型与推理强度" popovertarget="modelMenu"
@@ -86,7 +86,7 @@
       <section id="info"><h2>常驻服务</h2><dl></dl>
         <div class="access-more">
           <button data-access="readOnly" title="只读沙箱，禁止直接写入">只读</button>
-          <button id="approvalSettings" title="更改自动处理的等待时间和默认决定">审批超时设置</button>
+          <button id="approvalSettings" title="设置审批方式和可选超时操作">审批设置</button>
         </div>
         <button id="editor">在编辑器中打开聊天</button>
       </section>
@@ -97,6 +97,7 @@
       <span id="modeTitle">应如何批准 Codex 操作？</span>
       <button id="permissionsHelp">了解更多</button>
     </div>
+    <button id="inheritAccess" hidden><span>跟随 Codex<small>清除新聊天的权限选择</small></span></button>
     <button data-access="ask"><span>请求批准<small>编辑外部文件和使用互联网时始终询问</small></span></button>
     <button data-access="auto"><span>帮我批准<small>仅对检测到的风险操作请求批准</small></span></button>
     <button data-access="full" title="远程连接时，权限作用于实际执行 Codex 的主机"><span>完全访问权限<small>可不受限制地访问互联网和你电脑上的任何文件</small></span></button>

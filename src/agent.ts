@@ -2,6 +2,7 @@ import { createServer, type Socket } from 'node:net';
 import { closeSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { AppServer } from './rpc';
+import { validIde } from './ideContext';
 import { Session } from './session';
 import { message, validAction, validPresence, validQuery, type Packet } from './protocol';
 import { pipeToken, projectPaths, tryMacLock } from './paths';
@@ -70,7 +71,7 @@ const server = createServer(client => {
   lines.on('error', () => client.destroy());
   lines.on('line', line => {
     // 允许已认证客户端附带有限大小的 PNG 草图。普通工程文件只传相对路径。
-    if (line.length > (clients.has(client) ? 3600000 : 210000)) return client.destroy();
+    if (line.length > (clients.has(client) ? 4400000 : 210000)) return client.destroy();
     // Windows 本机管道在核对私有凭证前不发送快照，不允许执行任何操作。
     if (!clients.has(client)) {
       if (!token || line !== token) return client.destroy();
@@ -82,13 +83,16 @@ const server = createServer(client => {
     catch { return client.destroy(); }
     if (!Number.isSafeInteger(packet?.id)) return client.destroy();
     const { id, action } = packet;
+    if (action?.ide !== undefined && !validIde(action.ide))
+      return send(client, { type: 'ack', id, error: '编辑器上下文无效，请重新发送。' });
     if (validPresence(action) && !closing) {
       session.presence(client, action);
       send(client, { type: 'ack', id });
       return;
     }
     // 人工回复与截止时间竞争，不能让另一个窗口的历史加载或模型更新耗尽处理时间。
-    if (!closing && validAction(action) && (action.type === 'answer' || action.type === 'decide' || action.type === 'questionInput')) {
+    if (!closing && validAction(action) && (action.type === 'answer' || action.type === 'decide'
+      || action.type === 'approvalOption' || action.type === 'elicit' || action.type === 'questionInput')) {
       void session.act(action, client).then(() => {
         broadcast();
         send(client, { type: 'ack', id });
@@ -160,7 +164,9 @@ server.listen(paths.socket, () => {
     schedule(id === undefined && /\/(delta|outputDelta)$/.test(method) ? params.threadId : undefined);
   }, reason => {
     if (!closing) shutdown(reason);
-  });
+  }, process.argv[5] === '--analytics-default-enabled');
   session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule);
-  void rpc.initialize().then(() => session.restore()).then(() => broadcast()).catch(e => shutdown(message(e)));
+  const alternate = process.platform === 'linux'
+    ? projectPaths(paths.cwd, undefined, !paths.shared, false).index : undefined;
+  void rpc.initialize().then(() => session.restore(alternate)).then(() => broadcast()).catch(e => shutdown(message(e)));
 });

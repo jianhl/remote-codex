@@ -74,7 +74,9 @@ test('模型设置随当前会话同步，保留标准速度的 null，拒绝无
   await assert.rejects(session.act({ ...send, effort: 'unknown' }), /强度/);
   assert.equal(session.state.threadId, null);
   await session.act(send);
-  assert.deepEqual(requests[0], { threadId: 'thread', input: [{ type: 'text', text: '运行', text_elements: [] }],
+  const id = (requests[0] as { clientUserMessageId: string }).clientUserMessageId;
+  assert.match(id, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(requests[0], { threadId: 'thread', additionalContext: {}, clientUserMessageId: id, input: [{ type: 'text', text: '运行', text_elements: [] }],
     model: 'example', effort: 'max', serviceTier: 'priority' });
   const active = () => [session.state.model, session.state.effort, session.state.serviceTier];
   assert.deepEqual(active(), ['example', 'max', 'priority']);

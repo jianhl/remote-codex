@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -132,19 +132,42 @@
     "configuration": {
       "title": "Remote Codex",
       "properties": {
+        "remoteCodex.ideContext": {
+          "type": "string",
+          "scope": "machine",
+          "enum": ["project", "off", "includeMapped"],
+          "default": "project",
+          "enumDescriptions": [
+            "发送当前工程的活动文件路径、选区和最近 5 个已打开标签。手工映射工程除外。",
+            "关闭自动上下文。仍可手动附加文件和选区。",
+            "手工配置了 SSH 或 WSL 映射时，也将本地工程的上下文发送给执行主机。"
+          ],
+          "description": "发送和追加消息时向 Codex 提供编辑器上下文。"
+        },
+        "remoteCodex.approvalMode": {
+          "type": "string",
+          "scope": "machine",
+          "enum": ["official", "automatic"],
+          "default": "official",
+          "enumDescriptions": [
+            "等待人工审批和阻塞提问。非阻塞工具提问 90 秒未回答时提交空答案。",
+            "仅在独立工作台启用下方配置的超时审批和自动选择。共享官方后台时始终使用官方规则。"
+          ],
+          "description": "处理 Codex 审批和提问的方式。更改对新请求生效。"
+        },
         "remoteCodex.approvalTimeoutSeconds": {
           "type": "integer",
           "scope": "machine",
           "minimum": 1,
           "maximum": 3600,
           "default": 10,
-          "description": "工作台可见时，审批和问题等待人工处理的秒数。选择题按当前会话判断可见性，输入或改选会取消本题倒计时。没有可见工作台时立即执行默认操作。修改只影响新的请求。"
+          "description": "自动模式下工作台可见时，审批和问题等待人工处理的秒数。选择题按当前会话判断可见性，输入或改选会取消本题倒计时。没有可见工作台时立即执行默认操作。修改只影响新的请求。"
         },
         "remoteCodex.approvalAutoSelect": {
           "type": "boolean",
           "scope": "machine",
           "default": true,
-          "description": "超时后自动选择选项。普通回复选中后等待确认，工具提问直接提交。关闭后普通回复仅手动选择，工具提问沿用推荐项或首项。自由文本和敏感问题不会自动填写。"
+          "description": "自动模式下，超时后自动选择选项。普通回复选中后等待确认，工具提问直接提交。关闭后普通回复仅手动选择，工具提问沿用推荐项或首项。自由文本和敏感问题不会自动填写。"
         },
         "remoteCodex.approvalAutoSelectMode": {
           "type": "string",
@@ -169,7 +192,7 @@
             "拒绝本次。"
           ],
           "default": "accept",
-          "description": "超时或没有可见工作台时对普通审批执行的操作。要求本人确认或操作详情不完整时始终拒绝自动授权。"
+          "description": "自动模式下，超时或没有可见工作台时对普通审批执行的操作。要求本人确认或操作详情不完整时始终拒绝自动授权。"
         },
         "remoteCodex.executable": {
           "type": "string",
@@ -262,15 +285,16 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "tsc --noEmit && node --check media/workbench.js && node --check media/questions.js && node --check media/usage.js && node --check media/modelPicker.js && node --check media/permissions.js && node --check media/images.js && node --check media/addMenu.js && node --check media/sketch.js",
+    "check": "tsc --noEmit && node --check media/workbench.js && node --check media/questions.js && node --check media/elicitation.js && node --check media/usage.js && node --check media/modelPicker.js && node --check media/permissions.js && node --check media/images.js && node --check media/addMenu.js && node --check media/sketch.js",
     "test": "npm run check && npm run build && node --import tsx --test test/*.test.ts",
     "test:wsl": "npm run build && node --import tsx test/remote.ts wsl",
     "test:ssh": "npm run build && node --import tsx test/remote.ts ssh",
     "vscode:prepublish": "npm run check && npm run build",
     "package": "vsce package --no-dependencies",
-    "test:official": "npm run build && node --import tsx test/official.ts",
+    "test:official": "npm run build && node --import tsx test/official.ts && node --import tsx test/interop.ts",
     "test:ui": "npm run build && python3 test/webview.py",
     "test:desktop": "node --import tsx test/desktop.ts",
+    "test:official-desktop": "node --require tsx/cjs test/official-desktop.cjs",
     "test:shared": "npm run build && node --import tsx test/shared.ts",
     "test:live": "npm run build && node --import tsx test/live.ts",
     "test:upgrade": "npm run build && node --import tsx test/upgrade.ts",

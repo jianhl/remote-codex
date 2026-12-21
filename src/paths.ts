@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 export function projectPaths(folder: string, home = homedir(), shared = false, create = true) {
   const windows = process.platform === 'win32';
   const cwd = windows ? realpathSync.native(folder) : realpathSync(folder);
-  // 官方桥接与独立模式分别保存上次选择的线程。运行中的服务优先于模式偏好。
+  // 模式之间的套接字和锁按原位置查找，切换时从最近更新的索引恢复，运行中的服务优先。
   const defaultHome = join(home, '.codex');
   const store = resolve(process.env.CODEX_HOME || defaultHome);
   // 默认目录沿用原来的路径摘要。显式切换账号存储时，即使仍在同一个仓库也必须隔离。
