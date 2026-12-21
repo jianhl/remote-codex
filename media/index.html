@@ -34,7 +34,9 @@
         <div id="timeline"></div>
       </div>
       <footer>
-        <div id="alert" role="alert" hidden><span></span><button id="reconnect">重新连接</button></div>
+        <div id="alert" role="alert" hidden>
+          <span></span><button id="retryThread" hidden>重试接续</button><button id="reconnect">重新连接</button>
+        </div>
         <button id="otherRequest" hidden></button>
         <div id="autoResult" role="status" hidden></div>
         <div id="approvals" aria-live="polite"></div>
@@ -56,7 +58,6 @@
           </button>
           <div class="grow"></div>
           <button id="project" title="查看工程会话"></button>
-          <button id="choose" title="切换工程" hidden>切换</button>
         </div>
         <div id="composer">
           <div id="attachments"></div>
@@ -175,7 +176,10 @@
     </div>
   </section>
   <dialog id="pictureViewer" aria-label="图片预览">
-    <div><span></span><button id="closePicture" aria-label="关闭图片">✕</button></div>
+    <div>
+      <span></span><button id="downloadPicture" type="button" aria-label="下载图片">下载</button>
+      <button id="closePicture" aria-label="关闭图片">✕</button>
+    </div>
     <div id="pictureCanvas"><img alt=""></div>
   </dialog>
   <!-- 浏览器原生浮层负责 Esc、外部点击和焦点返回，避免用量菜单挤压输入框或覆盖在工程对话框上。 -->

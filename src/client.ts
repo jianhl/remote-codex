@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { ensurePrivate, pipeToken, projectPaths, tryMacLock, type Paths } from './paths';
-import { idleForUpgrade, needsServiceUpgrade, type Action, type Answer, type Packet, type Presence, type Query, type State } from './protocol';
+import { idleForUpgrade, needsServiceUpgrade, type Action, type Answer, type Packet, type Presence, type Query, type State, type WorkspaceUpdate } from './protocol';
 
 interface Waiting {
   resolve(answer?: Answer): void;
@@ -55,7 +55,7 @@ export class Client {
     return new Client(socket, socket, () => socket.destroy(), onState, onClose);
   }
 
-  send(action: Action | Query | Presence): Promise<Answer | undefined> {
+  send(action: Action | Query | Presence | WorkspaceUpdate): Promise<Answer | undefined> {
     if (!this.output.writable) return Promise.reject(new Error('服务尚未连接'));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
@@ -74,7 +74,7 @@ export type Start = () => { executable: string; agentFile: string; analytics?: b
 const execute = promisify(execFile);
 
 function projectLock(paths: Paths) {
-  return paths.shared ? projectPaths(paths.cwd, dirname(dirname(paths.dir))).lock : paths.lock;
+  return paths.shared ? projectPaths(paths.cwd, dirname(dirname(paths.dir)), false, true, paths.workspace).lock : paths.lock;
 }
 
 /** 更新扩展不会替换常驻的 Node 进程。只允许执行端对已确认的那一个旧进程请求正常退出。
@@ -89,7 +89,8 @@ async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected
     const s = await new Promise<State | undefined>(resolve => {
       control = new Client(socket, socket, () => socket.destroy(), resolve, () => resolve(undefined));
     });
-    if (!s || s.cwd !== paths.cwd || !needsServiceUpgrade(s, mapped, paths.shared) || !idleForUpgrade(s)) return;
+    if (!s || (paths.workspace ? s.workspace?.id !== paths.workspace.id : s.cwd !== paths.cwd) ||
+      !needsServiceUpgrade(s, mapped, paths.shared) || !idleForUpgrade(s)) return;
     // 映射窗口首次接入时还没有旧 PID，仅允许在刚读取快照的同一连接上迁移独立服务。
     if (expected !== undefined ? s.pid !== expected : !paths.shared || s.shared !== false) return;
     // CLI 已被移动、路径失效或中转端漏装 agent 时保留原进程，仍可用旧功能。
@@ -115,7 +116,7 @@ async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected
  */
 export async function projectSocket(paths: Paths, start?: Start, upgradePid?: number, mapped = false) {
   const other = process.platform === 'linux'
-    ? projectPaths(paths.cwd, dirname(dirname(paths.dir)), !paths.shared, false) : undefined;
+    ? projectPaths(paths.cwd, dirname(dirname(paths.dir)), !paths.shared, false, paths.workspace) : undefined;
   const dial = (address: string) => new Promise<Socket>((resolve, reject) => {
     const socket = createConnection(address);
     socket.once('error', reject);
@@ -184,7 +185,8 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
 function launch(paths: Paths, options: ReturnType<Start>, onError: (e: Error) => void) {
   // VS Code Remote 自带 Node，可直接运行随 VSIX 打包的常驻入口。无需在目标机器安装 npm。
   const command = [process.execPath, options.agentFile, options.executable, paths.cwd,
-    paths.shared ? 'official' : 'standalone', ...(options.analytics ? ['--analytics-default-enabled'] : [])];
+    paths.shared ? 'official' : 'standalone', options.analytics ? '--analytics-default-enabled' : '',
+    ...(paths.workspace ? [JSON.stringify(paths.workspace)] : [])];
   if (process.platform === 'linux') {
     // 两种模式保留各自的历史索引，但同一工程只能有一个持锁的 Remote Codex 执行者。
     command.unshift('/usr/bin/flock', '-n', '-F', projectLock(paths));

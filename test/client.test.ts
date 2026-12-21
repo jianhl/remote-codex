@@ -17,11 +17,18 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade({ ...idle, supportsSettings: true, supportsAdd: true, supportsChangeText: true }));
   const previous = { ...idle, supportsSettings: true, supportsAdd: true, supportsQuestionCards: true };
   assert.ok(needsServiceUpgrade(previous));
-  const current = { ...previous, supportsFirstChoice: true, supportsOfficialProtocol: true };
+  const directoryOnly = { ...previous, supportsFirstChoice: true, supportsOfficialProtocol: true };
+  assert.ok(needsServiceUpgrade(directoryOnly));
+  const beforeWriterFix = { ...directoryOnly, supportsWorkspaceScope: true };
+  assert.ok(needsServiceUpgrade(beforeWriterFix));
+  const beforeEntryImages = { ...beforeWriterFix, supportsWriterConflict: true };
+  assert.ok(needsServiceUpgrade(beforeEntryImages));
+  const current = { ...beforeEntryImages, supportsEntryImages: true };
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
   assert.ok(!needsServiceUpgrade({ ...current, supportsChangeText: true }, true));
   assert.ok(!idleForUpgrade(JSON.parse(JSON.stringify({ ...idle, turnId: undefined }))));
+  assert.ok(idleForUpgrade({ ...idle, writerConflict: true, tasks: [{ id: 'v', status: 'inProgress', entries: [] }] }));
   for (const busy of [
     { ready: false }, { pid: 0 }, { turnId: 'v1' },
     { approvals: [{ token: 't', title: '', detail: '', reason: '', turnId: 'v1' }] },

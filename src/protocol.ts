@@ -1,6 +1,7 @@
 import type { Elicitation, FormAction } from './elicitation';
 import type { IdeContext } from './ideContext';
 import type { Usage } from './usage';
+import type { WorkspaceScope } from './workspace';
 
 export { version } from '../package.json';
 
@@ -16,11 +17,12 @@ export interface Settings {
   access?: Access;
   plan?: boolean;
 }
-export type FileRef = { type: 'file' | 'folder'; path: string };
+export type FileRef = { type: 'file' | 'folder'; path: string; root?: string };
 export type ToolRef = { type: 'app' | 'plugin'; id: string };
 export type CatalogItem = ToolRef & { name: string; description: string; icon?: string };
 export type Attachment = FileRef | ToolRef | { type: 'sketch'; url: string };
 export interface Goal { objective: string; status: string }
+export type WorkspaceUpdate = { type: 'workspace'; workspace: WorkspaceScope };
 interface Submission { text: string; attachments?: Attachment[]; ide?: IdeContext }
 // 仅由扩展宿主根据 VS Code 的可见性事件和用户设置发送。不能把网页消息当作前端在线凭据。
 export interface Presence {
@@ -61,15 +63,18 @@ export type Query =
   | { type: 'models' }
   | { type: 'plugins'; threadId: string | null }
   | { type: 'apps'; threadId: string | null }
-  | { type: 'files'; directory: string; search?: string }
-  // 仅允许扩展宿主从已确认的 Markdown 引用构造，网页不能直接发此查询。
-  | { type: 'image'; source: string }
+  | { type: 'files'; directory: string; root?: string; search?: string }
+  // 仅允许扩展宿主从已确认的会话记录构造图片查询。
+  | { type: 'image'; source: string; project?: string; cwd?: string }
+  | { type: 'entryImage'; threadId: string; turnId: string; entryId: string; index: number }
   // 本地映射的工程文件由宿主根据变更记录定位，只向发起请求的编辑器返回正文。
-  | { type: 'changeText'; path: string }
+  | { type: 'changeText'; path: string; root?: string }
   | { type: 'projects'; cursor: string | null }
   | { type: 'browse'; cursor: string | null; project?: string; find?: string }
   | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
 export interface Project {
+  id?: string;
+  workspaceFile?: string;
   cwd: string;
   name: string;
   count: number;
@@ -102,8 +107,8 @@ export type Answer =
   | { type: 'image'; mime: string; base64: string }
   | { type: 'changeText'; text: string | null }
   | { type: 'projects'; projects: Project[]; next: string | null }
-  | { type: 'page'; cwd: string; rows: Summary[]; next: string | null }
-  | { type: 'preview'; cwd: string; threadId: string; tasks: Task[]; next: string | null };
+  | { type: 'page'; cwd: string; project?: string; rows: Summary[]; next: string | null }
+  | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
 
 export function validQuery(value: unknown): value is Query {
   if (!value || typeof value !== 'object') return false;
@@ -111,10 +116,14 @@ export function validQuery(value: unknown): value is Query {
   if (q.type === 'models' || q.type === 'usage') return true;
   if (q.type === 'plugins' || q.type === 'apps')
     return q.threadId === null || typeof q.threadId === 'string' && !!q.threadId && q.threadId.length <= 256;
-  if (q.type === 'files') return (q.directory === '' || validPath(q.directory)) &&
+  if (q.type === 'files') return (q.directory === '' || validPath(q.directory)) && validRoot(q.root) &&
     (q.search === undefined || typeof q.search === 'string' && !!q.search.trim() && q.search.length <= 256);
-  if (q.type === 'image') return typeof q.source === 'string' && !!q.source && q.source.length <= 8192;
-  if (q.type === 'changeText') return validPath(q.path);
+  if (q.type === 'image') return typeof q.source === 'string' && !!q.source && q.source.length <= 8192 &&
+    (q.project === undefined || typeof q.project === 'string') && validRoot(q.cwd);
+  if (q.type === 'entryImage') return [q.threadId, q.turnId, q.entryId].every(id =>
+    typeof id === 'string' && id.length > 0 && id.length <= 256) &&
+    Number.isSafeInteger(q.index) && q.index >= 0 && q.index < 16;
+  if (q.type === 'changeText') return validPath(q.path) && validRoot(q.root);
   if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
   if (q.type === 'browse' && q.find !== undefined && typeof q.find !== 'string') return false;
   if (q.type === 'browse' || q.type === 'projects') return q.cursor === null || typeof q.cursor === 'string';
@@ -139,6 +148,8 @@ export interface Entry {
   output?: string;
   changes?: FileChange[];
   questions?: { title: string; options?: string[] | null }[];
+  // 图片字节只按需读取。快照只发送名称和可在当前工程读取的文件引用。
+  pictures?: { name: string; source?: string }[];
   phase?: string;
   status?: string;
 }
@@ -224,12 +235,18 @@ export interface State {
   supportsQuestionCards?: boolean;
   supportsFirstChoice?: boolean;
   supportsServiceTier?: boolean;
+  supportsWorkspaceScope?: boolean;
+  supportsWriterConflict?: boolean;
+  supportsEntryImages?: boolean;
+  // 会话已在其他 Codex 进程打开。当前连接只有磁盘上的历史快照。
+  writerConflict?: true;
   connections?: number;
   executionHost?: string;
   shared?: boolean;
   pid: number;
   codexPid?: number;
   cwd: string;
+  workspace?: WorkspaceScope;
   ready: boolean;
   threadId: string | null;
   turnId: string | null;
@@ -246,14 +263,15 @@ export interface State {
 /** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
-    || (mapped && !s.supportsChangeText);
+    || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */
 export function idleForUpgrade(s: State) {
   return s.ready === true && Number.isSafeInteger(s.pid) && s.pid > 0 && s.turnId === null
     && Array.isArray(s.approvals) && !s.approvals.length && !s.running?.length
-    && Array.isArray(s.tasks) && !s.tasks.some(t => t.status === 'inProgress') && s.goal?.status !== 'active';
+    && Array.isArray(s.tasks) && (s.writerConflict === true || !s.tasks.some(t => t.status === 'inProgress'))
+    && s.goal?.status !== 'active';
 }
 export type Packet =
   | { type: 'state'; state: State }
@@ -269,13 +287,19 @@ export function validPath(path: unknown): path is string {
     && path.split('/').every(part => !!part && part !== '.' && part !== '..');
 }
 
+function validRoot(root: unknown) {
+  // 使用前还需与实际工作区根目录精确核对。
+  return root === undefined || typeof root === 'string' && !!root && root.length <= 4096 && !/[\x00-\x1f]/.test(root);
+}
+
 function validSubmission({ text, attachments }: Submission) {
   if (typeof text !== 'string' || text.length > 32000) return false;
   if (attachments === undefined) return !!text.trim();
   if (!Array.isArray(attachments) || attachments.length > 16 || !text.trim() && !attachments.length) return false;
   let bytes = 0;
   return attachments.every(a => {
-    if (a?.type === 'file' || a?.type === 'folder') return validPath(a.path);
+    if (a?.type === 'file' || a?.type === 'folder') return validRoot(a.root) &&
+      (validPath(a.path) || a.type === 'folder' && a.path === '' && !!a.root);
     if (a?.type === 'app' || a?.type === 'plugin') return typeof a.id === 'string' && /^[\w.@-]{1,256}$/.test(a.id);
     if (a?.type !== 'sketch' || typeof a.url !== 'string') return false;
     bytes += a.url.length;

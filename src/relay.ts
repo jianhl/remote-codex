@@ -17,7 +17,7 @@ async function main() {
     : request.folder;
   if (!isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error('目标工程目录无效');
   const bridge = bridgeForProject(request.executable);
-  const paths = projectPaths(cwd, undefined, !!bridge);
+  const paths = projectPaths(cwd, undefined, !!bridge, true, request.workspace);
   const socket = await projectSocket(paths, request.stop ? undefined : () => ({
     agentFile: join(__dirname, 'agent.cjs'),
     executable: bridge ?? findCodex({ setting: request.executable, preferBundled: true }),

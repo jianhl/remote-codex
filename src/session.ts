@@ -14,7 +14,9 @@ import { History, submittedAt } from './history';
 import { readUsage, type Usage } from './usage';
 import { normalizedTier, readModels, validateSelection } from './models';
 import { readProjectImage } from './images';
+import { pictureReferences, readEntryImage } from './itemImages';
 import { workspaceText } from './comparison';
+import { resolveWorkspace, workspaceOwners, type WorkspaceScope } from './workspace';
 
 interface ThreadResult extends WireAccess {
   collaborationMode?: { mode: string } | null;
@@ -25,6 +27,13 @@ interface ThreadResult extends WireAccess {
   thread: { id: string; cwd: string; turns?: WireTurn[] };
 }
 
+function hasActiveWriter(error: unknown, threadId: string) {
+  const conflict = /\bthread (\S+) already has (?:an active|a live local) writer\b/i.exec(message(error));
+  return conflict?.[1] === threadId;
+}
+
+const occupiedThread = '此会话仍由另一个 Codex 窗口或后台打开，当前显示只读历史。原窗口退出该会话后，可以重试接续。';
+
 function clipped(text: string, max = 48000) {
   return text.length > max ? '…（前文已折叠）\n' + text.slice(-max) : text;
 }
@@ -32,10 +41,11 @@ function clipped(text: string, max = 48000) {
 /** 历史和实时事件共用同一套展示规则，防止重启后角色、命令输出或文件差异丢失。 */
 function entry(item: WireItem): Entry | undefined {
   const { id, status } = item;
+  const pictures = pictureReferences(item);
   switch (item.type) {
     case 'userMessage': return { id, kind: 'user', clientId: item.clientId ?? undefined,
       startedAtMs: item.startedAtMs ?? undefined, text: clipped((item.content ?? [])
-      .filter(x => x.type === 'text').map(x => x.text).join('\n')) };
+      .filter(x => x.type === 'text').map(x => x.text).join('\n')), pictures };
     case 'agentMessage': return { id, kind: 'assistant', phase: item.phase, text: clipped(item.text ?? ''),
       ...(item.questions?.length && { questions: item.questions }) };
     case 'plan': return { id, kind: 'plan', text: clipped(item.text ?? '') };
@@ -51,8 +61,13 @@ function entry(item: WireItem): Entry | undefined {
         output: clipped(patch), changes: patch.length > 48000 ? undefined : changes };
     }
     case 'mcpToolCall': return {
-      id, kind: 'tool', status, text: [item.server, item.tool].filter(Boolean).join(' / '),
+      id, kind: 'tool', status, text: [item.server, item.tool].filter(Boolean).join(' / '), pictures,
     };
+    case 'imageView': return { id, kind: 'tool', text: '查看图片', pictures };
+    case 'imageGeneration': return { id, kind: 'tool', text: '生成图片', status, pictures };
+    case 'dynamicToolCall':
+    case 'functionCallOutput':
+      return pictures ? { id, kind: 'tool', text: item.tool ?? item.name ?? '工具图片', status, pictures } : undefined;
     default: return undefined; // 内部推理、元数据和未知类型不投递到视图
   }
 }
@@ -85,26 +100,29 @@ export class Session {
   private active: State;
   get state() { return this.active; }
   private readonly views = new Map<object, State>();
+  private readonly scopes = new Map<object, WorkspaceScope>();
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
   readonly approvals: Approvals;
   private readonly replies: Replies;
   private readonly discovered = new Map<string, string>();
-  private readonly projects = new Set<string>();
+  private readonly projects = new Map<string, { cwd: string; workspace?: WorkspaceScope }>();
   private readingUsage?: Promise<Usage>;
-  private catalog?: Awaited<ReturnType<typeof readModels>>;
-  private readingModels?: ReturnType<typeof readModels>;
+  private readonly catalogs = new Map<string, Awaited<ReturnType<typeof readModels>>>();
+  private readonly readingModels = new Map<string, ReturnType<typeof readModels>>();
   // 有些 App Server 在 turn/start 的响应前就已通知实际生效的设置，后来的确认不能覆盖它。
   private readonly versions = new WeakMap<State, number>();
   private readonly deferred = new WeakMap<State, Settings>();
   private readonly history: History;
   private readonly additions: Additions;
+  private readonly workspaceAdditions = new WeakMap<WorkspaceScope, Additions>();
   private readonly disabledPlugins = new WeakMap<State, string[]>();
   // 读历史期间仍可能收到当前线程的消息。等快照就绪后再合并，避免以历史覆盖最新状态。
   private loading?: { id: string; events: [string, Params, Id?][] };
 
   constructor(private readonly rpc: Rpc, cwd: string, private readonly index: string, codexPid?: number,
-    private readonly shared = false, changed = () => {}) {
+    private readonly shared = false, changed = () => {}, private workspace?: WorkspaceScope,
+    private readonly workspaceIndexes?: string) {
     this.history = new History(rpc);
     this.additions = new Additions(rpc, cwd);
     this.approvals = new Approvals(rpc, changed);
@@ -113,11 +131,40 @@ export class Session {
     this.active.ready = false;
   }
 
+  private get folder() { return this.workspace?.roots[0] ?? this.state.cwd; }
+  private get project() { return this.workspace?.id ?? this.folder; }
+
+  updateWorkspace(scope: WorkspaceScope, client?: object) {
+    if (client && !this.views.has(client)) throw new Error('窗口已断开。');
+    if (!this.workspace || this.workspace.id !== scope?.id) throw new Error('会话所属的工作区不一致。');
+    const workspace = resolveWorkspace(scope);
+    if (JSON.stringify(this.workspace) !== JSON.stringify(workspace)) {
+      this.workspace = workspace;
+      if (existsSync(this.index)) this.save(this.active);
+    }
+    if (client) this.scopes.set(client, this.workspace);
+  }
+
+  private scope(client?: object) { return (client && this.scopes.get(client)) || this.workspace; }
+
+  private addMenu(scope?: WorkspaceScope) {
+    if (!scope) return this.additions;
+    let additions = this.workspaceAdditions.get(scope);
+    if (!additions) {
+      additions = new Additions(this.rpc, scope.roots[0], scope.roots);
+      this.workspaceAdditions.set(scope, additions);
+    }
+    return additions;
+  }
+
   private blank(cwd: string, codexPid?: number, history: State['history'] = []): State {
     return { cwd, pid: process.pid, agentVersion: version, codexPid, shared: this.shared, executionHost: process.env.WSL_DISTRO_NAME || hostname(),
       history, ready: true, threadId: null, turnId: null,
       supportsOfficialProtocol: true, supportsUsage: true, supportsSubmissionTime: true, supportsSteer: true, supportsSettings: true, supportsAdd: true,
       supportsImages: true, supportsChangeText: true, supportsQuestionCards: true, supportsFirstChoice: true, supportsServiceTier: true,
+      supportsWorkspaceScope: true,
+      supportsWriterConflict: true,
+      supportsEntryImages: true,
       access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
   }
 
@@ -155,6 +202,7 @@ export class Session {
   }
   detach(client: object) {
     this.views.delete(client);
+    this.scopes.delete(client);
     if (this.presences.delete(client)) this.refreshPresence();
     this.prune();
   }
@@ -173,6 +221,7 @@ export class Session {
 
   snapshot(client: object): State {
     const s = this.views.get(client) ?? this.active;
+    const workspace = this.scope(client);
     const running: NonNullable<State['running']> = [];
     for (const [id, thread] of this.threads) {
       if (!thread.turnId && !thread.approvals.length && thread.goal?.status !== 'active') continue;
@@ -181,7 +230,9 @@ export class Session {
       running.push({ id, title: first?.text.trim().slice(0, 100) || '正在执行的会话',
         pending: a && (a.questions ? 'question' : 'approval'), deadline: a?.deadline });
     }
-    return { ...s, ready: this.active.ready, automaticApprovals: !this.shared && this.approvals.automatic, connections: this.views.size, running, serverTime: Date.now() };
+    return { ...s, workspace, cwd: (s.threadId ? undefined : workspace?.roots[0]) ?? s.cwd,
+      ready: this.active.ready, automaticApprovals: !this.shared && this.approvals.automatic,
+      connections: this.views.size, running, serverTime: Date.now() };
   }
 
   async restore(alternate?: string) {
@@ -190,12 +241,13 @@ export class Session {
       statSync(alternate).mtimeMs > statSync(this.index).mtimeMs) ? alternate : this.index;
     if (existsSync(index)) {
       const data = JSON.parse(readFileSync(index, 'utf8'));
-      if (data.cwd !== this.state.cwd || !Array.isArray(data.history)) throw new Error('项目绑定损坏或路径不匹配');
+      const matches = this.workspace ? data.workspace?.id === this.workspace.id : data.cwd === this.state.cwd;
+      if (!matches || !Array.isArray(data.history)) throw new Error('项目绑定损坏或路径不匹配');
       // 旧索引的时间可能是一次点击。保留归属关系，但绝不将这样的时间用作提交时间。
       this.state.history = data.submissionTimes ? data.history : data.history.map(({ id }: { id: string }) => ({ id, updated: 0 }));
       if (data.active) {
         // 上次打开的外部 CLI 会话未必在本地发送过消息。恢复仍须通过 thread/read 校验所属目录。
-        this.discovered.set(data.active, this.state.cwd);
+        this.discovered.set(data.active, this.project);
         try { await this.resume(data.active, this.active); }
         catch (error) {
           // 保留原 ID，禁止下一条消息在用户不知情时落入一个新的空线程。
@@ -215,7 +267,7 @@ export class Session {
       if (i !== -1) history.splice(i, 1);
       history.unshift({ id: threadId, updated: submitted });
     }
-    const data = { cwd, active: this.active.threadId, submissionTimes: true, history };
+    const data = { cwd, workspace: this.workspace, active: this.active.threadId, submissionTimes: true, history };
     // 先写临时文件，再在同一文件系统内原子替换。索引里不另存对话、审批内容或密钥。
     writeFileSync(this.index + '.tmp', JSON.stringify(data), { mode: 0o600 });
     renameSync(this.index + '.tmp', this.index);
@@ -239,16 +291,18 @@ export class Session {
     this.replies.show(s);
   }
 
-  /** 全局视图按目录聚合。只把路径、工程名、时间和本页计数发给请求窗口，不广播其他工程的消息。 */
-  private async projectPage(cursor: string | null): Promise<Answer> {
+  /** 全局视图按工作区或目录聚合。 */
+  private async projectPage(cursor: string | null, scope?: WorkspaceScope): Promise<Answer> {
     const groups = new Map<string, Project>();
-    const add = (cwd: string, time: number, count: number, name?: string) => {
+    const add = (cwd: string, time: number, count: number, name?: string, workspace?: WorkspaceScope) => {
       if (!cwd || !isAbsolute(cwd)) return;
-      this.projects.add(cwd);
-      const row = groups.get(cwd) ?? { cwd, name: name || basename(cwd) || cwd, count: 0, updated: 0 };
+      const id = workspace?.id ?? cwd;
+      this.projects.set(id, { cwd, workspace });
+      const row = groups.get(id) ?? { cwd, ...(workspace && { id, workspaceFile: workspace.file }),
+        name: workspace?.name || name || basename(cwd) || cwd, count: 0, updated: 0 };
       row.count += count;
       row.updated = Math.max(row.updated, time);
-      groups.set(cwd, row);
+      groups.set(id, row);
     };
     if (!cursor) {
       // project/list 属于实验 API，部分 CLI 没有登记工程。此时仍能从 thread/list 的 cwd 发现目录。
@@ -267,71 +321,102 @@ export class Session {
         if (next && visited.has(next)) break;
         if (next) visited.add(next);
       } while (next);
-      add(this.state.cwd, 0, 0);
+      add(scope?.roots[0] ?? this.folder, 0, 0, undefined, scope);
+      for (const root of scope?.roots ?? []) add(root, 0, 0);
     }
     const page = await this.history.list(cursor);
-    for (const thread of page.data) add(thread.cwd, submittedAt(thread), 1);
+    const owners = workspaceOwners(this.workspaceIndexes);
+    for (const thread of page.data) {
+      const owner = owners.get(thread.id);
+      add(owner?.roots[0] ?? thread.cwd, submittedAt(thread), 1, undefined, owner);
+    }
     return { type: 'projects', projects: [...groups.values()], next: page.nextCursor };
   }
 
-  /** 默认严格限制当前目录。全局模式只接受全局列表实际发现的目录，不能用前缀代替相等判断。 */
-  async query(query: Query): Promise<Answer> {
-    const s = this.state;
+  /** 全局模式只接受全局列表实际发现的目录和工作区。 */
+  async query(query: Query, client?: object): Promise<Answer> {
+    const s = client ? this.views.get(client) ?? this.state : this.state;
     if (!s.ready) throw new Error('服务还在初始化');
+    const scope = this.scope(client);
+    const folder = scope?.roots[0] ?? s.cwd;
+    const cwd = s.threadId ? s.cwd : folder;
+    const roots = scope?.roots ?? [cwd];
     if (query.type === 'usage') {
       // 多个窗口恰好同时打开时合并请求，完成后立即释放，下一次刷新始终读取新数据。
       this.readingUsage ??= readUsage(this.rpc).finally(() => { this.readingUsage = undefined; });
       return this.readingUsage;
     }
-    if (query.type === 'image') return readProjectImage(s.cwd, query.source);
+    if (query.type === 'image') {
+      const base = query.cwd ?? cwd;
+      if (query.project !== scope?.id || !roots.includes(base))
+        throw new Error('请在所属工程查看图片');
+      return readProjectImage(base, query.source, roots);
+    }
+    if (query.type === 'entryImage') {
+      const thread = this.threads.get(query.threadId) ?? await this.checkProject(query.threadId);
+      return readEntryImage(this.rpc, query, thread.cwd, scope?.roots ?? [thread.cwd]);
+    }
     if (query.type === 'changeText') {
-      const text = await workspaceText(s.cwd, query.path);
+      const root = query.root ?? cwd;
+      if (!roots.includes(root)) throw new Error('只能打开当前工程内的文件。');
+      const text = await workspaceText(root, query.path);
       if (text === undefined) throw new Error('映射窗口只能读取不超过 2 MiB 的 UTF-8 文本，请在远程工程中打开文件。');
       return { type: 'changeText', text };
     }
-    if (query.type === 'files') return files(this.rpc, s.cwd, query);
+    if (query.type === 'files') return files(this.rpc, cwd, query, roots);
     if (query.type === 'plugins' || query.type === 'apps') {
       const thread = query.threadId ? this.threads.get(query.threadId) : undefined;
       if (query.threadId && !thread) throw new Error('会话已切换，请重新打开添加菜单。');
-      const result = await this.additions.catalog(query);
+      const result = await this.addMenu(scope).catalog(query);
       const disabled = thread && this.disabledPlugins.get(thread);
       return query.type === 'plugins' && disabled?.length
         ? { ...result, items: result.items.filter(x => !disabled.includes(x.id)) } : result;
     }
-    if (query.type === 'models') return this.models();
-    if (query.type === 'projects') return this.projectPage(query.cursor);
-    const cwd = query.project ?? s.cwd;
-    if (cwd !== s.cwd && !this.projects.has(cwd)) throw new Error('请先从全部工程选择目录');
+    if (query.type === 'models') return this.models(cwd);
+    if (query.type === 'projects') return this.projectPage(query.cursor, scope);
+    const project = query.project ?? this.project;
+    const location = project === this.project ? { cwd: folder, workspace: scope } : this.projects.get(project);
+    if (!location) throw new Error('请先从全部工程选择目录');
+    const { workspace } = location;
     if (query.type === 'browse') {
-      const page = await this.history.browse(cwd, query.cursor, query.find);
-      for (const row of page.rows) this.discovered.set(row.id, cwd);
+      const owners = workspaceOwners(this.workspaceIndexes);
+      const page = await this.history.browse(location.cwd, query.cursor, query.find,
+        workspace || owners.size ? { id: workspace?.id, owners } : undefined);
+      for (const row of page.rows) this.discovered.set(row.id, project);
       return page;
     }
     const threadId = query.threadId;
     // 正在生成的这一轮可能还未刷盘。只在预览运行中会话的第一页时取实时快照。
     const live = this.threads.get(threadId);
-    if (!query.cursor && cwd === s.cwd && live?.turnId)
-      return { type: 'preview', cwd, threadId, tasks: live.tasks, next: null };
-    await this.checkProject(threadId, cwd);
+    if (!query.cursor && project === this.project && live?.turnId)
+      return { type: 'preview', cwd: live.cwd, workspace, threadId, tasks: live.tasks, next: null };
+    const thread = await this.checkProject(threadId, project);
     const page = await this.turns(threadId, query.cursor);
     const tasks = page.data.map(taskFrom);
     this.trim(tasks);
-    return { type: 'preview', cwd, threadId, tasks, next: page.nextCursor ?? null };
+    return { type: 'preview', cwd: thread.cwd, workspace, threadId, tasks, next: page.nextCursor ?? null };
   }
 
-  private models() {
-    this.readingModels ??= readModels(this.rpc, this.state.cwd)
-      .then(result => this.catalog = result)
-      .finally(() => { this.readingModels = undefined; });
-    return this.readingModels;
+  private models(cwd: string) {
+    let reading = this.readingModels.get(cwd);
+    if (!reading) {
+      reading = readModels(this.rpc, cwd).then(result => {
+        this.catalogs.set(cwd, result);
+        return result;
+      }).finally(() => { this.readingModels.delete(cwd); });
+      this.readingModels.set(cwd, reading);
+    }
+    return reading;
   }
 
-  private async checkProject(id: string, cwd = this.state.cwd) {
-    if (this.discovered.get(id) !== cwd && !(cwd === this.state.cwd && this.state.history.some(t => t.id === id)))
+  private async checkProject(id: string, project = this.project) {
+    if (this.discovered.get(id) !== project && !(project === this.project && this.state.history.some(t => t.id === id)))
       throw new Error('不属于本项目的会话');
     // resume 的 cwd 是运行配置覆盖项，不能用它判断原始归属。必须先只读检查真实元数据。
     const { thread } = await this.rpc.request<ThreadResult>('thread/read', { threadId: id, includeTurns: false });
-    if (thread.id !== id || thread.cwd !== cwd) throw new Error('会话目录与当前工程不一致');
+    const owner = workspaceOwners(this.workspaceIndexes).get(id);
+    if (thread.id !== id || (owner?.id ?? thread.cwd) !== project) throw new Error('会话目录与当前工程不一致');
+    return thread;
   }
 
   private async turns(threadId: string, cursor?: string | null) {
@@ -341,18 +426,34 @@ export class Session {
     page.data.reverse();
     return page;
   }
-  private async resume(id: string, s: State) {
-    await this.checkProject(id);
+  private async resume(id: string, s: State, scope = this.workspace) {
+    const thread = await this.checkProject(id);
     s.access = 'custom';
     this.loading = { id, events: [] };
     try {
       const result = await this.rpc.request<ThreadResult>('thread/resume',
         // 只订阅既有线程，不把旧索引里记录的权限或模型写回 Codex。
-        { threadId: id, excludeTurns: true });
+        { threadId: id, excludeTurns: true,
+          ...(scope && { runtimeWorkspaceRoots: scope.roots }) }).catch(error => {
+        if (!hasActiveWriter(error, id)) throw error;
+        return undefined;
+      });
+      if (!result) {
+        // 只读历史不订阅事件，也不进入当前服务拥有的线程集合。
+        const turns = await this.turns(id);
+        s.cwd = thread.cwd;
+        s.threadId = id;
+        s.tasks = turns.data.map(taskFrom);
+        this.trim(s.tasks);
+        s.writerConflict = true;
+        s.notice = occupiedThread;
+        return;
+      }
       if (result.thread.id !== id) throw new Error('返回的会话 ID 不匹配');
       // 旧版或关闭目标功能的执行端仍可打开历史。加载过程中到达的目标通知会在 finally 里覆盖旧值。
       const [turns, goal] = await Promise.all([this.turns(id),
         this.rpc.request<{ goal: State['goal'] | null }>('thread/goal/get', { threadId: id }, 5000).catch(() => undefined)]);
+      s.cwd = thread.cwd;
       this.bind(s, result, turns.data);
       s.goal = goal?.goal ?? undefined;
     } finally {
@@ -365,6 +466,11 @@ export class Session {
   async act(action: Action, client?: object) {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
+    if (s.writerConflict && action.type !== 'switch' && action.type !== 'stop')
+      throw new Error(occupiedThread);
+    const scope = this.scope(client);
+    const folder = scope?.roots[0] ?? s.cwd;
+    const cwd = s.threadId ? s.cwd : folder;
     if (action.type === 'questionInput') {
       if (client && !this.presences.get(client)?.visible) return;
       if (s.replyCard?.token === action.token) this.replies.edit(s, action.token);
@@ -386,8 +492,8 @@ export class Session {
     if (action.type === 'switch') {
       const id = action.threadId;
       const cached = id ? this.threads.get(id) : undefined;
-      const next = cached ?? this.blank(s.cwd, s.codexPid, s.history);
-      if (id && !cached) await this.resume(id, next);
+      const next = cached ?? this.blank(folder, s.codexPid, s.history);
+      if (id && !cached) await this.resume(id, next, scope);
       if (client && this.views.has(client)) this.views.set(client, next);
       this.active = next;
       if (client && this.presences.get(client)?.visible) this.refreshPresence();
@@ -403,7 +509,7 @@ export class Session {
       const task = s.tasks.find(t => t.id === action.turnId);
       const previous = new Set(task?.entries.map(e => e.id));
       const clientUserMessageId = randomUUID();
-      const { text, input } = await this.additions.input(s.threadId, action.text, action.attachments, this.disabledPlugins.get(s));
+      const { text, input } = await this.addMenu(scope).input(s.threadId, action.text, action.attachments, this.disabledPlugins.get(s), cwd);
       await this.rpc.request('turn/steer', { threadId: action.threadId, expectedTurnId: action.turnId,
         clientUserMessageId, input, additionalContext: additionalContext(action.ide) });
       // steer 确认和 userMessage 可能任意顺序抵达。等待模型接收时也要让各窗口看到已提交的补充。
@@ -428,7 +534,7 @@ export class Session {
     if (s.threadId && !s.model) throw new Error(s.notice);
     // 不指定覆盖项时总是允许 Codex 使用自身配置，包括未列在公共目录的自定义提供商。
     if (action.model || action.effort || action.serviceTier !== undefined) {
-      const catalog = this.catalog ?? await this.models();
+      const catalog = this.catalogs.get(cwd) ?? await this.models(cwd);
       const model = action.model || s.model || catalog.defaults?.model || catalog.models.find(m => m.isDefault)?.id;
       validateSelection(catalog, model ?? '', action.effort, action.serviceTier);
     }
@@ -450,17 +556,22 @@ export class Session {
       this.save(s);
       return;
     }
+    if (scope && !scope.roots.includes(cwd) && (action.type !== 'goal' || action.objective !== null))
+      throw new Error('此会话的执行目录已从工作区移除。请重新添加该目录或新建会话。');
     // 老窗口只会发送 readOnly 布尔值，false 必须继续表示工作区写入，不能悄悄提升为完全访问。
     const access = action.access ?? (action.type === 'goal' || action.readOnly === undefined ? undefined : action.readOnly ? 'readOnly' : 'ask');
     // 首先校验附件。路径错误、图片过大等原因不能留下一个空线程。
-    const submission = action.type === 'send' ? await this.additions.input(s.threadId, action.text,
-      action.attachments, this.disabledPlugins.get(s)) : undefined;
+    const submission = action.type === 'send' ? await this.addMenu(scope).input(s.threadId, action.text,
+      action.attachments, this.disabledPlugins.get(s), cwd) : undefined;
     const creating = !s.threadId;
     if (creating) {
-      const result = await this.rpc.request<ThreadResult>('thread/start', startOptions(s.cwd, { ...modelOptions(action), access }));
+      const result = await this.rpc.request<ThreadResult>('thread/start',
+        startOptions(cwd, { ...modelOptions(action), access }, scope?.roots));
+      s.cwd = cwd;
       s.access = access ?? 'inherit';
       this.bind(s, result, []);
       this.active = s;
+      if (scope) s.history.push({ id: result.thread.id, updated: 0 });
       this.save(s);
     }
     const sentAt = Date.now();
@@ -491,6 +602,7 @@ export class Session {
     const { turn } = await this.rpc.request<{ turn: WireTurn }>('turn/start', {
       threadId: s.threadId, input: submission!.input, clientUserMessageId: randomUUID(),
       additionalContext: additionalContext(action.ide), ...turnOptions(s, overrides),
+      ...(scope && { runtimeWorkspaceRoots: scope.roots }),
     });
     const started = turn.startedAt ?? s.tasks.find(task => task.id === turn.id)?.startedAt;
     this.deferred.delete(s);

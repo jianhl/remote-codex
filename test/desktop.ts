@@ -99,6 +99,7 @@ async function main() {
       'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"'));
     const folder = join(f.cwd, '截图');
     mkdirSync(folder);
+    copyFileSync(join(__dirname, 'fixtures/示例.png'), join(dir, 'picture-expected.png'));
     writeFileSync(join(f.cwd, '菜单检查.txt'), '只存在于执行端的测试文件');
     const links = ['本地WSL', '本地SSH', '远程WSL', '远程SSH'].map((name, i) => {
       const file = '共享-' + name + '.png';
@@ -220,19 +221,22 @@ async function main() {
       assert.equal(f.lastInput.image, true);
       assert.deepEqual(f.lastModel, { model: 'gpt-6.3-astra', effort: 'max', tier: mode === 'ssh' ? 'priority' : undefined });
       f.setNext('wait');
+      f.viewImage(join(folder, '共享-本地WSL.png'));
+      await f.waitRequest();
+      f.setNext('wait');
       f.release(false, undefined, '### 测试图片\n\n| Windows 本地连接 WSL | Windows 本地连接 SSH |\n|---|---|\n| '
         + links.slice(0, 2).join(' | ') + ' |\n| Remote WSL | Remote SSH |\n| ' + links.slice(2).join(' | ') + ' |');
       // 第一个窗口停在原会话，桌面端切到新会话后仍能从原线程观察真实设置和审批。
       await f.waitRequest();
       f.setNext('wait');
-      await until(() => f.count === prior + 3 && state?.running?.length === 2 || child.exitCode !== null, '双会话在途', 45000);
+      await until(() => f.count === prior + 4 && state?.running?.length === 2 || child.exitCode !== null, '双会话在途', 45000);
       if (child.exitCode !== null) return;
       assert.equal(state?.live?.effort, 'high');
       assert.equal(state?.live?.access, 'ask');
       f.release(true);
       const approval = await until(() => state?.approvals[0], '可见的 Windows 工作台收到审批');
       assert.ok(approval.deadline! - Date.now() > 8500);
-      await until(() => f.count === prior + 4 && !state?.turnId, '默认审批后续请求', 25000);
+      await until(() => f.count === prior + 5 && !state?.turnId, '默认审批后续请求', 25000);
       assert.ok(Date.now() >= approval.deadline! - 30);
       assert.equal(f.lastModel.effort, 'high');
       assert.equal(readFileSync(join(f.cwd, 'approved.txt'), 'utf8'), 'remote-codex-approved');
@@ -252,7 +256,7 @@ async function main() {
     await Promise.allSettled([done, task]);
     await done;
     await task;
-    assert.equal(f.count, prior + 4);
+    assert.equal(f.count, prior + 5);
     console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与独立自动模式的 10 秒审批通过');
   } finally {
     ssh?.close();

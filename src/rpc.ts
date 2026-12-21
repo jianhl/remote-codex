@@ -22,7 +22,13 @@ export interface WireItem {
   type: string; id: string; phase?: string; text?: string; command?: string; aggregatedOutput?: string;
   clientId?: string | null;
   startedAtMs?: number | null;
-  content?: { type: string; text?: string }[]; changes?: FileChange[];
+  content?: { type: string; text?: string; url?: string; path?: string }[]; changes?: FileChange[];
+  path?: string;
+  savedPath?: string | null;
+  result?: string | { content?: unknown[] } | null;
+  contentItems?: unknown[] | null;
+  output?: unknown;
+  name?: string;
   status?: string; tool?: string; server?: string; exitCode?: number | null;
 }
 export interface WireTurn {

@@ -56,7 +56,10 @@ function place() {
 function label(a) {
   if (a.type === 'sketch') return '草图';
   if (a.type === 'attachment') return a.label;
-  return a.name || a.path.split('/').pop();
+  return a.name || a.path.split('/').pop() || a.root?.split(/[\\/]/).filter(Boolean).pop() || a.root;
+}
+function filePath(item) {
+  return item.root ? [item.root, item.path].filter(Boolean).join('/') : item.path;
 }
 function symbol(a) {
   if (a.type === 'attachment') return 'file';
@@ -79,7 +82,7 @@ function toolIcon(item) {
 function same(a, b) {
   if (a.type !== b.type) return false;
   if (a.type === 'sketch') return a === b;
-  return a.id ? a.id === b.id : a.path ? a.path === b.path : a.label === b.label;
+  return a.id ? a.id === b.id : a.path !== undefined ? a.path === b.path && a.root === b.root : a.label === b.label;
 }
 
 export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
@@ -88,6 +91,7 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
   let planPending;
   let attachments = [];
   let directory = '';
+  let root;
   let serial = 0;
   let requests = {};
   let timer;
@@ -168,7 +172,7 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
     $('addPlan').setAttribute('aria-pressed', String(selected()));
     $('addPlan').querySelector('small').textContent = (selected() ? '关闭' : '开启') + '计划模式' + (state?.turnId ? '（下轮生效）' : '');
     $('addGoal').querySelector('small').textContent = state?.goal?.objective || '设置要持续追求的目标';
-    for (const a of attachments) chip(label(a), a.path || label(a), symbol(a),
+    for (const a of attachments) chip(label(a), filePath(a) || label(a), symbol(a),
       a.type === 'sketch' ? () => sketch(a) : null, () => change(a));
     $('fileDone').textContent = attachments.length ? '完成 (' + attachments.length + ')' : '完成';
   }
@@ -189,14 +193,15 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
     const results = $('fileResults');
     if (!term && $('fileNav').hidden) { results.replaceChildren(); return; }
     results.replaceChildren(node('div', '正在查找…', 'add-note'));
-    timer = setTimeout(() => query('files', { directory, ...(term && { search: term }) }), term ? 140 : 0);
+    timer = setTimeout(() => query('files', { directory, ...(root && { root }), ...(term && { search: term }) }), term ? 140 : 0);
     if (term) search.scrollIntoView({ block: 'nearest' });
   }
-  function browse(folder) {
+  function browse(folder, folderRoot) {
     directory = folder;
+    root = folderRoot;
     $('addMain').hidden = true;
     $('fileNav').hidden = false;
-    $('directory').title = $('directory').textContent = folder || '工程文件';
+    $('directory').title = $('directory').textContent = filePath({ path: folder, root }) || '工程文件';
     search.value = '';
     menu.scrollTop = 0;
     search.focus({ preventScroll: true });
@@ -204,6 +209,7 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
   }
   function main() {
     directory = search.value = '';
+    root = undefined;
     $('addMain').hidden = false;
     $('fileNav').hidden = true;
     searchFiles();
@@ -227,9 +233,9 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
       const wrap = node('div', '', 'add-item');
       const b = node('button', '', 'add-row');
       b.append(toolIcon(item), node('span', label(item)));
-      const detail = files ? (search.value.trim() ? item.path : '') : item.description;
+      const detail = files ? (search.value.trim() ? filePath(item) : '') : item.description;
       if (detail) b.append(node('small', detail));
-      b.title = item.path || [item.name, detail].filter(Boolean).join(' · ');
+      b.title = filePath(item) || [item.name, detail].filter(Boolean).join(' · ');
       b.setAttribute('aria-pressed', String(has(item)));
       b.onclick = () => {
         if (!change(item)) return;
@@ -239,10 +245,10 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
       wrap.append(b);
       if (item.type === 'folder') {
         const next = node('button', '');
-        next.title = '打开 ' + item.path;
+        next.title = '打开 ' + filePath(item);
         next.setAttribute('aria-label', next.title);
         next.append(icon('next'));
-        next.onclick = () => browse(item.path);
+        next.onclick = () => browse(item.path, item.root);
         wrap.append(next);
       }
       box.append(wrap);
@@ -256,7 +262,8 @@ export function setupAddMenu({ send, changeSettings, changeGoal, refresh }) {
     if (state?.supportsAdd) browse('');
     else { close(); send('file'); }
   };
-  $('fileBack').onclick = () => directory ? browse(directory.split('/').slice(0, -1).join('/')) : main();
+  $('fileBack').onclick = () => directory ? browse(directory.split('/').slice(0, -1).join('/'), root)
+    : root ? browse('') : main();
   $('fileDone').onclick = close;
   $('pickText').onclick = () => { close(); send('file'); };
   $('addGoal').onclick = editGoal;

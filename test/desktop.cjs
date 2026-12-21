@@ -1,6 +1,6 @@
 // 仅由 desktop.ts 调用。在 Windows 使用独立临时用户数据和扩展目录，自动化只连接自己启动的测试窗口。
 const { join } = require('node:path');
-const { readFileSync, writeFileSync, existsSync, readdirSync, cpSync } = require('node:fs');
+const { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, cpSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const assert = require('node:assert/strict');
@@ -283,8 +283,9 @@ async function run() {
     await frame.locator('#modelMenu').waitFor({ state: 'hidden' });
     await frame.locator('#prompt').fill('查看 WSL 和 SSH 的四张测试图片');
     await frame.locator('#send').click();
-    await frame.locator('#timeline .picture-thumbnail img').nth(3).waitFor({ timeout: 20000 });
-    const sizes = await frame.locator('#timeline .picture-thumbnail img').evaluateAll(imgs => imgs.map(i => i.naturalWidth));
+    const replyPictures = frame.locator('#timeline .assistant .picture-thumbnail');
+    await replyPictures.nth(3).waitFor({ timeout: 20000 });
+    const sizes = await replyPictures.locator('img').evaluateAll(imgs => imgs.map(i => i.naturalWidth));
     assert.ok(sizes.length === 4 && sizes.every(n => n > 0));
     await wait(() => model.isEnabled(), '模型重新可用');
     await model.click();
@@ -295,8 +296,20 @@ async function run() {
     const save = name => frame.locator('body').screenshot({ path: join(shots, 'VSCode-' + mode.toUpperCase() + '-' + name + '.png') });
     await model.click();
     await frame.locator('#modelMenu').waitFor({ state: 'hidden' });
-    await frame.locator('#timeline .picture-thumbnail').first().click();
+    const downloads = join(root, 'downloads');
+    mkdirSync(downloads);
+    const cdp = await browser.newBrowserCDPSession();
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+    const analysis = frame.locator('#timeline .progress').filter({ hasText: '查看图片' });
+    if (await analysis.getAttribute('open') === null) await analysis.locator(':scope > summary').click();
+    await analysis.locator('.image-step .picture-thumbnail').click();
     await frame.locator('#pictureViewer').waitFor();
+    await frame.locator('#downloadPicture').click();
+    const savedPicture = join(downloads, '共享-本地WSL.png');
+    await wait(() => existsSync(savedPicture) && readFileSync(savedPicture).length > 0, '保存到 Windows 本机');
+    assert.deepEqual(readFileSync(savedPicture), readFileSync(join(root, 'picture-expected.png')));
+    console.log('Windows VS Code 从 WSL 工具记录打开图片并下载，字节与执行端原图一致');
+    await cdp.detach();
     await frame.locator('#closePicture').click();
     await access.click();
     await frame.locator('#options').waitFor();

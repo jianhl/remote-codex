@@ -4,10 +4,12 @@ import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readProjectImage } from '../src/images';
+import { inlineImage, readProjectImage } from '../src/images';
+import { pictureReferences, readEntryImage } from '../src/itemImages';
 import { createMarkdown } from '../src/markdown';
-import { pictureSource } from '../src/pictureSource';
+import { itemPictureQuery, pictureSource } from '../src/pictureSource';
 import { validQuery, type State } from '../src/protocol';
+import type { Rpc, WireItem } from '../src/rpc';
 
 const parse = createMarkdown();
 const path = join(__dirname, 'fixtures/示例.png');
@@ -71,4 +73,43 @@ test('执行端检查路径、软链接、文件签名、文件类型和大小�
   for (const name of [outside, '../其他.png', '..%2F其他.png', '链接.png', '伪装.png', '图片.svg', '超限.png',
     'file://host/图片.png', 'dir.png', '//example/image.png', '%2F%2Fexample/image.png', '%00.png'])
     await assert.rejects(readProjectImage(root, name), name);
+});
+
+test('分析工具记录和用户图片使用会话内引用，不广播图片数据', async () => {
+  const base64 = source.toString('base64');
+  const view: WireItem = { type: 'imageView', id: 'view', path: '/project/图 #%.png' };
+  const mcp: WireItem = { type: 'mcpToolCall', id: 'mcp',
+    result: { content: [{ type: 'image', mimeType: 'image/png', data: base64 }] } };
+  const pictures = pictureReferences(view);
+  assert.equal(decodeURIComponent(pictures![0].source!), view.path);
+  assert.deepEqual(pictureReferences(mcp), [{ name: '工具图片' }]);
+  assert.deepEqual(pictureReferences({ type: 'userMessage', id: 'u',
+    content: [{ type: 'image', url: 'https://example.org/private.png' }] }), undefined);
+  const state: State = { cwd: '/project', ready: true, pid: 3, model: 'test', threadId: 't', turnId: null,
+    approvals: [], history: [], notice: '', tasks: [{ id: 'v', status: 'completed', entries: [
+      { id: 'view', kind: 'tool', text: '查看图片', pictures },
+      { id: 'mcp', kind: 'tool', text: '截图工具', pictures: pictureReferences(mcp) },
+    ] }] };
+  const params = { threadId: 't', turnId: 'v', entryId: 'mcp', index: 0 };
+  const query = itemPictureQuery(state, state, { ...params, preview: true, source: '/tmp/other.png' });
+  assert.deepEqual(query, { type: 'entryImage', ...params });
+  assert.ok(validQuery(query));
+  assert.notEqual(query.type, 'image');
+  if (query.type !== 'entryImage') assert.fail('应按条目读取图片');
+  const file = itemPictureQuery(state, undefined, { ...params, entryId: 'view', path: '/tmp/private.png' });
+  assert.equal(file.type === 'image' && decodeURIComponent(file.source), view.path);
+  assert.throws(() => itemPictureQuery(state, { ...state, cwd: '/foreign' }, { ...params, preview: true }), /所属工程/);
+  assert.throws(() => itemPictureQuery(state, undefined, { ...params, index: 5 }), /图片引用/);
+  const rpc: Rpc = {
+    async request<T>(method: string, params: object) {
+      assert.equal(method, 'thread/items/read');
+      assert.deepEqual(params, { threadId: 't', turnId: 'v', itemIds: ['mcp'], deferImages: false });
+      return { data: [{ turnId: 'v', item: mcp }] } as T;
+    },
+    reply() {}, unsupported() {},
+  };
+  assert.deepEqual(await readEntryImage(rpc, query, state.cwd, [state.cwd]), { type: 'image', mime: 'image/png', base64 });
+  assert.throws(() => inlineImage(base64, 'image/jpeg'), /图片类型/);
+  assert.throws(() => inlineImage('data:image/svg+xml;base64,PHN2Zz4='), /图片编码/);
+  assert.throws(() => inlineImage('x'.repeat(12_000_000)), /8 MiB/);
 });

@@ -83,7 +83,7 @@ textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 #send svg { stroke-width: 2.2; }
 #alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; }
 #alert span { max-height: 90px; overflow: auto; overflow-wrap: anywhere; }
-#reconnect { flex: none; color: var(--vscode-foreground); }
+#reconnect, #retryThread { flex: none; color: var(--vscode-foreground); }
 #approvals { max-height: 38vh; overflow: auto; }
 .approval { border: 1px solid var(--amber); padding: 12px; border-radius: 9px; margin-bottom: 8px; }
 .approval b { color: var(--amber); }
@@ -177,7 +177,7 @@ body:has(#options:popover-open, #addMenu:popover-open) #environment { visibility
 #connection, #environment button { font-size: 12px; margin: 0; color: inherit; }
 #environment button { padding: 4px 6px; min-height: 27px; }
 #environment #project { min-width: 0; display: block; text-align: right; }
-#connectionMenu, #choose { flex: none; }
+#connectionMenu { flex: none; }
 #connectionMenu > svg { width: 13px; height: 13px; }
 #connectionMenu[aria-expanded="true"] { background: var(--vscode-toolbar-hoverBackground); }
 #connectionMenu[aria-expanded="true"] > svg { transform: rotate(180deg); }
@@ -348,7 +348,6 @@ dialog::backdrop { background: rgb(0 0 0 / .48); }
 #timeline pre, article pre, article table, details { max-width: 100%; }
 @media(max-width: 319px) {
   #environment #connectionMenu { gap: 4px; }
-  #environment #choose { padding-inline: 1px; }
   #environment #connectionMenu > svg { display: none; }
   #library header { flex-wrap: wrap; }
   #library header button { padding: 4px 3px; }
@@ -550,10 +549,15 @@ dialog::backdrop { background: rgb(0 0 0 / .48); }
 .picture-thumbnail img { display: block; max-width: 100%; height: auto; max-height: min(380px, 52vh); object-fit: contain; }
 .markdown table .picture-thumbnail img { max-height: min(200px, 40vh); }
 .picture-thumbnail:hover { outline: 1px solid var(--vscode-focusBorder); }
+.entry-pictures { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; min-width: 0; margin: 6px 0; }
+.entry-pictures .picture-thumbnail img { max-height: min(224px, 40vh); }
+.image-step > small { color: var(--muted); }
 #pictureViewer { width: min(96vw, 1440px); height: 94vh; max-width: 98vw; max-height: 98vh; padding: 0; }
 #pictureViewer::backdrop { background: rgb(0 0 0 / .72); }
 #pictureViewer > div:first-child { display: flex; align-items: center; gap: 10px; padding: 4px 8px 4px 14px; }
 #pictureViewer span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#downloadPicture { flex: none; color: var(--vscode-textLink-foreground); padding: 5px 8px; }
+#downloadPicture:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 #pictureCanvas { flex: 1; min-height: 0; overflow: auto; display: flex; padding: 8px; }
 #pictureCanvas img { cursor: zoom-in; max-width: 100%; max-height: 100%; object-fit: contain; margin: auto; flex: none; }
 #pictureCanvas.actual img { cursor: zoom-out; max-height: none; max-width: none; }

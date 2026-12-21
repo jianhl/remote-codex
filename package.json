@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.13",
+  "version": "0.1.15",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -86,11 +86,6 @@
       {
         "command": "remoteCodex.open",
         "title": "打开常驻工作台",
-        "category": "Remote Codex"
-      },
-      {
-        "command": "remoteCodex.chooseProject",
-        "title": "切换工作区工程",
         "category": "Remote Codex"
       },
       {

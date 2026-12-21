@@ -3,6 +3,22 @@ const $ = id => document.getElementById(id);
 const viewer = $('pictureViewer');
 const large = viewer.querySelector('img');
 const canvas = $('pictureCanvas');
+const download = $('downloadPicture');
+
+function downloadName(item) {
+  let name = item.name;
+  if (!name && item.source) {
+    try { name = decodeURIComponent(item.source.split(/[?#]/, 1)[0]).split(/[\\/]/).pop(); }
+    catch { /* 仍可使用图片的说明。 */ }
+  }
+  const stem = (name || item.alt || '图片')
+    .replace(/\.(png|jpe?g|gif|webp)$/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120) || '图片';
+  const extension = item.mime === 'image/jpeg' ? 'jpg' : item.mime.split('/')[1];
+  return stem + '.' + extension;
+}
 
 export function setupPictures(send, nearLatest) {
   const records = new Map();
@@ -18,10 +34,21 @@ export function setupPictures(send, nearLatest) {
     canvas.classList.remove('actual');
     viewer.showModal();
   }
+  download.onclick = () => {
+    if (!showing?.url) return;
+    // VS Code 会接管普通链接的点击。由按钮触发 Blob 下载，文件保存到显示聊天的设备。
+    const link = document.createElement('a');
+    link.href = showing.url;
+    link.download = downloadName(showing);
+    link.click();
+  };
   $('closePicture').onclick = () => viewer.close();
   large.onclick = () => canvas.classList.toggle('actual');
   viewer.onclick = event => { if (event.target === viewer || event.target === canvas) viewer.close(); };
-  viewer.onclose = () => { large.removeAttribute('src'); showing = undefined; };
+  viewer.onclose = () => {
+    large.removeAttribute('src');
+    showing = undefined;
+  };
 
   function unload(item) {
     if (showing === item) viewer.close();
@@ -75,20 +102,20 @@ export function setupPictures(send, nearLatest) {
   function mount(el, pictures, context) {
     for (const slot of el.querySelectorAll('span.picture')) {
       const index = Number(slot.dataset.index);
-      const { source, alt } = pictures[index];
+      const { source, alt, name } = pictures[index];
       const request = { ...context, index };
       // 远端 URL 从不赋给 src，也不在浏览器里请求或让远端主机代理下载。
       if (/^(https?:|\/\/)/i.test(source)) {
         slot.textContent = alt + ' · 未加载外部图片';
         continue;
       }
-      const key = JSON.stringify([request, source, alt]);
+      const key = JSON.stringify([request, source, alt, name]);
       let item = records.get(key);
       if (!item) {
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.key = key;
-        item = { alt, button, request };
+        item = { alt, name, source, button, request };
         records.set(key, item);
         placeholder(item);
         owner(item).observe(button);
@@ -111,6 +138,7 @@ export function setupPictures(send, nearLatest) {
           if (previous.url && !previous.visible && previous !== showing) placeholder(previous);
         }
         item.url = URL.createObjectURL(new Blob([data.bytes], { type: data.mime }));
+        item.mime = data.mime;
         item.bytes = data.bytes.byteLength;
         cachedBytes += item.bytes;
         const img = new Image();

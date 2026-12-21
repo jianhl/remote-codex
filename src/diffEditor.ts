@@ -1,12 +1,13 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
-import { basename, posix, relative, resolve } from 'node:path';
+import { basename, relative, resolve } from 'node:path';
 import { destination, editsIn } from './changes';
 import { registerDiffSyntax } from './diffSyntax';
 import type { Client } from './client';
 import type { Target } from './target';
 import { comparison, currentFile, workspaceFile, workspaceText } from './comparison';
 import { validPath, type Answer, type State } from './protocol';
+import { pathInRoot, sameProject } from './workspace';
 
 type Preview = Extract<Answer, { type: 'preview' }>;
 const scheme = 'remote-codex-diff';
@@ -19,13 +20,6 @@ async function prepareLayout(right: vscode.Uri) {
   const config = vscode.workspace.getConfiguration('diffEditor', document);
   if (!config.get('renderSideBySide', true) || config.get('useInlineViewWhenSpaceIsLimited', true))
     await vscode.languages.setTextDocumentLanguage(document, scheme);
-}
-
-/** 只有自动转换的 WSL 路径指向本地窗口打开的同一份文件。显式映射的两个目录可能完全不同。 */
-function relativeFile(cwd: string, file: string) {
-  const name = posix.relative(cwd, file);
-  if (!validPath(name)) throw new Error('只能打开当前工程内的文件。');
-  return name;
 }
 
 /** 对比使用一对独立的只读快照。文件按钮单独打开当前工程文件，不把旧补丁写回磁盘。 */
@@ -81,15 +75,23 @@ export class DiffEditor implements vscode.TextDocumentContentProvider {
     }
     if (index < 0) throw new Error('未找到这次修改，请刷新会话。');
     // 只使用当前窗口已确认的记录，即使网页消息附带了文件名、目录或正文也不会采用。
-    const own = source.cwd === state.cwd && vscode.workspace.isTrusted;
+    const own = sameProject(source, state) && vscode.workspace.isTrusted;
     const native = target.kind === 'native';
-    const converted = target.kind === 'wsl' && target.convert;
-    const readRemote = async (file: string) => {
-      const path = relativeFile(state.cwd, file);
-      if (converted) return workspaceText(target.local, path);
+    const local = native || target.convert && !target.mappedWorkspace;
+    const locate = (file: string) => {
+      const roots = state.workspace?.roots ?? [state.cwd];
+      for (const [i, root] of roots.entries()) {
+        const path = pathInRoot(root, file, !native);
+        if (validPath(path)) return { root, path, localRoot: native ? root : target.localRoots?.[i] ?? target.local };
+      }
+      throw new Error('只能打开当前工程内的文件。');
+    };
+    const readCurrent = async (file: string) => {
+      const { root, localRoot, path } = locate(file);
+      if (local) return workspaceText(localRoot, path);
       if (!state.supportsChangeText)
         throw new Error('请在所属远程工程打开文件，或在任务结束后更新并重启执行端的常驻服务。');
-      const reply = await client.send({ type: 'changeText', path }).catch(error => {
+      const reply = await client.send({ type: 'changeText', path, ...(state.workspace && { root }) }).catch(error => {
         // 0.1.8 的常驻服务用一条固定错误返回路径解析失败，没有独立的缺失标记。
         if (state.agentVersion === '0.1.8' && error.message === '文件不存在或无法访问，可能已移动或删除。')
           return { type: 'changeText' as const, text: null };
@@ -103,17 +105,18 @@ export class DiffEditor implements vscode.TextDocumentContentProvider {
     const change = edits[index].change;
     if (request.type === 'openFile') {
       if (!own) throw new Error('请在文件所属的受信任工程中打开文件。');
-      const file = currentFile(state.cwd, edits, index, !native);
+      const file = currentFile(source.cwd, edits, index, !native);
       let text: string | null | undefined = null;
-      if (file && (native || converted)) {
-        const path = await workspaceFile(target.local, native ? file : relativeFile(state.cwd, file));
-        if (path !== null) {
-          await vscode.window.showTextDocument(vscode.Uri.file(path), options);
+      if (file && local) {
+        const { localRoot, path } = locate(file);
+        const actual = await workspaceFile(localRoot, path);
+        if (actual !== null) {
+          await vscode.window.showTextDocument(vscode.Uri.file(actual), options);
           return;
         }
       } else if (file) {
         // 显式 SSH / WSL 映射没有本机可编辑的同一份文件，按需取执行端当前正文。
-        text = await readRemote(file);
+        text = await readCurrent(file);
         if (text === undefined) throw new Error('无法读取远程文件。');
       }
       // 文件在记录生成后被移除时，只打开空白虚拟文档，避免创建同名文件。
@@ -129,7 +132,7 @@ export class DiffEditor implements vscode.TextDocumentContentProvider {
       return;
     }
 
-    const pair = await comparison(edits, index, own ? state.cwd : undefined, native ? undefined : readRemote);
+    const pair = await comparison(edits, index, own ? source.cwd : undefined, readCurrent, !native);
     const left = this.snapshot(key, '修改前', change.path, pair.before);
     const right = this.snapshot(key, '修改后', destination(change), pair.after);
     const name = change.path === destination(change) ? basename(change.path)

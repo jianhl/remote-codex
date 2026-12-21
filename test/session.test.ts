@@ -141,6 +141,60 @@ test('冷启动只恢复本项目原线程，恢复失败后不能静默创建�
   await rejects(failed.act({ type: 'send', threadId: 't1', text: '继续' }), /provider mismatch/);
 });
 
+test('其他 Codex 持有会话时只读打开，写入锁释放后重试接续原线程', async t => {
+  const { dir, index, rpc, start, complete } = setup(t);
+  await start();
+  complete();
+  const history = JSON.parse(readFileSync(index, 'utf8')).history;
+  const original = rpc.request.bind(rpc);
+  const attempted: string[] = [];
+  let error = 'thread-store conflict: thread t1 already has an active writer';
+  rpc.request = async <T>(method: string, params: object) => {
+    attempted.push(method);
+    if (method === 'thread/resume' && error) throw new Error(error);
+    if (method === 'thread/turns/list') {
+      return { data: [{ id: 'old-turn', status: 'completed',
+        items: [{ id: 'old-reply', type: 'agentMessage', text: '已保存的答复' }] }] } as T;
+    }
+    return original<T>(method, params);
+  };
+
+  const restored = new Session(rpc, dir, index);
+  await restored.restore();
+  const client = {};
+  restored.attach(client);
+  const readOnly = restored.snapshot(client);
+  equal(readOnly.threadId, 't1');
+  equal(readOnly.writerConflict, true);
+  equal(readOnly.turnId, null);
+  equal(readOnly.tasks[0].entries[0].text, '已保存的答复');
+  deepEqual(readOnly.running, []);
+  deepEqual(attempted, ['thread/read', 'thread/resume', 'thread/turns/list']);
+  await rejects(restored.act({ type: 'send', threadId: 't1', text: '继续' }, client), /只读历史/);
+  await rejects(restored.act({ type: 'settings', threadId: 't1', turnId: null, access: 'full' }, client), /只读历史/);
+  equal(attempted.length, 3);
+
+  // 常见的另一种错误格式也不应导致空白会话。显式切换回来重新读历史。
+  await restored.act({ type: 'switch', threadId: null }, client);
+  error = 'error resuming thread: invalid thread-store request: thread t1 already has a live local writer';
+  await restored.act({ type: 'switch', threadId: 't1' }, client);
+  equal(restored.snapshot(client).writerConflict, true);
+  equal(attempted.filter(method => method === 'thread/resume').length, 2);
+
+  error = 'thread t2 already has an active writer';
+  await rejects(restored.act({ type: 'switch', threadId: 't1' }, client), /thread t2/);
+  error = '';
+  await restored.act({ type: 'switch', threadId: 't1' }, client);
+  const resumed = restored.snapshot(client);
+  equal(resumed.writerConflict, undefined);
+  equal(resumed.threadId, 't1');
+  equal(resumed.access, 'ask');
+  equal(resumed.notice, '');
+  deepEqual(JSON.parse(readFileSync(index, 'utf8')).history, history);
+  await restored.act({ type: 'send', threadId: 't1', text: '继续' }, client);
+  equal(attempted.at(-1), 'turn/start');
+});
+
 test('同一目录软链接复用进程，不同目录隔离，拒绝不安全的状态目录', t => {
   const { dir } = setup(t);
   mkdirSync(join(dir, 'other'));

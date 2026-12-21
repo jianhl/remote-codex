@@ -1,21 +1,27 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { directory, resolveWorkspace, type WorkspaceScope } from './workspace';
 
-/** 同一用户通过 WSL、SSH 或软链接打开同一物理目录，得到同一个服务地址。 */
-export function projectPaths(folder: string, home = homedir(), shared = false, create = true) {
+/** 目录按真实路径共享。VS Code 工作区按工作区标识共享，添加或移除根目录不会改变服务地址。 */
+export function projectPaths(folder: string, home = homedir(), shared = false, create = true, scope?: WorkspaceScope) {
   const windows = process.platform === 'win32';
-  const cwd = windows ? realpathSync.native(folder) : realpathSync(folder);
+  const workspace = scope && (create ? resolveWorkspace(scope) : scope);
+  const cwd = workspace?.roots[0] ?? directory(folder);
   // 模式之间的套接字和锁按原位置查找，切换时从最近更新的索引恢复，运行中的服务优先。
   const defaultHome = join(home, '.codex');
   const store = resolve(process.env.CODEX_HOME || defaultHome);
   // 默认目录沿用原来的路径摘要。显式切换账号存储时，即使仍在同一个仓库也必须隔离。
-  const identity = !shared && store === defaultHome ? cwd : JSON.stringify([cwd, shared, store]);
+  const identity = workspace ? JSON.stringify([workspace.id, shared, store])
+    : !shared && store === defaultHome ? cwd : JSON.stringify([cwd, shared, store]);
   const key = createHash('sha256').update(windows ? identity.toLowerCase() : identity).digest('hex').slice(0, 24);
   const root = join(home, '.remote-codex');
   const dir = join(root, key);
   if (create) ensurePrivate(root, dir);
+  const account = createHash('sha256').update(windows ? store.toLowerCase() : store).digest('hex').slice(0, 24);
+  const workspaceIndexes = join(root, 'workspaces-' + account);
+  if (create && workspace) ensurePrivate(workspaceIndexes);
   // Windows 使用本机命名管道。管道名包含用户目录摘要，不把所在工程的明文路径放进名字。
   const owner = createHash('sha256').update(home.toLowerCase()).digest('hex').slice(0, 16);
   let socket = windows ? '\\\\.\\pipe\\remote-codex-' + owner + '-' + key : join(dir, 'agent.sock');
@@ -26,7 +32,9 @@ export function projectPaths(folder: string, home = homedir(), shared = false, c
     socket = join(short, key + '.sock');
   }
   if (!windows && Buffer.byteLength(socket) > 107) throw new Error('用户目录过长，超出 Linux 套接字路径上限');
-  return { key, cwd, dir, socket, shared, index: join(dir, 'threads.json'), lock: join(dir, 'lock'),
+  // 两种模式使用同一份工作区会话归属索引，写入由同一个服务锁串行化。
+  const index = workspace ? join(workspaceIndexes, workspace.id.slice('workspace:'.length) + '.json') : join(dir, 'threads.json');
+  return { key, cwd, dir, socket, shared, workspace, workspaceIndexes, index, lock: join(dir, 'lock'),
     log: join(dir, 'startup.log') };
 }
 export type Paths = ReturnType<typeof projectPaths>;

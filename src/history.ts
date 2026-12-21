@@ -6,6 +6,10 @@ interface ListedThread {
   source: string; status: { type: string };
 }
 type Page = { data: ListedThread[]; nextCursor: string | null };
+interface WorkspaceFilter {
+  id?: string;
+  owners: ReadonlyMap<string, { id: string }>;
+}
 
 /** 时间统一用毫秒返回给前端。0 表示没有可核对的提交，不能把访问时间显示为“刚刚”。 */
 export function submittedAt(t: Pick<ListedThread, 'recencyAt'>) {
@@ -54,31 +58,42 @@ export class History {
   }
 
   /** 当前工程和全局工程使用完全相同的时间来源和标题裁剪规则。 */
-  async browse(cwd: string, cursor: string | null, find?: string): Promise<Extract<Answer, { type: 'page' }>> {
+  async browse(cwd: string, cursor: string | null, find?: string, scope?: WorkspaceFilter): Promise<Extract<Answer, { type: 'page' }>> {
     if (!cwd) throw new Error('请选择一个有效的工程目录');
-    const page = await this.list(cursor, cwd, find);
+    const page = await this.list(cursor, scope?.id ? undefined : cwd, find, scope);
     const rows = page.data.map(t => ({
       id: t.id, updated: submittedAt(t), source: t.source, status: t.status.type,
       title: (t.name || t.preview || '未命名会话').trim().slice(0, 160),
     }));
-    return { type: 'page', cwd, rows, next: page.nextCursor };
+    return { type: 'page', cwd, ...(scope?.id && { project: scope.id }), rows, next: page.nextCursor };
   }
 
-  async list(cursor: string | null, cwd?: string, find?: string): Promise<Page> {
-    const limit = cwd ? 30 : 100;
+  async list(cursor: string | null, cwd?: string, find?: string, scope?: WorkspaceFilter): Promise<Page> {
+    const limit = cwd || scope ? 30 : 100;
+    const ids = scope?.id ? [...scope.owners].flatMap(([id, owner]) => owner.id === scope.id ? [id] : []) : undefined;
+    if (ids && (!ids.length || find && !ids.includes(find))) return { data: [], nextCursor: null };
+    const included = find ? [find] : ids && ids.length <= 100 ? ids : undefined;
     const fetch = (token: string | null, native: boolean) => this.rpc.request<Page>('thread/list', {
-      ...(cwd ? { cwd } : {}), ...(find ? { includedThreadIds: [find] } : {}), archived: false,
+      ...(cwd ? { cwd } : {}), ...(included ? { includedThreadIds: included } : {}), archived: false,
       sortKey: native ? 'recency_at' : 'created_at', sortDirection: 'desc',
       sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
       modelProviders: [], limit: native ? limit : 100, cursor: token,
     });
-    const allowed = (t: ListedThread) => (!cwd || t.cwd === cwd) && (!find || t.id === find);
+    const allowed = (t: ListedThread) => (!cwd || t.cwd === cwd) && (!find || t.id === find)
+      && (!scope || scope.owners.get(t.id)?.id === scope.id);
     if (!this.legacy) {
       // 新版 App Server 在用户提交时更新 recencyAt。用同一字段在服务端排序和分页，
       // 避免打开旧记录、长任务结束后把上一页的最后一条挤到下一页。
       try {
-        const page = await fetch(cursor, true);
-        const data = page.data.filter(allowed);
+        let page = await fetch(cursor, true);
+        let data = page.data.filter(allowed);
+        // 工作区线程可能分散在存储里。跳过只含其他工程线程的页。
+        const seen = new Set([cursor]);
+        while (!data.length && scope && page.nextCursor && !seen.has(page.nextCursor)) {
+          seen.add(page.nextCursor);
+          page = await fetch(page.nextCursor, true);
+          data = page.data.filter(allowed);
+        }
         await this.fillMissing(data);
         // 同一秒内提交时用固定 ID 打破平局。服务端对相等时间的返回顺序变化也不会让行跳动。
         data.sort((a, b) => submittedAt(b) - submittedAt(a) || b.id.localeCompare(a.id));

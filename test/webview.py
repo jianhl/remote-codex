@@ -25,7 +25,7 @@ USAGE = {
     ]}]
 }
 FOLDER = "/demo/remote-codex"
-SNAPSHOT = {"type": "snapshot", "remote": "ssh-remote", "folder": FOLDER, "multiple": False,
+SNAPSHOT = {"type": "snapshot", "remote": "ssh-remote", "folder": FOLDER,
             "state": {"cwd": FOLDER, "ready": True, "tasks": [], "approvals": [], "model": "GPT-6.2-Sol"}}
 
 
@@ -147,8 +147,11 @@ def run(page):
     task = {"id": "task", "status": "completed", "entries": [
         {"kind": "user", "text": "问题" + "a" * 120},
         {"kind": "assistant", "text": code + "\n\n|Title|Title|\n|---|---|\n|" + "b"*300 + "|123|"}]}
-    send({**SNAPSHOT, "remote": "wsl", "folder": folder, "multiple": True,
-          "state": {**SNAPSHOT["state"], "cwd": folder, "threadId": "t", "tasks": [task], "model": "m"*100}})
+    workspace = {"id": "workspace:test", "name": "工作区" + "a"*120, "roots": [folder, "/demo/second"]}
+    send({**SNAPSHOT, "remote": "wsl", "folder": folder, "projectName": workspace["name"],
+          "state": {**SNAPSHOT["state"], "cwd": folder, "workspace": workspace,
+                    "threadId": "t", "tasks": [task], "model": "m"*100}})
+    expect(page.locator("#project")).to_have_text(workspace["name"])
     page.locator("#connection").click()
     expect(menu).to_contain_text("正在读取")
     send({**USAGE, "requestId": latest()})
@@ -157,9 +160,15 @@ def run(page):
     expect(page.locator(".markdown table")).to_be_visible()
     page.locator("#usageProjects").click()
     expect(page.locator("#library")).to_be_visible()
-    send({"type": "projects", "projects": [{"cwd": folder, "name": "a"*120, "count": 2, "updated": 0}]})
+    send({"type": "projects", "projects": [
+        {"cwd": folder, "name": "a"*120, "count": 2, "updated": 0},
+        {"cwd": folder, "id": workspace["id"], "name": workspace["name"], "count": 1, "updated": 0},
+    ]})
+    expect(page.locator(".directory")).to_have_count(2)
     for w in [240, 289, 375, 600, 700, 1440]:
         measure(w, 660, ",#library,#library header,#catalog,#projects,.directory")
+    page.locator("#local").click()
+    assert page.evaluate("packets.at(-1).project") == workspace["id"]
     page.keyboard.press("Escape")
     trigger.click()
     expect(menu).to_be_visible()
@@ -443,6 +452,11 @@ def picker_and_pictures(page, send, measure, widths):
         page.screenshot(path=os.path.join(os.environ["RC_PICKER_SHOTS"], '工程图片表格.png'))
     thumbs.first.click()
     expect(page.locator('#pictureViewer')).to_be_visible()
+    with page.expect_download() as downloaded:
+        page.locator('#downloadPicture').click()
+    original = downloaded.value
+    assert original.suggested_filename == '共享-本地WSL.png'
+    assert Path(original.path()).read_bytes() == base64.b64decode(data)
     page.locator('#pictureCanvas img').click()
     expect(page.locator('#pictureCanvas')).to_have_class('actual')
     page.keyboard.press('Escape')
@@ -518,6 +532,46 @@ def picker_and_pictures(page, send, measure, widths):
     expect(page.locator('#timeline img')).to_have_count(0)
     expect(page.locator('#alert')).to_be_hidden()
     print('历史页图片、嵌套预览、外链拦截、代码块和缺失文件提示通过。')
+
+    stored = {**state, 'threadId': 'occupied', 'turnId': None, 'tasks': [task],
+              'supportsWriterConflict': True, 'writerConflict': True, 'notice': '当前显示只读历史。'}
+    send({**SNAPSHOT, 'state': stored})
+    expect(page.locator('#timeline .turn')).to_have_count(1)
+    expect(page.locator('#alert')).to_contain_text('只读历史')
+    for control in ['prompt', 'send', 'mode', 'model']:
+        expect(page.locator('#' + control)).to_be_disabled()
+    expect(page.locator('#new')).to_be_enabled()
+    expect(page.locator('#history')).to_be_enabled()
+    retry = page.locator('#retryThread')
+    retry.click()
+    expect(retry).to_be_disabled()
+    assert page.evaluate("packets.at(-1)") == {'type': 'switch', 'threadId': 'occupied'}
+    send({**SNAPSHOT, 'state': stored})
+    send({'type': 'switched'})
+    expect(retry).to_be_enabled()
+    retry.click()
+    send({**SNAPSHOT, 'state': {**stored, 'writerConflict': False, 'notice': ''}})
+    send({'type': 'switched'})
+    expect(retry).to_be_hidden()
+    expect(page.locator('#prompt')).to_be_enabled()
+    print('其他后台写入时可查看只读历史，重新接续后恢复输入。')
+
+    count = page.evaluate(requests + '.length')
+    analysis = {"id": "v-tool", "status": "inProgress", "entries": [
+        {"id": "img-tool", "kind": "tool", "text": "查看图片", "pictures": [{"name": "分析 #%.png"}]}]}
+    send({**SNAPSHOT, 'state': {**state, 'threadId': 'tool-t', 'turnId': 'v-tool', 'tasks': [analysis]}})
+    req = wait_request(count + 1)
+    assert req['itemPicture'] and req['entryId'] == 'img-tool'
+    assert 'path' not in req and 'source' not in req
+    page.evaluate("""([id,s])=>dispatchEvent(new MessageEvent('message',{data:{type:'picture',requestId:id,
+        mime:'image/png',bytes:Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer}}))""", [req['requestId'], data])
+    page.locator('#timeline .progress .image-step img').click()
+    with page.expect_download() as downloaded:
+        page.locator('#downloadPicture').click()
+    assert downloaded.value.suggested_filename == '分析 #%.png'
+    assert Path(downloaded.value.path()).read_bytes() == base64.b64decode(data)
+    page.locator('#closePicture').click()
+    print('运行中的工具图片可放大并下载原始文件。')
 
 
 def running_chat(page, send, measure, widths):

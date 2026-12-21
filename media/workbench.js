@@ -125,7 +125,9 @@ function copy(text) {
 }
 function controls(changedProject = false) {
   const busy = !!state?.turnId;
-  const disabled = !state?.ready || sending;
+  const blocked = !state?.ready || sending;
+  const writerConflict = !!state?.writerConflict;
+  const disabled = blocked || writerConflict;
   input.disabled = disabled;
   const canSteer = busy && state.supportsSteer;
   additions.update(state, changedProject, disabled);
@@ -137,21 +139,23 @@ function controls(changedProject = false) {
   $('send').title = canSteer ? '追加到当前执行中的任务' : '发送';
   $('send').setAttribute('aria-label', $('send').title);
   const canSwitch = !busy || !!state?.running;
-  $('new').disabled = disabled || !canSwitch;
-  $('back').disabled = disabled;
+  $('new').disabled = blocked || !canSwitch;
+  $('back').disabled = blocked;
   $('interrupt').title = '停止本轮任务';
   $('interrupt').hidden = !stop;
   $('interrupt').disabled = disabled;
-  $('history').disabled = disabled;
+  $('history').disabled = blocked;
   if ($('library').open) libraryControls();
-  input.placeholder = additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
+  input.placeholder = writerConflict ? '历史会话只读' : additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
     : busy ? '任务正在运行…' : state?.threadId ? '提出后续变更要求' : '随心输入';
   const error = failure || state?.notice;
   $('alert').hidden = !error;
   $('alert').querySelector('span').textContent = error ?? '';
   const needsUpgrade = state?.ready && needsServiceUpgrade(state, mapped);
   $('reconnect').hidden = !!state?.ready && !needsUpgrade;
-  permissions.update(state, changedProject, sending);
+  $('retryThread').hidden = !writerConflict;
+  $('retryThread').disabled = blocked || switching;
+  permissions.update(state, changedProject, sending || writerConflict);
   const live = state?.live;
   const notes = [];
   if (live && !!live.plan !== !!state.plan) notes.push('下轮' + (state.plan ? '开启' : '关闭') + '计划模式');
@@ -167,13 +171,13 @@ function controls(changedProject = false) {
   $('settingsNote').textContent = notes.join(' · ');
   $('autoResult').hidden = !state?.autoResult;
   $('autoResult').textContent = state?.autoResult || '';
-  picker.update(state, changedProject, sending);
+  picker.update(state, changedProject, sending || writerConflict);
 }
 function selections() {
   return { ...picker.selection(), ...permissions.selection(), ...additions.selection() };
 }
 function changeGoal(objective) {
-  if (sending || !state?.ready) return;
+  if (sending || !state?.ready || state.writerConflict) return;
   const action = { type: 'goal', objective, threadId: state.threadId, ...(!state.threadId && selections()) };
   sending = true;
   failure = '';
@@ -209,13 +213,18 @@ input.onkeydown = e => {
 $('send').onclick = submit;
 $('interrupt').onclick = () => send({ type: 'interrupt', threadId: state.threadId, turnId: state.turnId });
 function switchChat(threadId) {
-  if (sending) return;
+  if (sending || switching) return;
   $('quick').hidden = true;
-  if (threadId && threadId === state.threadId) return input.focus();
+  if (threadId && threadId === state.threadId) {
+    if (!state.writerConflict) return input.focus();
+    switching = true;
+    failure = '';
+    controls();
+  }
   send({ type: 'switch', threadId });
 }
+$('retryThread').onclick = () => switchChat(state.threadId);
 $('new').onclick = () => switchChat(null);
-$('choose').onclick = () => send('project');
 $('settings').onclick = () => send('settings');
 $('editor').onclick = () => send('editor');
 $('ide').onclick = () => send('context');
@@ -265,7 +274,7 @@ function changeCounts(plus, minus) {
   wrap.append(element('small', '+' + plus, 'completed'), element('small', '−' + minus, 'failed'));
   return wrap;
 }
-function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd }, preview, expanded) {
+function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd, workspace }, preview, expanded) {
   const row = element('details', undefined, 'change operation');
   const target = destination(change);
   const path = target === change.path ? change.path : change.path + ' → ' + target;
@@ -281,7 +290,7 @@ function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd }
   }
   // 优先显示文件名，完整路径仍可悬停查看，长路径不能撑宽侧栏。
   const name = target.split(/[\\/]/).at(-1);
-  const unavailable = cwd !== state?.cwd ? '请在所属工程打开文件'
+  const unavailable = (workspace?.id ?? cwd) !== currentProject() ? '请在所属工程打开文件'
     : status === 'completed' && change.kind?.type === 'delete' ? '文件已删除'
     : status !== 'completed' && change.kind?.type === 'add' ? '新增文件尚未写入工程' : '';
   const actions = element('span', undefined, 'file-actions');
@@ -311,10 +320,10 @@ function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd }
 }
 
 // 标题只处理折叠和键盘快捷键。鼠标通过文件行末的两个独立按钮打开文件或阅览对比。
-function fileChanges(task, { threadId, cwd }, preview, expanded = new Set()) {
+function fileChanges(task, location, preview, expanded = new Set()) {
   const edits = editsIn(task);
   if (!edits.length) return;
-  const request = { threadId, turnId: task.id, preview };
+  const request = { threadId: location.threadId, turnId: task.id, preview };
   const group = element('details', undefined, 'changes');
   const heading = element('summary');
   const key = 'changes:' + task.id;
@@ -324,7 +333,7 @@ function fileChanges(task, { threadId, cwd }, preview, expanded = new Set()) {
   group.append(heading);
   let added = 0, removed = 0;
   for (const edit of edits) {
-    const { row, plus, minus } = changeRow(edit, { threadId, cwd }, preview, expanded);
+    const { row, plus, minus } = changeRow(edit, location, preview, expanded);
     group.append(row);
     added += plus;
     removed += minus;
@@ -374,6 +383,23 @@ $('changeSummary').onkeydown = event => {
 };
 
 function displayEntry(e, task, previewContext) {
+  const context = previewContext || { threadId: state.threadId, turnId: task.id, preview: false };
+  let gallery;
+  if (e.pictures?.length) {
+    gallery = element('div', undefined, 'entry-pictures');
+    for (let index = 0; index < e.pictures.length; index++) {
+      const slot = element('span', undefined, 'picture');
+      slot.dataset.index = index;
+      gallery.append(slot);
+    }
+    pictures.mount(gallery, e.pictures.map(image => ({ ...image, alt: image.name })),
+      { ...context, entryId: e.id, itemPicture: true });
+  }
+  if (gallery && e.kind === 'tool') {
+    const box = element('div', undefined, 'image-step');
+    box.append(element('small', e.text), gallery);
+    return box;
+  }
   if (['command', 'tool'].includes(e.kind)) {
     const box = element('details', undefined, 'operation');
     box.dataset.key = e.id;
@@ -391,9 +417,10 @@ function displayEntry(e, task, previewContext) {
   if (user && task) actions.append(tool('edit', '编辑后重新发送', () => {
     input.value = e.text; input.oninput(); input.focus();
   }));
-  const context = previewContext || { threadId: state.threadId, turnId: task.id, preview: false };
   box.append(user ? element('div', e.text, 'content')
-    : markdown(e.text || '…', { ...context, entryId: e.id }), actions);
+    : markdown(e.text || '…', { ...context, entryId: e.id }));
+  if (gallery) box.append(gallery);
+  box.append(actions);
   return box;
 }
 
@@ -455,7 +482,7 @@ function renderRunning() {
     other.title = '切换到 ' + pending.title;
   }
   recentRows();
-  if (library.open && rows.length && viewed === state?.cwd) listRows();
+  if (library.open && rows.length && viewed === currentProject()) listRows();
 }
 // 只更新相对时间标签。不会因点击、刷新或时间流逝改变记录的时间戳和排列顺序。
 setInterval(() => {
@@ -634,7 +661,7 @@ window.addEventListener('message', ({ data }) => {
     mapped = !!data.mapped;
     clockOffset = state?.serverTime ? state.serverTime - Date.now() : 0;
     failure = data.error;
-    if (!state) sending = false;
+    if (!state) sending = switching = false;
     const folder = data.folder ?? '';
     const projectKey = data.projectKey ?? folder;
     changedProject = projectKey !== lastProject;
@@ -646,7 +673,7 @@ window.addEventListener('message', ({ data }) => {
       draftThread = undefined;
       input.value = '';
       additions.restore();
-      sending = false;
+      sending = switching = false;
       $('quick').hidden = true;
       library.close();
       recent = [];
@@ -656,10 +683,10 @@ window.addEventListener('message', ({ data }) => {
     if (state?.ready && !wasReady) {
       requestRecent();
     }
-    $('project').textContent = folder.split(/[\\/]/).pop() || '工程会话';
-    $('project').title = folder;
-    $('choose').hidden = !data.multiple;
-    if (!library.open) $('scope').textContent = $('scope').title = folder;
+    $('project').textContent = data.projectName || folder.split(/[\\/]/).pop() || '工程会话';
+    $('project').title = state?.workspace?.file || data.projectName || folder;
+    $('local').textContent = state?.workspace ? '当前工作区' : '当前工程';
+    if (!library.open) $('scope').textContent = $('scope').title = data.projectName || folder;
     const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows', macos: 'macOS',
       'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
     $('connection').textContent = remote + ' · ' + (state?.ready ? '常驻' : failure ? '已断开' : '连接中');
@@ -699,15 +726,16 @@ window.addEventListener('message', ({ data }) => {
     return additions.append(data);
   } else if (data.type === 'page' && data.recent) {
     // 新旧后台的列表请求耗时可能不同，迟到的快速列表不能覆盖已打开的历史浏览器分页。
-    if (data.cwd !== state?.cwd) return;
+    if ((data.project ?? data.cwd) !== currentProject()) return;
     recent = data.rows;
     recentRows();
     renderTasks();
   } else if (['projects', 'page', 'preview'].includes(data.type)) {
     libraryAnswer(data);
   } else if (data.type === 'switched') {
+    switching = false;
     library.close();
-    input.focus();
+    if (!state?.writerConflict) input.focus();
     failure = '';
     requestRecent();
   } else if (data.type === 'goalResult') {
@@ -722,11 +750,11 @@ window.addEventListener('message', ({ data }) => {
     additions.restore();
     sending = false;
   } else if (data.type === 'failure') {
-    sending = false;
+    sending = switching = false;
     for (const button of document.querySelectorAll('#approvals button')) button.disabled = false;
     for (const form of document.querySelectorAll('#approvals .question')) form.retryQuestion();
     if (library.open) {
-      browsing = switching = reading = false;
+      browsing = reading = false;
       $('problem').textContent = data.message;
       $('problem').hidden = false;
     } else failure = data.message;
@@ -740,7 +768,7 @@ function openLibrary(global = false) {
   if (!state?.ready) return;
   library.showModal();
   if (global) showProjects();
-  else showSessions(state.cwd);
+  else showCurrentProject();
 }
 $('project').onclick = $('browse').onclick = () => openLibrary();
 $('all').onclick = () => openLibrary(true);
@@ -771,6 +799,13 @@ let verified = false;
 let projectCursor = null;
 const directories = new Map();
 
+function currentProject() { return state?.workspace?.id ?? state?.cwd; }
+
+function showCurrentProject() {
+  if (!state?.ready) return;
+  showSessions(currentProject(), state.workspace?.name ?? state.cwd);
+}
+
 // 全局目录按需加载，每页只接收各目录的会话数量和最新时间，无需预读任何其他工程的对话。
 function showProjects(more = false) {
   if (!more) {
@@ -791,9 +826,9 @@ function showProjects(more = false) {
   send({ type: 'projects', cursor: projectCursor });
 }
 
-function showSessions(cwd) {
-  viewed = cwd;
-  $('scope').textContent = $('scope').title = cwd;
+function showSessions(id, label) {
+  viewed = id;
+  $('scope').textContent = $('scope').title = label;
   $('search').value = '';
   $('catalog').hidden = true;
   $('browser').hidden = false;
@@ -806,13 +841,15 @@ function projectRows() {
   list.replaceChildren();
   const groups = [...directories.values()].sort((a, b) => b.updated - a.updated);
   for (const row of groups) {
-    if (!(row.name + ' ' + row.cwd).toLowerCase().includes(matches)) continue;
-    const choice = button('', () => showSessions(row.cwd), 'directory');
+    const path = row.workspaceFile || row.cwd;
+    if (!(row.name + ' ' + path).toLowerCase().includes(matches)) continue;
+    const id = row.id ?? row.cwd;
+    const choice = button('', () => showSessions(id, row.id ? row.name : row.cwd), 'directory');
     const name = element('strong', row.name);
-    if (row.cwd === state?.cwd) name.append(element('small', '当前工程', 'tag'));
+    if (id === currentProject()) name.append(element('small', row.id ? '当前工作区' : '当前工程', 'tag'));
     const summary = [row.count + (projectCursor ? '+' : '') + ' 个会话'];
     if (row.updated) summary.push(new Date(row.updated).toLocaleString('zh-CN'));
-    choice.append(name, element('code', row.cwd), element('small', summary.join(' · ')));
+    choice.append(name, element('code', path), element('small', summary.join(' · ')));
     list.append(choice);
   }
   $('totals').textContent = '已发现 ' + directories.size + ' 个工程';
@@ -821,13 +858,13 @@ function projectRows() {
 }
 
 $('global').onclick = () => showProjects();
-$('local').onclick = () => showSessions(state.cwd);
+$('local').onclick = showCurrentProject;
 $('projectSearch').oninput = projectRows;
 $('nextProjects').onclick = () => showProjects(true);
 
 
 function libraryControls() {
-  const foreign = viewed !== state?.cwd;
+  const foreign = viewed !== currentProject();
   const live = !foreign && selected === state?.threadId && state?.turnId;
   const busy = !!state?.turnId && !state.running && !foreign && !live;
   $('local').disabled = $('global').disabled = $('nextProjects').disabled = browsing || switching || !state?.ready;
@@ -899,17 +936,18 @@ function libraryAnswer(answer) {
     if ($('catalog').hidden) return;
     browsing = false;
     for (const row of answer.projects) {
-      const old = directories.get(row.cwd);
+      const id = row.id ?? row.cwd;
+      const old = directories.get(id);
       if (old) {
         old.count += row.count;
         old.updated = Math.max(old.updated, row.updated);
-      } else directories.set(row.cwd, row);
+      } else directories.set(id, row);
     }
     projectCursor = answer.next;
     projectRows();
     return;
   }
-  if (answer.cwd !== viewed) return;
+  if ((answer.project ?? answer.workspace?.id ?? answer.cwd) !== viewed) return;
   if (answer.type === 'page') {
     browsing = false;
     cursor = answer.next;
@@ -951,7 +989,7 @@ $('older').onclick = () => { pages.push(older); readPage(); };
 $('newer').onclick = () => { pages.pop(); readPage(); };
 $('close').onclick = () => library.close();
 $('load').onclick = () => {
-  if (viewed !== state.cwd) {
+  if (viewed !== currentProject()) {
     send({ type: 'openOwner', threadId: selected });
     library.close();
     return;

@@ -193,6 +193,33 @@ async function main() {
     await until(() => !states[0].turnId, '带附件的计划轮次结束');
     assert.equal(JSON.stringify(states[0]).includes('data:image'), false);
     console.log('真实 CLI 完成文件模糊搜索、图片输入、内置计划模式、运行中关闭计划与带附件追加');
+    const imageBytes = readFileSync(join(f.cwd, '示例.png')).toString('base64');
+    const submitted = states[0].tasks.at(-1)!;
+    const uploaded = submitted.entries.find(e => e.kind === 'user' && e.pictures?.length);
+    assert.ok(uploaded, '用户发给 Codex 的图片在会话中可见');
+    const attachment = await a.send({ type: 'entryImage', threadId: planThread, turnId: submitted.id, entryId: uploaded.id, index: 0 });
+    assert.ok(attachment?.type === 'image' && attachment.base64 === imageBytes);
+
+    const path = join(f.cwd, '工具图片 #%.png');
+    writeFileSync(path, Buffer.from(imageBytes, 'base64'));
+    f.setNext('wait');
+    await a.send({ type: 'send', threadId: planThread, text: '查看工程的图片' });
+    await f.waitRequest();
+    f.setNext('wait');
+    f.viewImage(path);
+    await f.waitRequest();
+    const viewed = await until(() => states[0].tasks.at(-1)?.entries.find(e => e.text === '查看图片' && e.pictures?.[0].source),
+      '模型仍在执行时收到图片记录');
+    assert.ok(viewed?.pictures?.[0].source, 'Codex 仍在执行时即可看到工具图片');
+    const image = await a.send({ type: 'image', source: viewed.pictures[0].source });
+    assert.ok(image?.type === 'image' && image.base64 === imageBytes);
+    f.release();
+    await until(() => !states[0].turnId, '查看图片的任务完成');
+    const history = await a.send({ type: 'preview', threadId: planThread });
+    assert.ok(history?.type === 'preview' && history.tasks.flatMap(t => t.entries).some(e =>
+      e.text === '查看图片' && e.pictures?.[0].name === '工具图片 #%.png'));
+    assert.equal(JSON.stringify(history).includes('data:image'), false);
+    console.log('真实 Codex 发送的附件及 view_image 工具图片可读取，历史预览保留引用');
     await a.send({ type: 'switch', threadId: null });
     f.setNext('wait');
     const beforeGoal = f.count;

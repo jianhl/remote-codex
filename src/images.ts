@@ -24,25 +24,38 @@ function localPath(root: string, source: string) {
   const drive = process.platform === 'win32' && /^[a-z]:[\\/]/i.test(file);
   if (!file || /[\x00-\x1f]/.test(file) || /^[\\/]{2}/.test(file) || file.slice(drive ? 2 : 0).includes(':'))
     throw new Error(denied);
-  const path = resolve(root, file);
-  if (!inside(root, path)) throw new Error(denied);
-  return path;
+  return resolve(root, file);
 }
 
-/** 不能根据后缀直接把任意文件当作图片回传。只接受能识别的栅格文件签名，排除 HTML 和 SVG。 */
-function imageType(file: string, bytes: Buffer) {
-  const ext = extname(file).toLowerCase();
+/** 只接受能识别的栅格文件签名，排除 HTML 和 SVG。 */
+function imageType(bytes: Buffer) {
   const tag = (start: number, length: number) => bytes.toString('latin1', start, start + length);
-  if (ext === '.png' && tag(0, 8) === '\x89PNG\r\n\x1a\n') return 'image/png';
-  if (['.jpg', '.jpeg'].includes(ext) && tag(0, 3) === '\xff\xd8\xff') return 'image/jpeg';
-  if (ext === '.gif' && ['GIF87a', 'GIF89a'].includes(tag(0, 6))) return 'image/gif';
-  if (ext === '.webp' && tag(0, 4) === 'RIFF' && tag(8, 4) === 'WEBP') return 'image/webp';
+  if (tag(0, 8) === '\x89PNG\r\n\x1a\n') return 'image/png';
+  if (tag(0, 3) === '\xff\xd8\xff') return 'image/jpeg';
+  if (['GIF87a', 'GIF89a'].includes(tag(0, 6))) return 'image/gif';
+  if (tag(0, 4) === 'RIFF' && tag(8, 4) === 'WEBP') return 'image/webp';
   throw new Error('图片格式无效或不支持');
 }
 
-export async function readProjectImage(cwd: string, source: string): Promise<ImageReply> {
-  const root = await realpath(cwd);
-  const path = localPath(root, source);
+export function inlineImage(value: string, declaredType?: string): ImageReply {
+  const prefix = /^data:(image\/(?:png|jpeg|gif|webp));base64,/i.exec(value);
+  const base64 = prefix ? value.slice(prefix[0].length) : value;
+  if (base64.length > 4 * Math.ceil(maximum / 3)) throw new Error('图片超过 8 MiB');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1)
+    throw new Error('图片编码无效');
+  const bytes = Buffer.from(base64, 'base64');
+  if (bytes.length > maximum) throw new Error('图片超过 8 MiB');
+  const mime = imageType(bytes);
+  const expected = declaredType ?? prefix?.[1];
+  if (expected && expected.toLowerCase() !== mime) throw new Error('图片类型与内容不符');
+  return { type: 'image', mime, base64: bytes.toString('base64') };
+}
+
+export async function readProjectImage(cwd: string, source: string, roots?: readonly string[]): Promise<ImageReply> {
+  const base = roots ? cwd : await realpath(cwd);
+  const path = localPath(base, source);
+  const root = (roots ?? [base]).find(root => inside(root, path));
+  if (!root) throw new Error(denied);
   if (!/^\.(?:png|jpe?g|gif|webp)$/i.test(extname(path))) throw new Error('图片格式不支持');
   const file = await realpath(path);
   if (!inside(root, file)) throw new Error(denied);
@@ -63,6 +76,9 @@ export async function readProjectImage(cwd: string, source: string): Promise<Ima
       if (!bytesRead) throw new Error('图片正在写入，请重试');
       offset += bytesRead;
     }
-    return { type: 'image', mime: imageType(path, bytes), base64: bytes.toString('base64') };
+    const mime = imageType(bytes);
+    const ext = extname(path).toLowerCase();
+    if (mime !== 'image/' + (ext === '.jpg' ? 'jpeg' : ext.slice(1))) throw new Error('图片格式无效或不支持');
+    return { type: 'image', mime, base64: bytes.toString('base64') };
   } finally { await handle.close(); }
 }

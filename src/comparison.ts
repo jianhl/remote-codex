@@ -161,7 +161,8 @@ function baseAt(base: string | undefined, later: FileChange[]) {
   return base;
 }
 
-export async function comparison(edits: Edit[], index: number, cwd?: string, readRemote?: ReadRemote): Promise<Pair> {
+export async function comparison(edits: Edit[], index: number, cwd?: string, readCurrent?: ReadRemote,
+  remote = !!readCurrent): Promise<Pair> {
   const { change, status } = edits[index];
   const kind = change.kind?.type;
   const note = status === 'completed' ? '' : '拟议修改';
@@ -169,9 +170,9 @@ export async function comparison(edits: Edit[], index: number, cwd?: string, rea
   // 先确认文件还在，再处理补丁。缺失时仍保留对比页，不能用历史片段填充两侧。
   if (kind === 'delete' && status === 'completed') return { before: '', after: '', note: '文件已删除' };
   if (cwd && (kind !== 'add' || status === 'completed')) {
-    const trace = traceFile(cwd, edits, index, !!readRemote);
+    const trace = traceFile(cwd, edits, index, remote);
     if (!trace) return { before: '', after: '', note: '文件已删除' };
-    const text = await (readRemote ? readRemote(trace.file) : workspaceText(cwd, trace.file)).catch(() => undefined);
+    const text = await (readCurrent ? readCurrent(trace.file) : workspaceText(cwd, trace.file)).catch(() => undefined);
     if (text === null) return { before: '', after: '', note: '文件不存在' };
     if (kind !== 'add' && kind !== 'delete') base = baseAt(text, trace.later);
   }

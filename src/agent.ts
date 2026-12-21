@@ -11,7 +11,8 @@ import { pipeToken, projectPaths, tryMacLock } from './paths';
 const windows = process.platform === 'win32';
 if (!windows) process.umask(0o077);
 const [, , executable, folder] = process.argv;
-const paths = projectPaths(folder, undefined, process.argv[4] === 'official');
+const paths = projectPaths(folder, undefined, process.argv[4] === 'official', true,
+  process.argv[6] ? JSON.parse(process.argv[6]) : undefined);
 if (process.platform === 'darwin') {
   const fd = tryMacLock(paths.lock);
   if (fd === undefined) process.exit(0);
@@ -109,7 +110,7 @@ const server = createServer(client => {
     // 老版 CLI 可能需要翻页查找提交时刻。目录查询只读取服务器元数据，
     // 不可占用操作队列，否则浏览大工程时会阻塞审批与中断。
     if (!closing && validQuery(action)) {
-      void session.query(action).then(answer => send(client, { type: 'ack', id, answer }),
+      void session.query(action, client).then(answer => send(client, { type: 'ack', id, answer }),
         e => send(client, { type: 'ack', id, error: message(e) }));
       return;
     }
@@ -117,6 +118,12 @@ const server = createServer(client => {
     queue = queue.then(async () => {
       if (closing) return;
       try {
+        if (action?.type === 'workspace') {
+          session.updateWorkspace(action.workspace, client);
+          broadcast();
+          send(client, { type: 'ack', id });
+          return;
+        }
         if (!validAction(action)) throw new Error('操作参数无效');
         await session.act(action, client);
         broadcast();
@@ -165,8 +172,8 @@ server.listen(paths.socket, () => {
   }, reason => {
     if (!closing) shutdown(reason);
   }, process.argv[5] === '--analytics-default-enabled');
-  session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule);
-  const alternate = process.platform === 'linux'
+  session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule, paths.workspace, paths.workspaceIndexes);
+  const alternate = process.platform === 'linux' && !paths.workspace
     ? projectPaths(paths.cwd, undefined, !paths.shared, false).index : undefined;
-  void rpc.initialize().then(() => session.restore(alternate)).then(() => broadcast()).catch(e => shutdown(message(e)));
+  queue = rpc.initialize().then(() => session.restore(alternate)).then(() => broadcast()).catch(e => shutdown(message(e)));
 });

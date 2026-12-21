@@ -24,11 +24,14 @@ function sse(res: ServerResponse, payload: object) {
   res.write('data: ' + JSON.stringify(payload) + '\n\n');
 }
 
-function finish(res: ServerResponse, approval: boolean, patch?: string, ask = false, responseText?: string) {
+function finish(res: ServerResponse, approval: boolean, patch?: string, ask = false, responseText?: string, image?: string) {
   const id = randomUUID();
   const text = responseText ?? ('离线执行完成 · ' + id.slice(0, 8));
   // 让真实 App Server 执行文件操作，同时可以验证历史恢复时保存的补丁格式。
-  const item = ask ? {
+  const item = image ? {
+    type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'view_image',
+    arguments: JSON.stringify({ path: image }),
+  } : ask ? {
     type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'request_user_input',
     arguments: JSON.stringify({ questions: [{ id: 'style', header: '格式', question: '报告使用哪种格式？',
       options: [{ label: '简短', description: '只显示结论' }, { label: '详细', description: '包括测试过程' }] }] }),
@@ -46,8 +49,8 @@ function finish(res: ServerResponse, approval: boolean, patch?: string, ask = fa
     content: [{ type: 'output_text', text, annotations: [] }],
   };
   sse(res, { type: 'response.output_item.added', output_index: 0,
-    item: approval || patch || ask ? item : { ...item, content: [] } });
-  if (!approval && !patch && !ask) {
+    item: item.type === 'function_call' ? item : { ...item, content: [] } });
+  if (item.type === 'message') {
     for (const delta of [text.slice(0, 5), text.slice(5)]) {
       sse(res, { type: 'response.output_text.delta', delta, item_id: item.id, output_index: 0, content_index: 0 });
     }
@@ -147,6 +150,11 @@ trust_level = "trusted"
     get lastInput() { return lastInput; },
     setNext(value: typeof next) { next = value; },
     waitRequest: () => until(() => gates.length > 0, '真实 Codex 访问本地 Responses'),
+    viewImage(path: string) {
+      const res = gates.shift();
+      if (!res) throw new Error('没有等待图片操作的请求');
+      finish(res, false, undefined, false, undefined, path);
+    },
     ask() {
       const res = gates.shift();
       if (!res) throw new Error('没有等待提问的请求');

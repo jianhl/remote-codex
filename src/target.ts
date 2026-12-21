@@ -1,6 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { isAbsolute, join, posix, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { name, publisher } from '../package.json';
@@ -9,6 +8,7 @@ import { findCodex } from './executable';
 import { projectPaths } from './paths';
 import { bridgeForProject, launcher } from './runtime';
 import type { State } from './protocol';
+import { directory, workspaceId, type WorkspaceScope } from './workspace';
 
 export interface Mapping {
   localFolder: string;
@@ -37,6 +37,9 @@ export interface Target {
   distribution?: string;
   relayPath?: string;
   settings: Preferences;
+  workspace?: WorkspaceScope;
+  localRoots?: string[];
+  mappedWorkspace?: boolean;
 }
 
 const execute = promisify(execFile);
@@ -70,21 +73,66 @@ export function selectTarget(local: string, settings: Preferences, windows: bool
   return { ...base, kind: 'native', folder: local };
 }
 
-export async function resolveTarget(folder: string, settings: Preferences): Promise<Target> {
-  const windows = process.platform === 'win32';
-  const local = windows ? realpathSync.native(folder) : realpathSync(folder);
-  let hasWSL = false;
-  if (windows && (!settings.backend || settings.backend === 'auto')) {
+async function wslInstalled(settings: Preferences) {
+  if (process.platform === 'win32' && (!settings.backend || settings.backend === 'auto')) {
     try {
       const result = await execute(wslProgram(), ['--list', '--quiet'],
         { encoding: 'buffer', windowsHide: true, timeout: 6000, cwd: homedir() });
-      hasWSL = !!result.stdout.toString('utf16le').trim();
+      return !!result.stdout.toString('utf16le').trim();
     } catch { /* 没有安装发行版时仍可使用 Windows 原生 CLI。 */ }
   }
-  const target = selectTarget(local, settings, windows, hasWSL);
+  return false;
+}
+
+function diskTarget(folder: string, settings: Preferences, hasWSL: boolean) {
+  const target = selectTarget(directory(folder), settings, process.platform === 'win32', hasWSL);
   if (target.kind === 'native' && !['darwin', 'linux', 'win32'].includes(process.platform))
     throw new Error(`Remote Codex 暂不支持在 ${process.platform} 本机运行。可通过 SSH 连接 Linux 工程。`);
   return target;
+}
+
+export async function resolveTarget(folder: string, settings: Preferences): Promise<Target> {
+  return diskTarget(folder, settings, await wslInstalled(settings));
+}
+
+export async function resolveWorkspaceTarget(workspace: WorkspaceScope, settings: Preferences): Promise<Target> {
+  const available = await wslInstalled(settings);
+  const targets = workspace.roots.flatMap(root => {
+    try { return [diskTarget(root, settings, available)]; }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code!)) throw error;
+      return [];
+    }
+  });
+  const primary = targets[0];
+  if (!primary) throw new Error('当前工作区没有可用的工程目录。');
+  let distribution = primary.distribution?.trim();
+  const sameHost = targets.every(root => root.kind === primary.kind && root.host === primary.host);
+  const distributions = new Set(targets.map(root => root.distribution?.trim().toLowerCase() || ''));
+  if (sameHost && primary.kind === 'wsl' && distributions.size === 2 && distributions.delete('')) {
+    const { stdout } = await execute(wslProgram(), ['--exec', '/usr/bin/printenv', 'WSL_DISTRO_NAME'],
+      { cwd: homedir(), timeout: 6000, windowsHide: true });
+    distributions.add(stdout.trim().toLowerCase());
+    distribution ||= stdout.trim();
+  }
+  if (!sameHost || distributions.size > 1)
+    throw new Error('请将工作区的所有文件夹配置到同一执行主机或 WSL 发行版。');
+  const mapped = targets.some(root => root.kind !== 'native' && !root.convert);
+  const toLinux = async (file: string) => {
+    const { stdout } = await execute(wslProgram(), [
+      ...(distribution ? ['--distribution', distribution] : []),
+      '--exec', '/usr/bin/wslpath', '-u', file,
+    ], { cwd: homedir(), timeout: 6000, windowsHide: true });
+    return stdout.trimEnd();
+  };
+  const roots = await Promise.all(targets.map(root => root.convert ? toLinux(root.folder) : root.folder));
+  const converted = workspace.file && primary.convert && !mapped ? await toLinux(workspace.file).catch(() => undefined) : undefined;
+  const file = converted || workspace.file;
+  const windowHost = mapped || primary.convert && workspace.file && !converted ? hostname() : workspace.windowHost;
+  const path = file && !converted && process.platform === 'win32' ? file.toLowerCase() : file;
+  const id = path ? workspaceId((windowHost ? windowHost + '\0' : '') + path) : workspace.id;
+  return { ...primary, distribution, workspace: { ...workspace, id, roots, file, windowHost },
+    localRoots: targets.map(root => root.local), mappedWorkspace: mapped };
 }
 
 // 非交互式 WSL 和 SSH 往往不加载用户的 nvm 配置。先尝试 VS Code Server 自带的 Node，
@@ -111,6 +159,7 @@ const encode = (text: string) => Buffer.from(text).toString('base64');
 export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number) {
   const { kind, folder, settings } = target;
   const payload = encode(JSON.stringify({ folder, convert: target.convert, stop, upgradePid, analytics: settings.analytics,
+    workspace: target.workspace,
     executable: settings.executable?.startsWith('/') ? settings.executable : undefined }));
   if (kind === 'wsl') {
     const distribution = target.distribution?.trim();
@@ -133,10 +182,32 @@ export function relayCommand(target: Target, stop: boolean, bundle: string, upgr
 /** 中转仅在首份真实快照抵达时算连接成功。失败不会自动改投另一台主机或重发操作。 */
 export async function connectTarget(target: Target, onState: (state: State) => void, onClose: () => void,
   stop = false, bundleDir = __dirname, upgradePid?: number): Promise<Client> {
+  if (!target.workspace) return openTarget(target, onState, onClose, stop, bundleDir, upgradePid);
+  let latest: State | undefined;
+  let accepted = false;
+  const connection = await openTarget(target, state => {
+    if (accepted) onState(state);
+    else latest = state;
+  }, () => { if (accepted) onClose(); }, stop, bundleDir, upgradePid);
+  try {
+    if (latest && latest.workspace?.id !== target.workspace.id)
+      throw new Error('执行端尚未支持 VS Code 工作区，请更新该主机上的 Remote Codex。');
+    if (!stop) await connection.send({ type: 'workspace', workspace: target.workspace });
+    accepted = true;
+    if (latest) onState(latest);
+    return connection;
+  } catch (error) {
+    connection.dispose();
+    throw error;
+  }
+}
+
+async function openTarget(target: Target, onState: (state: State) => void, onClose: () => void,
+  stop: boolean, bundleDir: string, upgradePid?: number): Promise<Client> {
   const { settings, local } = target;
   if (target.kind === 'native') {
     const bridge = settings.shared ? launcher : bridgeForProject(settings.executable);
-    const paths = projectPaths(local, undefined, !!bridge);
+    const paths = projectPaths(local, undefined, !!bridge, true, target.workspace);
     return Client.connect(paths, onState, onClose, stop ? undefined : () => ({
       executable: bridge ?? findCodex({ setting: settings.executable, bundled: settings.bundled, preferBundled: true }),
       analytics: settings.analytics,

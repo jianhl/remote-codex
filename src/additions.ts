@@ -1,6 +1,6 @@
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { readProjectImage } from './images';
 import { validPath, type Attachment, type CatalogItem, type FileRef, type Query } from './protocol';
 import type { Rpc } from './rpc';
@@ -23,10 +23,12 @@ type Input = { type: 'text'; text: string; text_elements: [] } | { type: 'image'
 
 /** 路径来自常驻服务所在的机器。二次校验真实路径，避免通过链接或已被替换的目录引用工程外的文件。 */
 async function checked(root: string, ref: FileRef) {
-  if (!validPath(ref.path)) throw new Error('请输入工程内的相对路径。');
+  const rootFolder = ref.type === 'folder' && ref.path === '';
+  if (!rootFolder && !validPath(ref.path)) throw new Error('请输入工程内的相对路径。');
   const path = await realpath(resolve(root, ref.path));
   const name = relative(root, path);
-  if (!name || isAbsolute(name) || name === '..' || name.startsWith('..' + sep)) throw new Error('只能添加工程内的文件和文件夹。');
+  if (rootFolder ? path !== root : !name || isAbsolute(name) || name === '..' || name.startsWith('..' + sep))
+    throw new Error('只能添加工程内的文件和文件夹。');
   const info = await stat(path);
   if (ref.type === 'folder' ? !info.isDirectory() : !info.isFile()) throw new Error('文件或文件夹已变更，请重新选择。');
   return path;
@@ -58,24 +60,33 @@ async function composerIcon(plugin: Plugin) {
   return svg;
 }
 
-export async function files(rpc: Rpc, cwd: string, q: Files) {
-  const root = await realpath(cwd);
-  const folder = q.directory ? await checked(root, { type: 'folder', path: q.directory }) : root;
+export async function files(rpc: Rpc, cwd: string, q: Files, roots = [cwd]) {
+  const multiple = roots.length > 1;
+  const root = q.root ?? (roots.includes(cwd) ? cwd : roots[0]);
+  if (!roots.includes(root)) throw new Error('只能查找当前工作区内的文件。');
+  if (multiple && !q.root && !q.directory && !q.search) {
+    const items = roots.map(root => ({ type: 'folder' as const, path: '', root, name: basename(root) || root }));
+    return { type: 'files' as const, items, more: false };
+  }
+  const folder = await checked(root, { type: 'folder', path: q.directory });
   const prefix = q.directory ? q.directory + '/' : '';
   const items: FileRef[] = [];
   if (q.search) {
     // 由 Codex 自己进行模糊匹配。每个查询都固定根目录，不能通过输入框指定额外的搜索位置。
-    const result = await rpc.request<{ files: { path: string; match_type: string }[] }>('fuzzyFileSearch',
-      { roots: [folder], query: q.search.trim(), cancellationToken: null }, 10000);
+    const searchRoots = multiple && !q.root && !q.directory ? roots : [folder];
+    const result = await rpc.request<{ files: { path: string; root?: string; match_type: string }[] }>('fuzzyFileSearch',
+      { roots: searchRoots, query: q.search.trim(), cancellationToken: null }, 10000);
     for (const file of result.files) {
       const path = prefix + file.path.split(sep).join('/');
-      if (validPath(path)) items.push({ path, type: file.match_type === 'directory' ? 'folder' : 'file' });
+      const matched = searchRoots.length === 1 ? root : file.root;
+      if (matched && roots.includes(matched) && validPath(path))
+        items.push({ path, type: file.match_type === 'directory' ? 'folder' : 'file', ...(multiple && { root: matched }) });
     }
   } else {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       if (entry.name === '.git' || !entry.isDirectory() && !entry.isFile()) continue;
       const path = prefix + entry.name;
-      if (validPath(path)) items.push({ type: entry.isDirectory() ? 'folder' : 'file', path });
+      if (validPath(path)) items.push({ type: entry.isDirectory() ? 'folder' : 'file', path, ...(multiple && { root }) });
     }
     items.sort((a, b) => a.type === b.type ? a.path.localeCompare(b.path) : a.type === 'folder' ? -1 : 1);
   }
@@ -86,7 +97,7 @@ export async function files(rpc: Rpc, cwd: string, q: Files) {
 export class Additions {
   private readonly catalogs = new Map<string, { items: CatalogItem[]; until: number }>();
   private readonly loading = new Map<string, Promise<CatalogItem[]>>();
-  constructor(private rpc: Rpc, private cwd: string) {}
+  constructor(private rpc: Rpc, private cwd: string, private roots = [cwd]) {}
 
   private async installedApps(threadId: string | null): Promise<CatalogItem[] | undefined> {
     // 内置应用也在运行时快照中。普通 app/list 是商店目录，可能遗漏 Automations 等已授权工具。
@@ -116,7 +127,7 @@ export class Additions {
     const items: CatalogItem[] = [];
     if (type === 'plugins') {
       const result = await this.rpc.request<{ marketplaces: { plugins: Plugin[] }[] }>(
-        'plugin/installed', { cwds: [this.cwd] }, 15000);
+        'plugin/installed', { cwds: this.roots }, 15000);
       let iconBudget = 512 * 1024;
       for (const market of result.marketplaces) for (const p of market.plugins) {
         if (!p.enabled || !p.installed || p.availability === 'DISABLED_BY_ADMIN') continue;
@@ -169,7 +180,7 @@ export class Additions {
   }
 
   /** 首轮与运行中追加完全共用这条路径。历史只需要文字标签，图像字节不进入视图快照。 */
-  async input(threadId: string | null, prompt: string, attachments: Attachment[] = [], disabled: string[] = []) {
+  async input(threadId: string | null, prompt: string, attachments: Attachment[] = [], disabled: string[] = [], cwd = this.cwd) {
     const extra: Input[] = [];
     const labels: string[] = [];
     let imageBytes = 0;
@@ -183,11 +194,13 @@ export class Additions {
         imageBytes += a.url.length;
         labels.push('〔草图〕');
       } else if (a.type === 'file' || a.type === 'folder') {
-        await checked(await realpath(this.cwd), a);
-        // 文件与目录传递相对路径，不递归打包整个目录。栅格图另外传递受检的字节，供视觉模型查看。
-        labels.push((a.type === 'folder' ? '文件夹 ' : '文件 ') + JSON.stringify(a.path));
+        const root = a.root ?? cwd;
+        if (!this.roots.includes(root)) throw new Error('只能添加当前工作区内的文件。');
+        const file = await checked(root, a);
+        // 其他根目录使用实际执行路径。栅格图另外传递受检的字节。
+        labels.push((a.type === 'folder' ? '文件夹 ' : '文件 ') + JSON.stringify(root === cwd && a.path ? a.path : file));
         if (a.type === 'file' && /^\.(png|jpe?g|webp|gif)$/i.test(extname(a.path))) {
-          const img = await readProjectImage(this.cwd, a.path.split('/').map(encodeURIComponent).join('/'));
+          const img = await readProjectImage(root, a.path.split('/').map(encodeURIComponent).join('/'));
           imageBytes += img.base64.length;
           extra.push({ type: 'image', url: 'data:' + img.mime + ';base64,' + img.base64 });
         }
