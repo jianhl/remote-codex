@@ -71,6 +71,8 @@ export type Query =
   | { type: 'changeText'; path: string; root?: string }
   | { type: 'projects'; cursor: string | null }
   | { type: 'browse'; cursor: string | null; project?: string; find?: string }
+  | { type: 'turnHistory'; threadId: string; cursor: string | null }
+  | { type: 'entryHistory'; threadId: string; turnId: string; before?: string; cursor: string | null }
   | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
 export interface Project {
   id?: string;
@@ -108,6 +110,8 @@ export type Answer =
   | { type: 'changeText'; text: string | null }
   | { type: 'projects'; projects: Project[]; next: string | null }
   | { type: 'page'; cwd: string; project?: string; rows: Summary[]; next: string | null }
+  | { type: 'turnHistory'; threadId: string; tasks: Task[]; next: string | null }
+  | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
   | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
 
 export function validQuery(value: unknown): value is Query {
@@ -124,6 +128,12 @@ export function validQuery(value: unknown): value is Query {
     typeof id === 'string' && id.length > 0 && id.length <= 256) &&
     Number.isSafeInteger(q.index) && q.index >= 0 && q.index < 16;
   if (q.type === 'changeText') return validPath(q.path) && validRoot(q.root);
+  if (q.type === 'turnHistory' || q.type === 'entryHistory') {
+    const validId = (id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 256;
+    if (!validId(q.threadId) || (q.cursor !== null && (typeof q.cursor !== 'string' || q.cursor.length > 4096)))
+      return false;
+    return q.type === 'turnHistory' || validId(q.turnId) && (q.before === undefined || validId(q.before));
+  }
   if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
   if (q.type === 'browse' && q.find !== undefined && typeof q.find !== 'string') return false;
   if (q.type === 'browse' || q.type === 'projects') return q.cursor === null || typeof q.cursor === 'string';
@@ -158,6 +168,8 @@ export interface Task {
   status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
   entries: Entry[];
   startedAt?: number;
+  title?: string;
+  earlierEntries?: boolean;
   completedAt?: number;
   durationMs?: number;
   error?: string;
@@ -238,6 +250,9 @@ export interface State {
   supportsWorkspaceScope?: boolean;
   supportsWriterConflict?: boolean;
   supportsEntryImages?: boolean;
+  supportsHistoryPages?: boolean;
+  earlierTurns?: boolean;
+  historyCursor?: string | null;
   // 会话已在其他 Codex 进程打开。当前连接只有磁盘上的历史快照。
   writerConflict?: true;
   connections?: number;
@@ -263,7 +278,8 @@ export interface State {
 /** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
-    || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || (mapped && !s.supportsChangeText);
+    || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
+    || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */

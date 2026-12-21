@@ -96,6 +96,18 @@ async function main() {
     assert.ok(states[0].tasks.every(t => t.entries.every(e => !e.text.includes('第二条会话'))));
     console.log('第二轮运行中切换审批人，可见窗口下按设定的两秒超时允许本次，原会话无串话');
 
+    const recorded = await b.send({ type: 'turnHistory', threadId: second, cursor: null });
+    assert.ok(recorded?.type === 'turnHistory');
+    const saved = recorded.tasks.at(-1)!;
+    const last = saved.entries.at(-1)!;
+    assert.equal(last.kind, 'assistant');
+    const prior = await b.send({ type: 'entryHistory', threadId: second, turnId: saved.id, before: last.id, cursor: null });
+    assert.ok(prior?.type === 'entryHistory');
+    assert.deepEqual(prior.entries.map(e => e.id), saved.entries.slice(0, -1).map(e => e.id));
+    assert.ok(prior.entries.some(e => e.kind === 'command' && e.status === 'completed'));
+    await assert.rejects(a.send({ type: 'turnHistory', threadId: second, cursor: null }), /会话已切换/);
+    console.log('真实 CLI 按条目加载更早的命令，排除锚点且不能读取另一窗口的会话');
+
     await a.send({ type: 'send', threadId, text: '第一条会话的下一轮' });
     await until(() => !states[0].turnId, '下一轮结束');
     assert.equal(states[0].access, 'ask');

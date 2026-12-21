@@ -161,6 +161,36 @@ article.user { padding: 0; align-items: flex-end; background: transparent; margi
 .progress > article { margin-top: 8px; color: var(--muted); }
 .operation { font-size: 12px; }
 .operation summary { gap: 6px; padding: 6px 8px; }
+.operation summary code { min-width: 0; }
+.commands, .history-turn { overflow: hidden; border-radius: 8px; }
+.commands > summary, .history-turn > summary {
+  gap: 7px; background: var(--soft); padding: 7px 10px; font-size: 12px; user-select: none;
+}
+.commands > summary { flex-wrap: wrap; color: var(--muted); }
+.commands > summary b { font-weight: 500; color: var(--vscode-foreground); }
+.commands .failed, .operation .failed { color: var(--vscode-errorForeground, #e77b72); }
+.commands > summary::before, .history-turn > summary::before {
+  display: inline-block; flex: none; color: var(--muted); font-size: 17px; line-height: 1;
+}
+.commands > .operation { border: none; border-top: 1px solid var(--line); margin: 0; border-radius: 0; }
+.commands > summary:hover, .history-turn > summary:hover, .operation > summary:hover {
+  background: var(--vscode-list-hoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+.commands summary:focus-visible, .history-turn summary:focus-visible { outline-offset: -1px; }
+.history-turn, #preview .history-turn { margin: 6px 0; padding: 0; }
+.history-turn > summary { font-size: 13px; }
+.history-turn > summary svg { color: var(--muted); width: 14px; }
+.turn-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history-turn[open] > summary { margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.history-turn > :not(summary) { margin-inline: 10px; }
+.history-turn + section.turn { margin-top: 16px; }
+.history-page { display: flex; flex-direction: column; align-items: center; margin: 6px 0; }
+.history-page button { color: var(--accent); font-size: 12px; }
+.history-page .error { overflow-wrap: anywhere; max-width: 100%; }
+@media (max-width: 440px) {
+  .history-turn .turn-time, .history-turn > summary svg { display: none; }
+  .history-turn > :not(summary) { margin-inline: 6px; }
+}
 .addition { background: var(--vscode-diffEditor-insertedTextBackground); }
 .deletion { background: var(--vscode-diffEditor-removedTextBackground); }
 #empty { padding: 0; flex: 1; position: relative; margin: 0; text-align: left; }

@@ -23,7 +23,9 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeWriterFix));
   const beforeEntryImages = { ...beforeWriterFix, supportsWriterConflict: true };
   assert.ok(needsServiceUpgrade(beforeEntryImages));
-  const current = { ...beforeEntryImages, supportsEntryImages: true };
+  const beforeHistoryPages = { ...beforeEntryImages, supportsEntryImages: true };
+  assert.ok(needsServiceUpgrade(beforeHistoryPages));
+  const current = { ...beforeHistoryPages, supportsHistoryPages: true };
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
   assert.ok(!needsServiceUpgrade({ ...current, supportsChangeText: true }, true));

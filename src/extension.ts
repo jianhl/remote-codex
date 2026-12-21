@@ -7,6 +7,7 @@ import { officialEnabled, registerOfficial } from './official';
 import { launcher } from './runtime';
 import { legacyPage } from './history';
 import { localFile, RecentEditors } from './ideContext';
+import { HistoryPages } from './turnHistory';
 import { DiffEditor } from './diffEditor';
 import { readProjectImage } from './images';
 import { itemPictureQuery, pictureSource } from './pictureSource';
@@ -14,10 +15,11 @@ import { Client } from './client';
 import { readLegacyUsage, type Usage } from './usage';
 import { findCodex, runnable } from './executable';
 import { connectTarget, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
-import { idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type State } from './protocol';
+import { idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
 import { fileUri, windowProject } from './workspace';
 
 type Preview = Extract<Answer, { type: 'preview' }>;
+type HistoryQuery = Extract<Query, { type: 'turnHistory' | 'entryHistory' }>;
 
 function preferences(): Preferences {
   const config = vscode.workspace.getConfiguration('remoteCodex');
@@ -70,6 +72,7 @@ class Workbench {
   private readonly previews = new Map<string, Preview>();
   // 工程浏览器属于各个 Webview。对比文件和解析图片必须使用请求窗口最后看过的那一页。
   private previewPages = new WeakMap<vscode.Webview, Preview>();
+  private historyPages = new WeakMap<vscode.Webview, HistoryPages>();
   private readonly recentReads = new WeakMap<vscode.Webview, number>();
   private readonly readyViews = new WeakSet<vscode.Webview>();
   private lastPresence = '';
@@ -202,6 +205,8 @@ class Workbench {
       : vscode.env.remoteName ?? (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux');
     const data = {
       type: 'snapshot', state, error: this.error, remote, upgrading: this.upgrading, mapped: this.mapped,
+      // 升级针对整个工程。与实际发起交接使用同一套能力和后台模式判断。
+      needsUpgrade: state?.ready && needsServiceUpgrade(state, this.mapped, this.target?.settings.shared),
       folder: state?.cwd ?? this.target?.folder, hostPid: process.pid,
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution,
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
@@ -303,6 +308,7 @@ class Workbench {
     this.usageRequest = undefined;
     this.previews.clear();
     this.previewPages = new WeakMap();
+    this.historyPages = new WeakMap();
     this.client?.dispose();
     this.client = undefined;
     this.state = undefined;
@@ -320,6 +326,12 @@ class Workbench {
     let attempted = upgradePid;
     const accept = (state: State) => {
       if (generation !== this.generation) return;
+      if (!state.ready || this.state?.threadId !== state.threadId) this.historyPages = new WeakMap();
+      else if (this.state) {
+        for (const view of [this.view, this.panel]) {
+          if (view) this.historyPages.get(view.webview)?.advance(this.state.tasks, state.tasks);
+        }
+      }
       this.state = state;
       if (state.ready) {
         this.upgrading = false;
@@ -475,8 +487,9 @@ class Workbench {
     try {
       if (!vscode.workspace.isTrusted) throw new Error('请先信任当前工程');
       const preview = this.previewPages.get(view);
-      const query = data.itemPicture === true ? itemPictureQuery(state, preview, data) : {
-        type: 'image' as const, source: pictureSource(state, preview, data),
+      const timeline = this.historyState(state, view);
+      const query = data.itemPicture === true ? itemPictureQuery(timeline, preview, data) : {
+        type: 'image' as const, source: pictureSource(timeline, preview, data),
         cwd: data.preview === true ? preview?.cwd : state.cwd, project: state.workspace?.id,
       };
       // 与旧服务共存时，仅同机宿主能直接访问真实文件。本地映射不能擅自读取同名副本。
@@ -492,6 +505,38 @@ class Workbench {
     } catch (e) {
       const reason = message(e);
       respond({ error: /^[\u4e00-\u9fff]/.test(reason) ? reason : '文件不存在或无法读取' });
+    }
+  }
+
+  private historyState(state: State, view: vscode.Webview) {
+    const pages = this.historyPages.get(view);
+    return pages && pages.threadId === state.threadId
+      ? { ...state, tasks: pages.tasks(state.tasks) } : state;
+  }
+
+  private async readHistory(query: HistoryQuery, requestId: number, view: vscode.Webview) {
+    const client = this.client;
+    const state = this.state;
+    if (!client || !state?.ready || !state.supportsHistoryPages || state.threadId !== query.threadId) return;
+    let pages = this.historyPages.get(view);
+    if (!pages || pages.threadId !== query.threadId) {
+      pages = new HistoryPages(query.threadId);
+      this.historyPages.set(view, pages);
+    }
+    if (query.type === 'entryHistory') pages.track(query.turnId);
+    const current = () => this.historyPages.get(view) === pages && this.client === client &&
+      this.state?.threadId === query.threadId;
+    try {
+      const answer = await client.send(query);
+      if (!current()) return;
+      if (!answer || answer.type !== query.type || answer.threadId !== query.threadId ||
+          answer.type === 'entryHistory' && (query.type !== 'entryHistory' || answer.turnId !== query.turnId))
+        throw new Error('未能读取这页记录，请重试。');
+      pages.add(answer, this.state!.tasks);
+      void view.postMessage({ ...answer, requestId });
+    } catch (error) {
+      if (current()) void view.postMessage({ type: query.type, requestId,
+        threadId: query.threadId, turnId: query.type === 'entryHistory' ? query.turnId : undefined, error: message(error) });
     }
   }
 
@@ -557,6 +602,7 @@ class Workbench {
     }
     if (data === 'catalogOpened') { this.catalog = false; return; }
     if (data === 'ready') {
+      this.historyPages.delete(webview);
       this.readyViews.add(webview);
       this.reportPresence();
       return this.update();
@@ -570,12 +616,17 @@ class Workbench {
     }
     if (data && typeof data === 'object' && 'type' in data && (data.type === 'openDiff' || data.type === 'openFile')) {
       if (!this.target) throw new Error('请先打开工程。');
-      return this.diff.open(this.previewPages.get(webview), this.state, data, this.target, this.client);
+      return this.diff.open(this.previewPages.get(webview), this.historyState(this.state, webview), data, this.target, this.client);
     }
     if (validQuery(data)) {
       const generation = this.generation;
       const client = this.client;
       const state = this.state;
+      if (data.type === 'turnHistory' || data.type === 'entryHistory') {
+        if ('requestId' in data && typeof data.requestId === 'number' && Number.isSafeInteger(data.requestId))
+          await this.readHistory(data, data.requestId, webview);
+        return;
+      }
       if (data.type === 'files' || data.type === 'plugins' || data.type === 'apps') {
         // 目录和即时搜索各自带序号。查询超时只显示在对应分组，不改变发言按钮或审批表单。
         if (!('requestId' in data) || !Number.isSafeInteger(data.requestId) || !state.supportsAdd) return;

@@ -165,6 +165,7 @@ export class Session {
       supportsWorkspaceScope: true,
       supportsWriterConflict: true,
       supportsEntryImages: true,
+      supportsHistoryPages: true,
       access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
   }
 
@@ -273,7 +274,7 @@ export class Session {
     renameSync(this.index + '.tmp', this.index);
   }
 
-  private bind(s: State, result: ThreadResult, turns: WireTurn[]) {
+  private bind(s: State, result: ThreadResult, turns: WireTurn[], next: string | null = null) {
     if (result.thread.cwd !== s.cwd) throw new Error('Codex 返回的线程目录与当前项目不一致');
     s.model = result.model;
     s.effort = result.reasoningEffort ?? undefined;
@@ -282,12 +283,14 @@ export class Session {
     s.plan = result.collaborationMode?.mode === 'plan';
     this.disabledPlugins.set(s, result.disabledPluginIds ?? []);
     s.threadId = result.thread.id;
-    s.tasks = turns.slice(-40).map(taskFrom);
+    s.tasks = turns.map(taskFrom);
+    s.historyCursor = next;
+    s.earlierTurns = !!next;
     s.turnId = s.tasks.findLast(t => t.status === 'inProgress')?.id ?? null;
     s.live = s.turnId ? selection(s) : undefined;
     s.notice = '';
     this.threads.set(s.threadId, s);
-    this.trim(s.tasks);
+    this.trimRecent(s);
     this.replies.show(s);
   }
 
@@ -356,6 +359,21 @@ export class Session {
       const thread = this.threads.get(query.threadId) ?? await this.checkProject(query.threadId);
       return readEntryImage(this.rpc, query, thread.cwd, scope?.roots ?? [thread.cwd]);
     }
+    if (query.type === 'turnHistory' || query.type === 'entryHistory') {
+      // 恢复失败时也保留了原线程 ID，只有校验过归属的已加载会话可继续翻页。
+      if (query.threadId !== s.threadId || !s.writerConflict && this.threads.get(query.threadId) !== s)
+        throw new Error('会话已切换，请重新打开执行记录');
+      if (query.type === 'turnHistory') {
+        return { type: 'turnHistory', threadId: query.threadId, ...await this.historyPage(query.threadId, query.cursor) };
+      }
+      const { threadId, turnId, before } = query;
+      // 官方协议用条目锚点查找已显示条目之前的记录，后续页沿用服务端游标。
+      const cursor = query.cursor ?? (before ? { type: 'item', itemId: before } : undefined);
+      const page = await this.rpc.request<{ data: { turnId: string; item: WireItem }[]; nextCursor?: string | null }>(
+        'thread/items/list', { threadId, turnId, sortDirection: 'desc', limit: 10, cursor });
+      const entries = page.data.filter(row => row.turnId === turnId).reverse().flatMap(row => entry(row.item) ?? []);
+      return { type: 'entryHistory', threadId, turnId, entries, next: page.nextCursor ?? null };
+    }
     if (query.type === 'changeText') {
       const root = query.root ?? cwd;
       if (!roots.includes(root)) throw new Error('只能打开当前工程内的文件。');
@@ -389,12 +407,9 @@ export class Session {
     // 正在生成的这一轮可能还未刷盘。只在预览运行中会话的第一页时取实时快照。
     const live = this.threads.get(threadId);
     if (!query.cursor && project === this.project && live?.turnId)
-      return { type: 'preview', cwd: live.cwd, workspace, threadId, tasks: live.tasks, next: null };
+      return { type: 'preview', cwd: live.cwd, workspace, threadId, tasks: live.tasks, next: live.historyCursor ?? null };
     const thread = await this.checkProject(threadId, project);
-    const page = await this.turns(threadId, query.cursor);
-    const tasks = page.data.map(taskFrom);
-    this.trim(tasks);
-    return { type: 'preview', cwd: thread.cwd, workspace, threadId, tasks, next: page.nextCursor ?? null };
+    return { type: 'preview', cwd: thread.cwd, workspace, threadId, ...await this.historyPage(threadId, query.cursor) };
   }
 
   private models(cwd: string) {
@@ -419,13 +434,22 @@ export class Session {
     return thread;
   }
 
-  private async turns(threadId: string, cursor?: string | null) {
+  private async turns(threadId: string, cursor?: string | null, limit = 40) {
     // 服务按从新到旧分页，每页内按自然阅读顺序显示。下一页的游标由服务端产生，前端不推算偏移量。
     const page = await this.rpc.request<{ data: WireTurn[]; nextCursor?: string | null }>('thread/turns/list',
-      { threadId, sortDirection: 'desc', itemsView: 'full', limit: 40, cursor });
+      { threadId, sortDirection: 'desc', itemsView: 'full', limit, cursor });
     page.data.reverse();
     return page;
   }
+
+  private async historyPage(threadId: string, cursor?: string | null) {
+    const page = await this.turns(threadId, cursor, 10);
+    const tasks = page.data.map(taskFrom);
+    // 翻页游标跨过了这一整页。分别限制每轮的大小，保证页内每轮都有入口。
+    for (const task of tasks) this.trim([task], 120000);
+    return { tasks, next: page.nextCursor ?? null };
+  }
+
   private async resume(id: string, s: State, scope = this.workspace) {
     const thread = await this.checkProject(id);
     s.access = 'custom';
@@ -444,7 +468,9 @@ export class Session {
         s.cwd = thread.cwd;
         s.threadId = id;
         s.tasks = turns.data.map(taskFrom);
-        this.trim(s.tasks);
+        s.historyCursor = turns.nextCursor ?? null;
+        s.earlierTurns = !!turns.nextCursor;
+        this.trimRecent(s);
         s.writerConflict = true;
         s.notice = occupiedThread;
         return;
@@ -454,7 +480,7 @@ export class Session {
       const [turns, goal] = await Promise.all([this.turns(id),
         this.rpc.request<{ goal: State['goal'] | null }>('thread/goal/get', { threadId: id }, 5000).catch(() => undefined)]);
       s.cwd = thread.cwd;
-      this.bind(s, result, turns.data);
+      this.bind(s, result, turns.data, turns.nextCursor);
       s.goal = goal?.goal ?? undefined;
     } finally {
       const queued = this.loading.events;
@@ -517,7 +543,7 @@ export class Session {
         && (e.clientId ? e.clientId === clientUserMessageId : e.text === text))) {
         task.entries.push({ id: clientUserMessageId, clientId: clientUserMessageId, kind: 'user', text,
           startedAtMs: sentAt, status: 'queued' });
-        this.trim(s.tasks);
+        this.trimRecent(s);
       }
       this.save(s, Math.floor(sentAt / 1000) * 1000);
       return;
@@ -643,24 +669,40 @@ export class Session {
       if (turn.status === 'completed' && task === s.tasks.at(-1)) this.replies.show(s, this.approvals.replyTimeout(s));
       this.prune();
     }
-    this.trim(s.tasks);
+    this.trimRecent(s);
   }
 
-  private trim(tasks: Task[]) {
+  private trimRecent(s: State) {
+    if (this.trim(s.tasks)) {
+      s.earlierTurns = true;
+      // 旧游标可能跳过刚从快照中移出的轮次。下一次，从当前会话头部重新分页。
+      s.historyCursor = undefined;
+    }
+  }
+
+  private trim(tasks: Task[], budget = 500000) {
     // 实时缓存只服务于重连，完整历史由 Codex 负责。长时间跑构建时也需要限制单个任务的输出。
-    if (tasks.length > 40) tasks.splice(0, tasks.length - 40);
-    let budget = 500000;
+    const removed = tasks.length > 40;
+    if (removed) tasks.splice(0, tasks.length - 40);
     for (let n = tasks.length - 1; n >= 0; n--) {
       const entries = tasks[n].entries;
       for (let i = entries.length - 1; i >= 0; i--) {
         budget -= entries[i].text.length + (entries[i].output?.length ?? 0) + 100;
         if (budget < 0) {
-          if (n === tasks.length - 1) entries.splice(0, i + 1);
-          tasks.splice(0, n === tasks.length - 1 ? n : n + 1);
-          return;
+          const last = n === tasks.length - 1;
+          if (last) {
+            const task = tasks[n];
+            task.title ??= entries.find(e => e.kind === 'user')?.text.trim().slice(0, 120);
+            task.earlierEntries = true;
+            entries.splice(0, i + 1);
+          }
+          const previous = last ? n : n + 1;
+          tasks.splice(0, previous);
+          return removed || previous > 0;
         }
       }
     }
+    return removed;
   }
 
   event(method: string, p: Params, id?: Id) {
@@ -718,7 +760,7 @@ export class Session {
         if (e.kind === 'command') e.output = clipped((e.output ?? '') + p.delta, 16000);
         else e.text = clipped(e.text + p.delta);
       }
-      this.trim(s.tasks);
+      this.trimRecent(s);
     }
   }
 }

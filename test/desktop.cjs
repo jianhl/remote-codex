@@ -215,7 +215,8 @@ async function run() {
       return;
     }
     if (legacy === 'busy') {
-      await frame.locator('#settingsNote').filter({ hasText: '旧版服务仍在工作' }).waitFor();
+      await frame.locator('#info dd').filter({ hasText: '等待整个工程空闲后自动更新' }).waitFor({ state: 'attached' });
+      assert.equal(await frame.locator('#settingsNote').isVisible(), false);
       await frame.locator('#add').click();
       await frame.locator('#addMenu').waitFor();
       assert.equal(await frame.locator('#addMain > button').count(), 4);
@@ -322,6 +323,12 @@ async function run() {
       await frame.locator('#interrupt').waitFor();
     };
     await submit('检查跨会话的审批和推理强度');
+    const earlier = frame.locator('#timeline .history-turn').last();
+    await earlier.locator(':scope > summary').click();
+    await earlier.locator('.assistant').filter({ hasText: '测试图片' }).waitFor();
+    await earlier.locator(':scope > summary').click();
+    assert.equal(await earlier.locator('.assistant').isVisible(), false);
+    console.log('真实工作台在执行时展开和收起上一轮历史通过');
     await setAccess('auto', '帮我批准');
     await setAccess('ask', '请求批准');
     await model.click();

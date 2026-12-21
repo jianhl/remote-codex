@@ -601,3 +601,73 @@ test('同一补充的回执和事件乱序不会重复展示，中断不能误�
   ok(s.tasks[0].entries.every(e => !e.status));
   await rejects(session.act({ type: 'interrupt', threadId: 'other', turnId: 'v1' }), /切换/);
 });
+
+test('执行历史按服务端游标和条目锚点向前翻页，保留整页轮次且不改变实时快照', async t => {
+  const { start, complete, session, rpc, index, dir } = setup(t);
+  await start();
+  complete();
+  const original = rpc.request.bind(rpc);
+  const long = { id: 'long', status: 'completed', items: [
+    { id: 'q', type: 'userMessage', content: [{ type: 'text', text: '长时间构建' }] },
+    ...Array.from({ length: 36 }, (_, i) => ({ id: 'cmd-' + i, type: 'commandExecution',
+      status: 'completed', command: 'echo ' + i, aggregatedOutput: 'x'.repeat(17000) })),
+  ] };
+  const older = { id: 'older', status: 'completed', items: [{ id: 'a', type: 'agentMessage', text: '历史回复' }] };
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method === 'thread/turns/list') {
+      if ((params as { limit: number }).limit === 40) return { data: [long], nextCursor: 'opaque' } as T;
+      deepEqual(params, { threadId: 't1', sortDirection: 'desc', limit: 10, itemsView: 'full', cursor: 'opaque' });
+      return { data: [long, older], nextCursor: 'more' } as T;
+    }
+    if (method === 'thread/items/list') {
+      const cursor = (params as { cursor: unknown }).cursor;
+      deepEqual(params, { threadId: 't1', turnId: 'long', sortDirection: 'desc', limit: 10,
+        cursor: cursor === 'more' ? 'more' : { type: 'item', itemId: 'cmd-5' } });
+      return { data: [
+        { turnId: 'other', item: older.items[0] },
+        { turnId: 'long', item: long.items[5] },
+        { turnId: 'long', item: { id: 'ignore', type: 'reasoning' } },
+        { turnId: 'long', item: long.items[4] },
+      ], nextCursor: 'more' } as T;
+    }
+    return original<T>(method, params);
+  };
+  const restored = new Session(rpc, dir, index);
+  await restored.restore();
+  const s = restored.state;
+  equal(s.supportsHistoryPages, true);
+  equal(s.earlierTurns, true);
+  equal(s.historyCursor, 'opaque');
+  equal(s.tasks[0].title, '长时间构建');
+  equal(s.tasks[0].earlierEntries, true);
+  equal(s.tasks[0].entries[0].id, 'cmd-5');
+  const before = JSON.stringify(s);
+  const turnPage = await restored.query({ type: 'turnHistory', threadId: 't1', cursor: s.historyCursor! });
+  ok(turnPage.type === 'turnHistory');
+  deepEqual(turnPage.tasks.map(task => task.id), ['older', 'long']);
+  equal(turnPage.tasks[1].earlierEntries, true);
+  equal(turnPage.next, 'more');
+  const query = { type: 'entryHistory', threadId: 't1', turnId: 'long', before: 'cmd-5', cursor: null } as const;
+  const itemPage = await restored.query(query);
+  ok(itemPage.type === 'entryHistory');
+  deepEqual(itemPage.entries.map(e => e.id), ['cmd-3', 'cmd-4']);
+  await restored.query({ ...query, cursor: itemPage.next });
+  await rejects(restored.query({ ...query, threadId: 'other' }), /切换/);
+  equal(JSON.stringify(s), before);
+  await rejects(session.query({ type: 'turnHistory', threadId: 'different', cursor: null }), /切换/);
+  restored.event('turn/started', { threadId: 't1', turn: { ...long, id: 'latest', status: 'inProgress' } });
+  equal(s.earlierTurns, true);
+  equal(s.historyCursor, undefined);
+  deepEqual(s.tasks.map(t => t.id), ['latest']);
+});
+
+test('产生第 41 轮时保留最近 40 轮并允许翻页', async t => {
+  const { session, s, start, complete } = setup(t);
+  await start();
+  complete();
+  for (let n = 2; n <= 41; n++)
+    session.event('turn/completed', { threadId: 't1', turn: { id: 'v' + n, status: 'completed' } });
+  equal(s.tasks.length, 40);
+  equal(s.tasks[0].id, 'v2');
+  equal(s.earlierTurns, true);
+});

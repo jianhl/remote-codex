@@ -1,5 +1,6 @@
 import { createMarkdown } from '../src/markdown.ts';
-import { idleForUpgrade, needsServiceUpgrade } from '../src/protocol.ts';
+import { idleForUpgrade } from '../src/protocol.ts';
+import { executionHistory } from './executionHistory.js';
 import { setupPictures } from './images.js';
 import { formControls } from './elicitation.js';
 import { questionForm } from './questions.js';
@@ -28,6 +29,10 @@ function changeSettings(patch) {
 const picker = setupModelPicker(send, changeSettings);
 const permissions = setupPermissions(send, changeSettings);
 const pictures = setupPictures(send, nearLatest);
+const history = executionHistory(send, () => {
+  renderChangeSummary(false);
+  renderTasks(false);
+});
 const aside = document.querySelector('aside');
 const usage = setupUsage(send, () => openLibrary(true), () => { aside.hidden = false; });
 let state;
@@ -151,8 +156,6 @@ function controls(changedProject = false) {
   const error = failure || state?.notice;
   $('alert').hidden = !error;
   $('alert').querySelector('span').textContent = error ?? '';
-  const needsUpgrade = state?.ready && needsServiceUpgrade(state, mapped);
-  $('reconnect').hidden = !!state?.ready && !needsUpgrade;
   $('retryThread').hidden = !writerConflict;
   $('retryThread').disabled = blocked || switching;
   permissions.update(state, changedProject, sending || writerConflict);
@@ -165,8 +168,6 @@ function controls(changedProject = false) {
     notes.push('本轮仍使用 ' + live.model + ' ' + level(live.effort) + '，新设置下轮生效');
   if (state?.settingsNote) notes.push(state.settingsNote);
   if (upgrading) notes.push('正在更新此工程的常驻服务，稍后会自动恢复会话。');
-  else if (needsUpgrade && !idleForUpgrade(state))
-    notes.push('旧版服务仍在工作，任务和审批结束后会自动更新。');
   $('settingsNote').hidden = !notes.length;
   $('settingsNote').textContent = notes.join(' · ');
   $('autoResult').hidden = !state?.autoResult;
@@ -360,7 +361,7 @@ function renderChangeSummary(reset) {
     summary.hidden = true;
   }
   if (!state?.ready || !state.threadId) return;
-  const data = changeSummary(state.tasks, state.cwd);
+  const data = changeSummary(history.tasks(state.tasks), state.cwd);
   summary.hidden = !data.edits.length;
   if (summary.hidden) { showChanges(false); return; }
   $('changeFiles').textContent = '此智能体修改了 ' + data.files + ' 个文件';
@@ -382,8 +383,53 @@ $('changeSummary').onkeydown = event => {
   if (event.key === 'Escape') { showChanges(false); viewChanges.focus(); }
 };
 
-function displayEntry(e, task, previewContext) {
+// 收起时只构造摘要。历史卡片、命令组和输出都在首次展开时才创建内容。
+function disclosure(className, key, summary, open, populate) {
+  const box = element('details', undefined, className);
+  box.dataset.key = key;
+  box.append(summary);
+  box.open = open;
+  const show = () => {
+    if (box.open && box.childElementCount === 1) populate(box);
+  };
+  box.ontoggle = show;
+  show();
+  return box;
+}
+
+// 仅合并相邻且已经结束的命令。进度说明、追加消息和执行中的命令都保留各自的位置。
+function* steps(entries) {
+  let commands = [];
+  for (const entry of entries) {
+    if (entry.kind === 'command' && ['completed', 'failed', 'declined', 'interrupted'].includes(entry.status)) {
+      commands.push(entry);
+    } else {
+      if (commands.length) yield commands;
+      commands = [];
+      yield entry;
+    }
+  }
+  if (commands.length) yield commands;
+}
+
+function displayEntry(e, task, previewContext, expanded) {
   const context = previewContext || { threadId: state.threadId, turnId: task.id, preview: false };
+  const keyFor = entry => 'operation:' + context.turnId + ':' + entry.id;
+  if (Array.isArray(e)) {
+    if (e.length === 1) return displayEntry(e[0], task, previewContext, expanded);
+    const key = 'commands:' + keyFor(e[0]);
+    const summary = element('summary');
+    summary.append(element('b', '已运行 ' + e.length + ' 条命令'));
+    const failed = e.filter(command => command.status === 'failed').length;
+    const skipped = e.filter(command => ['declined', 'interrupted'].includes(command.status)).length;
+    if (failed) summary.append(element('small', failed + ' 条失败', 'failed'));
+    if (skipped) summary.append(element('small', skipped + ' 条未执行完'));
+    // 用户正在看的单条命令刚刚并入一组时，保持输出可见。
+    const open = expanded.has(key) || e.some(entry => expanded.has(keyFor(entry)));
+    return disclosure('commands', key, summary, open, box => {
+      for (const entry of e) box.append(displayEntry(entry, task, previewContext, expanded));
+    });
+  }
   let gallery;
   if (e.pictures?.length) {
     gallery = element('div', undefined, 'entry-pictures');
@@ -401,12 +447,13 @@ function displayEntry(e, task, previewContext) {
     return box;
   }
   if (['command', 'tool'].includes(e.kind)) {
-    const box = element('details', undefined, 'operation');
-    box.dataset.key = e.id;
+    const key = keyFor(e);
     const summary = element('summary');
-    summary.append(element('b', e.kind === 'command' ? '运行' : '调用'), element('code', e.text), element('small', words[e.status] ?? e.status));
-    box.append(summary, element('pre', [e.text, e.output].filter(Boolean).join('\n')));
-    return box;
+    summary.append(element('b', e.kind === 'command' ? '运行' : '调用'), element('code', e.text),
+      element('small', words[e.status] ?? e.status, e.status === 'failed' ? 'failed' : ''));
+    return disclosure('operation', key, summary, expanded.has(key), box => {
+      box.append(element('pre', [e.text, e.output].filter(Boolean).join('\n')));
+    });
   }
   const user = e.kind === 'user';
   const box = element('article', undefined, e.kind);
@@ -455,7 +502,8 @@ function recentRows() {
       if (!running) stamp.dataset.submitted = row.updated;
       else stamp.className = running.pending ? 'waiting' : 'inProgress';
       stamp.title = submissionTime(row.updated);
-      b.classList.toggle('selected', row.id === state.threadId);
+      b.disabled = !state?.ready;
+      b.classList.toggle('selected', row.id === state?.threadId);
       b.title = row.title;
       b.append(element('span', row.title), stamp);
       list.append(b);
@@ -495,18 +543,52 @@ function nearLatest() {
   const el = $('scroll');
   return el.scrollHeight - el.scrollTop - el.clientHeight < 65 || lastThread !== state?.threadId;
 }
+function historyButton(page, label, action) {
+  const wrap = element('div', undefined, 'history-page');
+  const load = button(page?.pending ? '正在加载…' : page?.error ? '重试' : label, action);
+  load.disabled = !!page?.pending;
+  if (page?.error) wrap.append(element('small', page.error, 'error'));
+  wrap.append(load);
+  return wrap;
+}
+
+function taskTitle(task) {
+  return task.title || task.entries.find(e => e.kind === 'user')?.text.trim().slice(0, 120)
+    || task.entries.find(e => e.kind === 'assistant')?.text.trim().slice(0, 120) || '任务记录';
+}
+
+function turnCard(task, status, expanded, populate) {
+  const key = 'turn:' + task.id;
+  const header = element('summary');
+  const title = taskTitle(task);
+  header.title = title;
+  const label = element('span', title, 'turn-title');
+  const at = task.startedAt || task.completedAt;
+  header.append(icon('history'), label);
+  if (at) header.append(element('small', new Date(at * 1000).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  }), 'turn-time'));
+  header.append(element('small', status, task.status));
+  return disclosure('turn history-turn', key, header, expanded.has(key), populate);
+}
+
 function renderTasks(follow = nearLatest()) {
-  const tasks = state?.tasks ?? [];
+  const tasks = history.tasks(state?.tasks ?? []);
   const timeline = $('timeline');
   const scroll = $('scroll');
   const previousTop = scroll.scrollTop;
-  const focused = timeline.contains(document.activeElement) ? document.activeElement : null;
-  let replyList;
-  const expanded = new Set(lastThread === state?.threadId
-    ? [...timeline.querySelectorAll('details[open]')].map(x => x.dataset.key) : []);
+  const same = lastThread === state?.threadId;
+  const focused = same && timeline.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focused?.closest('summary')?.parentElement.dataset.key;
+  const expanded = new Set();
+  const collapsed = new Set();
+  if (same) for (const box of timeline.querySelectorAll('details[data-key]')) {
+    if (box.open && !box.closest('.commands:not([open])')) expanded.add(box.dataset.key);
+    else collapsed.add(box.dataset.key);
+  }
   lastThread = state?.threadId;
   $('title').textContent = !tasks.length ? '聊天' :
-    recent.find(t => t.id === state.threadId)?.title || tasks[0].entries.find(e => e.kind === 'user')?.text.slice(0, 120) || '聊天';
+    recent.find(t => t.id === state.threadId)?.title || taskTitle(tasks[0]);
   $('back').hidden = !tasks.length;
   timeline.replaceChildren();
   timeline.hidden = false;
@@ -514,62 +596,82 @@ function renderTasks(follow = nearLatest()) {
   $('empty').hidden = !!tasks.length;
   $('count').textContent = tasks.length;
   if (!tasks.length) $('tasks').append(element('p', '提交消息后可跟踪每次任务。'));
+  const page = history.turnPage();
+  const more = state?.supportsHistoryPages && state.earlierTurns && page?.next !== null;
+  if (more) timeline.append(historyButton(page, '加载更早的对话', history.loadTurns));
+  let replyList;
   for (const [i, task] of tasks.entries()) {
-    const block = element('section', undefined, 'turn');
     const pending = state.approvals.find(a => a.turnId === task.id);
     const status = pending ? pending.questions ? '等待回答' : '等待审批' : words[task.status] ?? task.status;
-    const process = element('details', undefined, 'progress');
-    process.dataset.key = task.id;
-    const seconds = Math.round((task.durationMs || 0) / 1000);
-    const duration = seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒' : seconds + ' 秒';
-    process.append(element('summary', task.status === 'completed' ? '已工作 ' + duration : status));
-    for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
-    const final = [];
-    const supplements = [];
-    let initial = true;
-    const group = fileChanges(task, state, false, expanded);
-    if (group) final.push(group);
-    for (const e of task.entries) {
-      if (e.kind === 'files') continue;
-      const node = displayEntry(e, task);
-      if (expanded.has(e.id)) node.open = true;
-      if (e.kind === 'user') {
-        if (initial) block.append(node);
-        else {
-          node.classList.add('supplement');
-          node.querySelector('.message-actions').prepend(element('small', e.status === 'queued' ? '已发送，等待接收'
-            : e.status === 'unconfirmed' ? '本轮已结束，未确认接收' : '已追加'));
-          supplements.push(node);
-        }
-        initial = false;
-      }
-      else if (e.kind === 'assistant' && e.phase !== 'commentary') {
-        if (state.replyCard?.numbered && task.id === state.replyCard.turnId && e === task.entries.at(-1))
-          replyList = node.querySelector('.markdown > :is(ol, ul)');
-        final.push(node);
-      }
-      else process.append(node);
-    }
-    if (process.childElementCount > 1) {
-      process.open = task.status === 'inProgress' || expanded.has(task.id);
-      block.append(process);
-    } else if (task.status !== 'completed') block.append(element('small', status, 'status ' + task.status));
-    block.append(...supplements, ...final);
-    if (task.error) block.append(element('p', task.error, 'error'));
+    const older = i < tasks.length - 1 && task.status !== 'inProgress' && !pending && task.id !== state.replyCard?.turnId;
+    const populate = block => {
+      const list = renderTurn(block, task, status, older, expanded, collapsed);
+      if (list) replyList = list;
+    };
+    const block = older ? turnCard(task, status, expanded, populate) : element('section', undefined, 'turn');
+    if (!older) populate(block);
     timeline.append(block);
     const row = button('', () => {
       aside.hidden = true;
-      timeline.hidden = false; $('empty').hidden = true;
+      if (older) block.open = true;
       block.scrollIntoView({ block: 'start' });
     }, 'task');
     row.append(element('small', String(i + 1).padStart(2, '0') + '  ·  ' + status, task.status),
-      element('span', task.entries.find(e => e.kind === 'user')?.text.slice(0, 90) || '任务进行中'));
+      element('span', taskTitle(task)));
     $('tasks').prepend(row);
   }
+  if (more) $('tasks').append(historyButton(page, '加载更早的对话', history.loadTurns));
   $('approvals').firstElementChild?.bindReplyList?.(replyList);
   if (focused?.isConnected) focused.focus({ preventScroll: true });
+  else if (focusKey) timeline.querySelector('details[data-key="' + CSS.escape(focusKey) + '"] > summary')?.focus({ preventScroll: true });
   pictures.collect();
   scroll.scrollTop = follow ? scroll.scrollHeight : previousTop;
+}
+
+function renderTurn(block, task, status, older, expanded, collapsed) {
+  const process = element('details', undefined, 'progress');
+  const live = task.status === 'inProgress';
+  const key = 'progress:' + (live ? 'live:' : '') + task.id;
+  process.dataset.key = key;
+  const seconds = Math.round((task.durationMs || 0) / 1000);
+  const duration = seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒' : seconds + ' 秒';
+  const page = history.entryPage(task.id);
+  const more = state.supportsHistoryPages && task.earlierEntries && page?.next !== null;
+  const heading = task.status === 'completed' ? seconds ? '已工作 ' + duration : '执行记录' : status;
+  process.append(element('summary', heading + (more ? ' · 有更早记录' : '')));
+  if (more) process.append(historyButton(page, '加载本轮更早的记录', () => history.loadEntries(task)));
+  for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
+  const final = [];
+  const supplements = [];
+  let replyList;
+  let initial = true;
+  const group = fileChanges(task, state, false, expanded);
+  if (group) final.push(group);
+  for (const e of steps(task.entries)) {
+    if (e.kind === 'files') continue;
+    const node = displayEntry(e, task, undefined, expanded);
+    if (e.kind === 'user') {
+      if (initial) block.append(node);
+      else {
+        node.classList.add('supplement');
+        node.querySelector('.message-actions').prepend(element('small', e.status === 'queued' ? '已发送，等待接收'
+          : e.status === 'unconfirmed' ? '本轮已结束，未确认接收' : '已追加'));
+        supplements.push(node);
+      }
+      initial = false;
+    } else if (e.kind === 'assistant' && e.phase !== 'commentary') {
+      if (state.replyCard?.numbered && task.id === state.replyCard.turnId && e === task.entries.at(-1))
+        replyList = node.querySelector('.markdown > :is(ol, ul)');
+      final.push(node);
+    } else process.append(node);
+  }
+  if (process.childElementCount > 1) {
+    process.open = expanded.has(key) || (live || older || more) && !collapsed.has(key);
+    block.append(process);
+  } else if (task.status !== 'completed') block.append(element('small', status, 'status ' + task.status));
+  block.append(...supplements, ...final);
+  if (task.error) block.append(element('p', task.error, 'error'));
+  return replyList;
 }
 // 倒计时只负责显示，截止时间与最终决定由远端常驻服务掌握。使用双方时差校正本地显示。
 function countdown(request, label = request.defaultLabel) {
@@ -638,6 +740,7 @@ function renderApprovals() {
 }
 
 window.addEventListener('message', ({ data }) => {
+  if (data.type === 'turnHistory' || data.type === 'entryHistory') return history.receive(data);
   if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
   if (data.type === 'approvalCancelled') {
     for (const section of $('approvals').children) if (section.dataset.token === data.token)
@@ -665,6 +768,8 @@ window.addEventListener('message', ({ data }) => {
     const folder = data.folder ?? '';
     const projectKey = data.projectKey ?? folder;
     changedProject = projectKey !== lastProject;
+    history.update(state, projectKey);
+    $('reconnect').hidden = !!state?.ready && !data.needsUpgrade;
     if (changedProject || !state?.ready) pictures.collect(true);
     if (changedProject) {
       // 不允许携带上一个工程的输入、附件或预览跨越工作区切换。
@@ -696,7 +801,9 @@ window.addEventListener('message', ({ data }) => {
     usage.update($('connection').textContent, !!state?.ready, changedProject);
     const dl = document.querySelector('dl');
     dl.replaceChildren();
-    for (const [name, value] of [['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
+    const waiting = data.needsUpgrade && state?.ready && !idleForUpgrade(state);
+    for (const [name, value] of [['服务更新', waiting && '等待整个工程空闲后自动更新'],
+      ['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
       ['后台模式', data.shared ? '共享官方常驻服务' : '独立常驻服务'], ['编辑器上下文', data.ideContext],
       ['执行中会话', state?.running?.length], ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],
       ['常驻服务版本', state?.agentVersion || (state?.pid && '未报告版本')], ['宿主 PID', data.hostPid], ['服务 PID', state?.pid],
@@ -965,18 +1072,27 @@ function libraryAnswer(answer) {
   const preview = $('preview');
   preview.replaceChildren(element('small', answer.threadId));
   if (!answer.tasks.length) preview.append(element('p', '该会话暂无任务。'));
+  const expanded = new Set();
   for (const task of answer.tasks) {
-    const block = element('section', undefined, 'turn');
-    const group = fileChanges(task, answer, true);
-    for (const e of task.entries) {
-      if (e.kind !== 'files') block.append(displayEntry(e, undefined, {
-        threadId: answer.threadId, turnId: task.id, preview: true,
-      }));
-      else if (group && !group.parentNode) block.append(group);
+    const status = words[task.status] ?? task.status;
+    const populate = block => {
+      const group = fileChanges(task, answer, true);
+      if (task.earlierEntries) block.append(element('small', '打开会话可加载本轮更早的记录'));
+      for (const e of steps(task.entries)) {
+        if (e.kind !== 'files') block.append(displayEntry(e, undefined, {
+          threadId: answer.threadId, turnId: task.id, preview: true,
+        }, expanded));
+        else if (group && !group.parentNode) block.append(group);
+      }
+      if (task.error) block.append(element('p', task.error, 'error'));
+    };
+    if (task !== answer.tasks.at(-1)) preview.append(turnCard(task, status, expanded, populate));
+    else {
+      const block = element('section', undefined, 'turn');
+      populate(block);
+      block.append(element('small', status, task.status));
+      preview.append(block);
     }
-    if (task.error) block.append(element('p', task.error, 'error'));
-    block.append(element('small', words[task.status] ?? task.status, task.status));
-    preview.append(block);
   }
   preview.scrollTop = 0;
   pictures.collect();

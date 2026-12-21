@@ -393,6 +393,7 @@ def run(page):
     picker_and_pictures(page, send, measure, widths)
     running_chat(page, send, measure, widths)
     add_menu(page, send, measure, widths)
+    execution_history(page, send, measure, widths)
     assert not errors, errors
     print("Webview 通过，11 档宽度、短窗口、长内容、SSH/WSL、键盘、刷新、断线、工程切换及过期响应。")
 
@@ -572,6 +573,125 @@ def picker_and_pictures(page, send, measure, widths):
     assert Path(downloaded.value.path()).read_bytes() == base64.b64decode(data)
     page.locator('#closePicture').click()
     print('运行中的工具图片可放大并下载原始文件。')
+
+
+def execution_history(page, send, measure, widths):
+    last = lambda: page.evaluate("packets.at(-1)")
+    base = {**SNAPSHOT['state'], 'threadId': 'long', 'turnId': 'live', 'running': [], 'pid': 18,
+            'supportsHistoryPages': True, 'earlierTurns': True, 'historyCursor': 'p1'}
+    def message(i, role, text):
+        return {'kind': role, 'text': text, 'id': i}
+
+    def command(i, status='completed'):
+        return {**message(str(i), 'command', 'npm run test:ui -- ' + str(i) + 'x'*155),
+                'output': 'result ' + str(i), 'status': status}
+
+    def old(i):
+        return {'id': str(i), 'status': 'completed', 'startedAt': 1735689600 + i * 180, 'entries': [
+            message('u', 'user', '检查第 ' + str(i) + ' 轮测试结果'), command(1), command(2),
+            message('a', 'assistant', '第 ' + str(i) + ' 轮已完成')]}
+
+    steps = [message('u', 'user', '检查测试结果并修复失败的用例'),
+             {**message('m', 'assistant', '正在核对改动和各平台的测试结果。'), 'phase': 'commentary'},
+             *[command(i, 'failed' if i == 4 else 'completed') for i in range(18)], command(18, 'inProgress')]
+    task = {'id': 'live', 'status': 'inProgress', 'entries': steps}
+    live = {**SNAPSHOT, 'state': {**base, 'tasks': [old(3), old(4), task]}}
+    send(live)
+    turns = page.locator('#timeline .history-turn')
+    active = page.locator('#timeline section.turn')
+    group = active.locator('.commands')
+    expect(turns).to_have_count(2)
+    expect(turns.first.locator('.assistant')).to_have_count(0)
+    expect(group.locator(':scope > summary')).to_contain_text('已运行 18 条命令')
+    expect(group.locator(':scope > summary')).to_contain_text('1 条失败')
+    expect(group.locator('.operation')).to_have_count(0)
+    expect(active.locator('.progress > .operation')).to_contain_text('执行中')
+    for width in widths:
+        measure(width, 660, ',.history-turn,.history-turn summary,.commands,.commands summary,.operation,.operation summary')
+    measure(460, 560)
+    if os.getenv('RC_UI_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], '运行记录.png'))
+    group.locator(':scope > summary').click()
+    expect(group.locator('.operation')).to_have_count(18)
+    group.locator('.operation > summary').nth(4).click()
+    expect(group.locator('pre')).to_contain_text('result 4')
+    steps[-1]['status'] = 'completed'
+    send(live)
+    expect(group.locator('pre')).to_be_visible()
+    expect(group.locator('.operation')).to_have_count(19)
+    group.locator(':scope > summary').press('Enter')
+    send(live)
+    expect(group.locator('.operation')).to_have_count(0)
+    active.locator('.progress > summary').click()
+    send(live)
+    expect(group).to_be_hidden()
+    turns.first.locator(':scope > summary').click()
+    expect(turns.first.locator('.assistant')).to_contain_text('第 3 轮已完成')
+    turns.first.locator('.commands > summary').click()
+    send(live)
+    expect(turns.first.locator('.operation')).to_have_count(2)
+    turns.first.locator(':scope > summary').click()
+    send(live)
+    expect(turns.first.locator('.assistant')).to_have_count(0)
+    page.locator('#toggle').click()
+    page.locator('#tasks .task').last.click()
+    expect(turns.first.locator('.assistant')).to_be_visible()
+    load = page.locator('#timeline > .history-page button')
+    load.click()
+    one = last()
+    assert one['type'] == 'turnHistory' and one['cursor'] == 'p1'
+    expect(load).to_be_disabled()
+    send({**one, 'error': '暂时不可用'})
+    expect(load).to_have_text('重试')
+    expect(page.locator('#alert')).to_be_hidden()
+    load.click()
+    two = last()
+    assert two['requestId'] != one['requestId']
+    send({**one, 'next': None, 'tasks': [old(0)]})
+    send({**two, 'next': 'p2', 'tasks': [old(4)]})
+    three = last()
+    assert three['cursor'] == 'p2'
+    expect(turns.first).to_contain_text('第 3 轮')
+    long = {**old(2), 'title': '较长的构建步骤', 'entries': [command(3)], 'earlierEntries': True}
+    send({**three, 'next': 'p3', 'tasks': [old(1), long, old(3)]})
+    expect(turns).to_have_count(4)
+    expect(turns.nth(2).locator('.assistant')).to_be_visible()
+    expect(page.locator('#count')).to_have_text('5')
+    assert page.locator('#scroll').evaluate('el => el.scrollTop') == 0
+    card = turns.nth(1)
+    card.locator(':scope > summary').click()
+    card.locator('.history-page button').click()
+    req = last()
+    assert (req['type'], req['turnId'], req['before'], req['cursor']) == ('entryHistory', '2', '3', None)
+    send({**req, 'entries': [], 'next': 'older-items'})
+    req = last()
+    assert req['cursor'] == 'older-items'
+    send({**req, 'entries': [message('q', 'user', '完整的早期提问'), command(1), command(2)], 'next': None})
+    expect(card.locator('.user')).to_contain_text('完整的早期提问')
+    expect(card.locator('.history-page')).to_have_count(0)
+    expect(card.locator('.commands > summary')).to_contain_text('已运行 3 条命令')
+    card.locator('.commands > summary').click()
+    card.locator('.operation > summary').first.click()
+    send(live)
+    expect(card.locator('pre')).to_contain_text('result 1')
+    measure(289, 600, ',.history-turn,.commands,.operation,.operation summary,.operation pre')
+    load.click()
+    stale = last()
+    # 工程有其他会话在工作。切到旧记录或当前任务都不应在输入框上方重复提醒。
+    for thread in ['other', 'long']:
+        send({**SNAPSHOT, 'needsUpgrade': True, 'state': {**base, 'threadId': thread, 'turnId': None,
+              'running': [{'id': 'background', 'title': '后台任务'}], 'tasks': [old(7)]}})
+        expect(page.locator('#settingsNote')).to_be_hidden()
+        expect(page.locator('#info dl')).to_contain_text('等待整个工程空闲后自动更新')
+    send({**stale, 'tasks': [old(0)], 'next': None})
+    expect(turns).to_have_count(0)
+    send({**SNAPSHOT, 'upgrading': True, 'state': None})
+    expect(page.locator('#settingsNote')).to_contain_text('正在更新')
+    send(live)
+    expect(page.locator('#settingsNote')).to_be_hidden()
+    expect(page.locator('#info dl')).not_to_contain_text('服务更新')
+    expect(group).to_be_visible()
+    print('命令折叠、失败统计、历史轮次和单轮分页、重试、迟到响应、任务跳转和工程更新状态通过。')
 
 
 def running_chat(page, send, measure, widths):

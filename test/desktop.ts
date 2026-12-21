@@ -22,8 +22,9 @@ async function main() {
   const questions = process.argv[3] === 'questions';
   const context = process.argv[3] === 'context';
   const legacy = diff || questions || context ? undefined : process.argv[3];
-  const previous = legacy ? '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
+  const previous = legacy ? process.argv[4] || '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
     : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
+  if (previous) assert.match(previous, /^\d+\.\d+\.\d+$/);
   const busy = legacy === 'busy';
   const prior = busy ? 1 : 0;
   const remote = mode === 'remote-wsl';
@@ -114,7 +115,7 @@ async function main() {
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.supportsSettings && !state!.supportsAdd);
+    if (legacy) assert.ok(!state!.supportsHistoryPages);
     if (busy) {
       await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
       await f.waitRequest();
@@ -215,7 +216,7 @@ async function main() {
         assert.ok(latest.supportsAdd && latest.supportsSettings);
         assert.notEqual(latest.pid, oldPid);
         if (busy) assert.equal(latest.threadId, oldThread);
-        console.log('桌面工作台从 0.1.1 自动升级，原服务状态', legacy);
+        console.log('桌面工作台从', previous, '自动升级，原服务状态', legacy);
       }
       assert.equal(f.lastInput.projectFile, true);
       assert.equal(f.lastInput.image, true);
