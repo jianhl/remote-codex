@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as vscode from 'vscode';
@@ -61,7 +61,10 @@ test('编辑器只提供同一工程的活动选区和最近五个路径，关�
   const tabs: object[] = [];
   const editors = new RecentEditors();
   const window = { tabGroups: { all: [{ tabs }] }, visibleTextEditors: [] as vscode.TextEditor[] };
-  const capture = () => editors.capture(root, window as unknown as typeof vscode.window);
+  // VS Code 入口 resolveTarget 会解析根目录。macOS 的临时目录可能通过 /var 指向 /private/var。
+  // 标签仍传原始 URI，这样既能识别工程内文件，也保留对指向工程外的链接的校验。
+  const local = realpathSync(root);
+  const capture = () => editors.capture(local, window as unknown as typeof vscode.window);
   function open(file: string) {
     const uri = { scheme: 'file', fsPath: file };
     const selection = { start: 0, end: selectionLimit + 1, isEmpty: false, with: (start: number, end: number) => ({ start, end }) };
