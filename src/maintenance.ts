@@ -3,6 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { endpoint, officialDir } from './runtime';
 import { version } from './protocol';
+import { verifyIdle } from './idle';
 
 /** 只允许管理本扩展为当前用户、当前 CODEX_HOME 启动的服务。不能根据进程名批量停服。 */
 export function serverPid(base = officialDir) {
@@ -38,7 +39,7 @@ async function checkIdle(socket: string) {
         const r = JSON.parse(data.toString());
         if (r.method || r.id !== id) return;
         done();
-        if (r.error) reject(new Error(r.error.message));
+        if (r.error) reject(Object.assign(new Error(r.error.message), { code: r.error.code }));
         else resolve(r.result);
       };
       fail = e => { done(); reject(e); };
@@ -49,17 +50,7 @@ async function checkIdle(socket: string) {
     await call('initialize', { clientInfo: { name: 'remote_codex_maintenance', version },
       capabilities: { experimentalApi: true } });
     ws.send(JSON.stringify({ method: 'initialized', params: {} }));
-    let cursor: string | null = null;
-    do {
-      type Page = { data: string[]; nextCursor: string | null };
-      const page: Page = await call<Page>('thread/loaded/list', { cursor, limit: 100 });
-      for (const threadId of page.data) {
-        const result = await call<{ thread: { status: { type: string } } }>('thread/read', { threadId, includeTurns: false });
-        if (!['idle', 'notLoaded'].includes(result.thread.status.type))
-          throw new Error('仍有会话在运行、等待审批或状态异常，已取消停服。');
-      }
-      cursor = page.nextCursor;
-    } while (cursor);
+    await verifyIdle(call);
   } finally { ws.terminate(); }
 }
 

@@ -8,6 +8,7 @@ import { launcher } from './runtime';
 import { legacyPage } from './history';
 import { localFile, RecentEditors } from './ideContext';
 import { HistoryPages } from './turnHistory';
+import { Snapshots } from './snapshots';
 import { DiffEditor } from './diffEditor';
 import { readProjectImage } from './images';
 import { itemPictureQuery, pictureSource } from './pictureSource';
@@ -74,7 +75,7 @@ class Workbench {
   private previewPages = new WeakMap<vscode.Webview, Preview>();
   private historyPages = new WeakMap<vscode.Webview, HistoryPages>();
   private readonly recentReads = new WeakMap<vscode.Webview, number>();
-  private readonly readyViews = new WeakSet<vscode.Webview>();
+  private readonly snapshots = new WeakMap<vscode.Webview, Snapshots>();
   private lastPresence = '';
   private readonly bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 40);
 
@@ -104,9 +105,11 @@ class Workbench {
     context.subscriptions.push(vscode.window.registerWebviewViewProvider('remoteCodex.chat', {
       resolveWebviewView: async view => {
         this.view = view;
-        this.configure(view.webview);
-        view.onDidChangeVisibility(() => this.reportPresence());
+        const webview = view.webview;
+        this.configure(webview);
+        view.onDidChangeVisibility(() => this.visibility(view));
         view.onDidDispose(() => {
+          this.snapshots.get(webview)?.clear();
           if (this.view === view) this.view = undefined;
           if (!this.panel) { this.binding++; this.disconnect(); }
           else this.reportPresence();
@@ -150,13 +153,19 @@ class Workbench {
     });
   }
 
+  private visibility(view: vscode.WebviewView | vscode.WebviewPanel) {
+    this.reportPresence();
+    if (view.visible) this.update();
+    else this.snapshots.get(view.webview)?.clear();
+  }
+
   /** 宿主的连接可在收起侧栏后继续存在。只有已初始化并且在屏幕上可见的聊天视图才算在线。
    *  同一窗口中的侧栏和编辑器共用连接，关闭其中一个时不能提前结算另一个面板里的审批。
    */
   private reportPresence() {
     const client = this.client;
     if (!client || !this.state?.supportsSettings) return;
-    const visible = [this.view, this.panel].some(v => v?.visible && this.readyViews.has(v.webview));
+    const visible = [this.view, this.panel].some(v => v?.visible && this.snapshots.has(v.webview));
     const config = vscode.workspace.getConfiguration('remoteCodex');
     const seconds = config.get<number>('approvalTimeoutSeconds');
     const timeoutSeconds = Number.isInteger(seconds) && seconds! >= 1 && seconds! <= 3600 ? seconds! : 10;
@@ -198,9 +207,12 @@ class Workbench {
     const status = pending === 'question' || state?.approvals.some(a => a.questions) ? '待回答'
       : pending || state?.approvals.length ? '待审批' : state?.running?.length ? state.running.length + ' 个执行中' : state?.turnId ? '执行中'
       : state?.ready ? '已连接' : '';
-    this.bar.text = '$(remote) Remote Codex' + (status ? ' · ' + status : '');
-    this.bar.backgroundColor = pending || state?.approvals.length
-      ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    const text = '$(remote) Remote Codex' + (status ? ' · ' + status : '');
+    if (this.bar.text !== text) this.bar.text = text;
+    const warn = !!(pending || state?.approvals.length);
+    if (!!this.bar.backgroundColor !== warn)
+      this.bar.backgroundColor = warn ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    if (!this.view?.visible && !this.panel?.visible) return;
     const remote = this.target?.kind === 'ssh' ? 'local-ssh' : this.target?.kind === 'wsl' ? 'local-wsl'
       : vscode.env.remoteName ?? (process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux');
     const data = {
@@ -217,8 +229,8 @@ class Workbench {
         ? '工作台自动处理' : '官方规则',
       ideContext: this.autoContext() ? this.target?.workspace ? '当前工作区' : '当前目录' : '关闭',
     };
-    void this.view?.webview.postMessage(data);
-    void this.panel?.webview.postMessage({ ...data, catalog: this.catalog });
+    if (this.view?.visible) void this.snapshots.get(this.view.webview)?.send(data);
+    if (this.panel?.visible) void this.snapshots.get(this.panel.webview)?.send({ ...data, catalog: this.catalog });
   }
 
   /** 右侧栏和编辑器复用同一套页面和客户端。查询结果只返回发出请求的那一个视图。 */
@@ -253,14 +265,16 @@ class Workbench {
     const panel = vscode.window.createWebviewPanel('remoteCodex.workbench', 'Remote Codex',
       vscode.ViewColumn.Active, { retainContextWhenHidden: true });
     this.panel = panel;
-    panel.onDidChangeViewState(() => this.reportPresence());
+    const webview = panel.webview;
+    panel.onDidChangeViewState(() => this.visibility(panel));
     panel.onDidDispose(() => {
+      this.snapshots.get(webview)?.clear();
       this.panel = undefined;
       this.catalog = false;
       if (!this.view) { this.binding++; this.disconnect(); }
       else this.reportPresence();
     });
-    this.configure(panel.webview);
+    this.configure(webview);
     await this.bindProject();
   }
 
@@ -603,7 +617,8 @@ class Workbench {
     if (data === 'catalogOpened') { this.catalog = false; return; }
     if (data === 'ready') {
       this.historyPages.delete(webview);
-      this.readyViews.add(webview);
+      this.snapshots.get(webview)?.clear();
+      this.snapshots.set(webview, new Snapshots(snapshot => webview.postMessage(snapshot)));
       this.reportPresence();
       return this.update();
     }

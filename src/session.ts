@@ -11,6 +11,7 @@ import { message, version, type Action, type Answer, type Entry, type Id, type P
   type Presence, type Settings, type State, type Task } from './protocol';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, submittedAt } from './history';
+import { idleSeconds } from './idle';
 import { readUsage, type Usage } from './usage';
 import { normalizedTier, readModels, validateSelection } from './models';
 import { readProjectImage } from './images';
@@ -93,6 +94,10 @@ function taskFrom(turn: WireTurn): Task {
   return task;
 }
 
+function busy(s: State) {
+  return !!s.turnId || !!s.approvals.length || s.goal?.status === 'active';
+}
+
 /** 一个工程共用 App Server 和提交索引，每个线程独立保存运行状态。
  *  客户端在接入时关注最近打开的会话。之后切换只改变本连接，其他窗口仍能跟踪原来的任务。
  */
@@ -103,6 +108,9 @@ export class Session {
   private readonly scopes = new Map<object, WorkspaceScope>();
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
+  private readonly coldTimers = new Map<State, NodeJS.Timeout>();
+  private readonly unsubscribing = new Map<string, Promise<unknown>>();
+  private submitting?: State;
   readonly approvals: Approvals;
   private readonly replies: Replies;
   private readonly discovered = new Map<string, string>();
@@ -118,10 +126,10 @@ export class Session {
   private readonly workspaceAdditions = new WeakMap<WorkspaceScope, Additions>();
   private readonly disabledPlugins = new WeakMap<State, string[]>();
   // 读历史期间仍可能收到当前线程的消息。等快照就绪后再合并，避免以历史覆盖最新状态。
-  private loading?: { id: string; events: [string, Params, Id?][] };
+  private loading?: { id: string; events?: [string, Params, Id?][] };
 
   constructor(private readonly rpc: Rpc, cwd: string, private readonly index: string, codexPid?: number,
-    private readonly shared = false, changed = () => {}, private workspace?: WorkspaceScope,
+    private readonly shared = false, private readonly changed = () => {}, private workspace?: WorkspaceScope,
     private readonly workspaceIndexes?: string) {
     this.history = new History(rpc);
     this.additions = new Additions(rpc, cwd);
@@ -208,15 +216,33 @@ export class Session {
     this.prune();
   }
 
-  /** 冷会话可用历史重新加载。正在运行、等待答复或有窗口浏览的线程始终保留，避免重复 resume。 */
-  private prune() {
+  get idle() {
+    return this.active.ready && !this.loading && !this.submitting && ![...this.threads.values()].some(busy);
+  }
+
+  /** 冷会话可用历史重新加载。保留最后打开的会话供重连，不能释放另一窗口还在看的线程。
+   *  独立模式也要通知 CLI 取消订阅，仅删除本地 Map 不会释放服务端订阅。 */
+  private prune(expired?: State) {
     const watched = new Set(this.views.values());
     for (const [id, s] of this.threads) {
-      if (s === this.active || watched.has(s) || s.turnId || s.goal?.status === 'active' || s.approvals.length || this.deferred.has(s)) continue;
-      if (!this.shared && this.threads.size <= 12) break;
+      const keep = s === this.active || s === this.submitting || id === this.loading?.id
+        || watched.has(s) || busy(s) || this.deferred.has(s);
+      // 短时间切回时保留本轮设置和待确认的建议。独立模式最多缓存 12 条，离开一分钟后释放。
+      if (!keep && !this.shared && this.threads.size <= 12 && s !== expired) {
+        if (!this.coldTimers.has(s)) this.coldTimers.set(s, setTimeout(() => {
+          this.prune(s);
+          this.changed();
+        }, 60000).unref());
+        continue;
+      }
+      clearTimeout(this.coldTimers.get(s));
+      this.coldTimers.delete(s);
+      if (keep) continue;
       this.replies.clear(s);
       this.threads.delete(id);
-      if (this.shared) void this.rpc.request('thread/unsubscribe', { threadId: id }).catch(() => {});
+      const done = this.rpc.request('thread/unsubscribe', { threadId: id }, 5000)
+        .catch(() => {}).finally(() => this.unsubscribing.delete(id));
+      this.unsubscribing.set(id, done);
     }
   }
 
@@ -225,7 +251,7 @@ export class Session {
     const workspace = this.scope(client);
     const running: NonNullable<State['running']> = [];
     for (const [id, thread] of this.threads) {
-      if (!thread.turnId && !thread.approvals.length && thread.goal?.status !== 'active') continue;
+      if (!busy(thread)) continue;
       const first = thread.tasks[0]?.entries.find(e => e.kind === 'user');
       const a = thread.approvals[0];
       running.push({ id, title: first?.text.trim().slice(0, 100) || '正在执行的会话',
@@ -233,7 +259,7 @@ export class Session {
     }
     return { ...s, workspace, cwd: (s.threadId ? undefined : workspace?.roots[0]) ?? s.cwd,
       ready: this.active.ready, automaticApprovals: !this.shared && this.approvals.automatic,
-      connections: this.views.size, running, serverTime: Date.now() };
+      connections: this.views.size, running, cachedThreads: this.threads.size, idleSeconds, serverTime: Date.now() };
   }
 
   async restore(alternate?: string) {
@@ -451,6 +477,8 @@ export class Session {
   }
 
   private async resume(id: string, s: State, scope = this.workspace) {
+    // 快速切回时不得让旧的取消订阅落在新的 resume 之后。
+    if (this.unsubscribing.has(id)) await this.unsubscribing.get(id);
     const thread = await this.checkProject(id);
     s.access = 'custom';
     this.loading = { id, events: [] };
@@ -483,9 +511,10 @@ export class Session {
       this.bind(s, result, turns.data, turns.nextCursor);
       s.goal = goal?.goal ?? undefined;
     } finally {
-      const queued = this.loading.events;
-      this.loading = undefined;
-      for (const event of queued) this.event(...event);
+      const queued = this.loading.events!;
+      this.loading.events = undefined;
+      try { for (const event of queued) this.event(...event); }
+      finally { this.loading = undefined; }
     }
   }
 
@@ -494,6 +523,16 @@ export class Session {
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
     if (s.writerConflict && action.type !== 'switch' && action.type !== 'stop')
       throw new Error(occupiedThread);
+    // 这些写操作经过工程队列串行执行。等待 CLI 应答时最后一个窗口可能恰好断开。
+    if (['send', 'reply', 'goal', 'settings'].includes(action.type)) {
+      this.submitting = s;
+      try { return await this.apply(action, s, client); }
+      finally { this.submitting = undefined; this.prune(); }
+    }
+    return this.apply(action, s, client);
+  }
+
+  private async apply(action: Action, s: State, client?: object) {
     const scope = this.scope(client);
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
@@ -511,7 +550,7 @@ export class Session {
       action = { type: 'send', threadId: s.threadId, text, ide: action.ide };
     }
     if (action.type === 'stop') {
-      if ([...this.threads.values()].some(t => t.turnId || t.approvals.length || t.goal?.status === 'active'))
+      if (!this.idle)
         throw new Error('请先完成或中断当前工程的所有任务');
       return;
     }
@@ -707,7 +746,7 @@ export class Session {
 
   event(method: string, p: Params, id?: Id) {
     if (this.approvals.model.event(method, p, id)) return;
-    if (this.loading && p.threadId === this.loading.id) {
+    if (this.loading?.events && p.threadId === this.loading.id) {
       this.loading.events.push([method, p, id]);
       return;
     }
@@ -721,8 +760,10 @@ export class Session {
     if (id !== undefined) return this.approvals.receive(s, method, p, id);
     if (method === 'thread/goal/updated' && p.goal) {
       s.goal = p.goal;
+      this.prune();
     } else if (method === 'thread/goal/cleared') {
       s.goal = undefined;
+      this.prune();
     } else if (method === 'thread/settings/updated' && p.threadSettings?.model) {
       this.versions.set(s, (this.versions.get(s) ?? 0) + 1);
       s.access = accessFrom(p.threadSettings) ?? s.access;
@@ -735,6 +776,7 @@ export class Session {
       s.context = { used: p.tokenUsage.last.totalTokens, limit: p.tokenUsage.modelContextWindow };
     } else if (method === 'serverRequest/resolved') {
       this.approvals.withdraw(s, undefined, p.requestId);
+      this.prune();
     } else if ((method === 'turn/started' || method === 'turn/completed') && p.turn) {
       this.updateTurn(s, p.turn);
     } else if (method === 'error') {

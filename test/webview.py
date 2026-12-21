@@ -324,6 +324,7 @@ def run(page):
     prompt.fill("不会发往别的会话的草稿")
     streamed = {**sample, "remote": "local-ssh", "targetHost": "test-host", "state": {
         **sample["state"], "supportsSteer": True, "connections": 4, "turnId": "round",
+        "idleSeconds": 300, "cachedThreads": 2,
         "tasks": [{**task, "status": "inProgress"}]}}
     send(streamed)
     expect(prompt).to_have_value("")
@@ -339,6 +340,8 @@ def run(page):
     prompt.fill("")
     expect(page.locator("#interrupt")).to_be_visible()
     expect(page.locator("dl")).to_contain_text("已连接窗口4")
+    expect(page.locator("dl")).to_contain_text("缓存会话2")
+    expect(page.locator("dl")).to_contain_text("全部断开且空闲 5 分钟后停止工程服务")
     prompt.fill("追问当前任务")
     prompt.press("Enter")
     assert page.evaluate("packets.at(-1)") == {"type": "steer", "text": "追问当前任务",

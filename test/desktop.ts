@@ -115,7 +115,7 @@ async function main() {
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.supportsHistoryPages);
+    if (legacy) assert.ok(!state!.idleSeconds);
     if (busy) {
       await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
       await f.waitRequest();

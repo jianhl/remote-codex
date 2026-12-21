@@ -251,6 +251,8 @@ export interface State {
   supportsWriterConflict?: boolean;
   supportsEntryImages?: boolean;
   supportsHistoryPages?: boolean;
+  idleSeconds?: number;
+  cachedThreads?: number;
   earlierTurns?: boolean;
   historyCursor?: string | null;
   // 会话已在其他 Codex 进程打开。当前连接只有磁盘上的历史快照。
@@ -279,7 +281,7 @@ export interface State {
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
-    || (mapped && !s.supportsChangeText);
+    || !s.idleSeconds || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */

@@ -10,6 +10,7 @@ import type { State } from '../src/protocol';
 
 async function main() {
   assert.equal(process.platform, 'win32');
+  process.env.REMOTE_CODEX_IDLE_SECONDS = '2';
   const f = await createFixture();
   const paths = projectPaths(f.cwd);
   const clients: Client[] = [];
@@ -54,6 +55,15 @@ async function main() {
     assert.equal(states[3].threadId, threadId);
     assert.equal(states[3].tasks[0].entries.at(-1)?.text, answer);
     console.log('Windows 原生 codex.exe 双窗口并发启动、命名管道、离线执行、重连和冷启动历史通过');
+    const active = (id: number) => {
+      try { process.kill(id, 0); return true; }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false; throw e; }
+    };
+    assert.equal(states[3].idleSeconds, 2);
+    clients[3].dispose();
+    await until(() => !active(states[3].pid) && !active(states[3].codexPid!), 'Windows 回收两个进程', 12000);
+    await assert.rejects(connectTarget(target, () => {}, () => {}, true), { code: 'ENOENT' });
+    console.log('Windows 原生断开且空闲后，服务和 Codex 进程已退出，命名管道已释放');
   } finally {
     f.close();
     for (const client of clients) client?.dispose();

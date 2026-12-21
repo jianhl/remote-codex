@@ -3,6 +3,9 @@ import { strict as assert } from 'node:assert';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer, type Socket } from 'node:net';
+import { once } from 'node:events';
+import { setImmediate, setTimeout as wait } from 'node:timers/promises';
 import { Client } from '../src/client';
 import { connectTarget, resolveTarget } from '../src/target';
 import { projectPaths } from '../src/paths';
@@ -25,7 +28,9 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeEntryImages));
   const beforeHistoryPages = { ...beforeEntryImages, supportsEntryImages: true };
   assert.ok(needsServiceUpgrade(beforeHistoryPages));
-  const current = { ...beforeHistoryPages, supportsHistoryPages: true };
+  const beforeIdleShutdown = { ...beforeHistoryPages, supportsHistoryPages: true };
+  assert.ok(needsServiceUpgrade(beforeIdleShutdown));
+  const current = { ...beforeIdleShutdown, idleSeconds: 300 };
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
   assert.ok(!needsServiceUpgrade({ ...current, supportsChangeText: true }, true));
@@ -47,6 +52,78 @@ test('无启动回调的连接不会在不存在服务时偷偷创建进程', as
   await assert.rejects(Client.connect(paths, () => {}, () => {}), { code: 'ENOENT' });
   assert.equal(existsSync(paths.socket), false);
   assert.equal(existsSync(paths.log), false);
+});
+
+test('已接通但没有返回快照的管道会超时，仅断开本连接', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'no-state-'));
+  const paths = projectPaths(dir, dir);
+  const server = createServer();
+  server.listen(paths.socket);
+  await once(server, 'listening');
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const connected = once(server, 'connection');
+  const failure = assert.rejects(Client.connect(paths, () => assert.fail('没有状态'), () => {},
+    () => assert.fail('不能启动第二份服务')), /未返回状态/);
+  const [socket] = await connected as [Socket];
+  t.after(() => socket.destroy());
+  const closed = once(socket, 'close');
+  socket.resume();
+  await setImmediate();
+  t.mock.timers.tick(10000);
+  await failure;
+  await closed;
+  assert.ok(server.listening);
+});
+
+test('空闲检查期间重连又断开，过期的检查结果不能停止服务', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'idle-race-'));
+  const paths = projectPaths(dir);
+  const executable = join(dir, 'fake');
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const lines = require('node:readline').createInterface({input: process.stdin});
+let checks = 0;
+lines.on('line', raw => {
+  const { id, method } = JSON.parse(raw);
+  if (!id) return;
+  const respond = () => console.log(JSON.stringify({ id, result: { data: [], nextCursor: null } }));
+  if (method === 'thread/loaded/list' && !checks++) {
+    fs.writeFileSync('checking','');
+    const timer = setInterval(() => {
+      if (fs.existsSync('release')) { clearInterval(timer); respond(); fs.writeFileSync('returned',''); }
+    }, 20);
+  } else respond();
+});`, { mode: 0o700 });
+  let state!: State;
+  const clients: Client[] = [];
+  const previous = process.env.REMOTE_CODEX_IDLE_SECONDS;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.REMOTE_CODEX_IDLE_SECONDS;
+    else process.env.REMOTE_CODEX_IDLE_SECONDS = previous;
+    for (const client of clients) client.dispose();
+    if (state && existsSync(paths.socket)) {
+      process.kill(state.pid, 'SIGTERM');
+      await until(() => !existsSync(paths.socket), '清理测试进程');
+    }
+    rmSync(paths.dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.REMOTE_CODEX_IDLE_SECONDS = '1';
+  clients.push(await Client.connect(paths, s => { state = s; }, () => {},
+    () => ({ executable, agentFile: join(__dirname, '../dist/agent.cjs') })));
+  const pid = state.pid;
+  clients[0].dispose();
+  await until(() => existsSync(join(dir, 'checking')), '回收前检查');
+  clients.push(await Client.connect(paths, s => { state = s; }, () => {}));
+  assert.equal(state.pid, pid);
+  clients[1].dispose();
+  await wait(100);
+  writeFileSync(join(dir, 'release'), '');
+  await until(() => existsSync(join(dir, 'returned')), '首次检查返回');
+  await wait(250);
+  assert.ok(existsSync(paths.socket));
+  await until(() => !existsSync(paths.socket), '重新等待完整的回收周期');
 });
 
 test('同时冷启动只有一份常驻进程，两个窗口争用一个任务时只有一条提交成功', async t => {

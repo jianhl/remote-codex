@@ -802,14 +802,18 @@ window.addEventListener('message', ({ data }) => {
     const dl = document.querySelector('dl');
     dl.replaceChildren();
     const waiting = data.needsUpgrade && state?.ready && !idleForUpgrade(state);
+    const grace = state?.idleSeconds;
+    const duration = grace % 60 === 0 ? grace / 60 + ' 分钟' : grace + ' 秒';
     for (const [name, value] of [['服务更新', waiting && '等待整个工程空闲后自动更新'],
       ['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
       ['后台模式', data.shared ? '共享官方常驻服务' : '独立常驻服务'], ['编辑器上下文', data.ideContext],
-      ['执行中会话', state?.running?.length], ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],
+      ['执行中会话', state?.running?.length], ['缓存会话', state?.cachedThreads],
+      ['自动回收', grace && '全部断开且空闲 ' + duration + '后' + (data.shared ? '关闭工程桥接' : '停止工程服务')],
+      ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],
       ['常驻服务版本', state?.agentVersion || (state?.pid && '未报告版本')], ['宿主 PID', data.hostPid], ['服务 PID', state?.pid],
       [data.shared ? '桥接 PID' : 'Codex PID', state?.codexPid], ['模型', state?.model && state.model + ' · ' + level(state.effort)], ['会话 ID', state?.threadId], ['执行轮次 ID', state?.turnId],
       ['上下文', state?.context && state.context.used + ' / ' + state.context.limit]]) {
-      if (value) dl.append(element('dt', name), element('dd', value));
+      if (value || value === 0) dl.append(element('dt', name), element('dd', value));
     }
     if (wasReady && !library.open && (priorTurn && !state?.turnId ||
       lastThread !== state?.threadId && !state?.threadId)) requestRecent();

@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
@@ -52,7 +52,27 @@ export class Client {
     start?: Start, upgradePid?: number): Promise<Client> {
     // 优先加入已运行的服务，即使旧版扩展所在目录或它当时的 Codex 路径已被更新。
     const socket = await projectSocket(paths, start, upgradePid);
-    return new Client(socket, socket, () => socket.destroy(), onState, onClose);
+    // 管道能连接不代表服务还能处理消息。首份快照在 CLI 初始化之前就会发出，
+    // 超时仅释放本连接，不能因为失去响应就终止后台或重发任务。
+    return new Promise<Client>((resolve, reject) => {
+      let received = false;
+      const timer = setTimeout(() => {
+        reject(new Error('常驻服务未返回状态，请检查执行主机并重新连接。'));
+        socket.destroy();
+      }, 10000);
+      const client = new Client(socket, socket, () => socket.destroy(), state => {
+        if (!received) {
+          received = true;
+          clearTimeout(timer);
+          resolve(client);
+        }
+        onState(state);
+      }, () => {
+        clearTimeout(timer);
+        if (received) onClose();
+        else reject(new Error('常驻服务在返回状态前断开，请重新连接。'));
+      });
+    });
   }
 
   send(action: Action | Query | Presence | WorkspaceUpdate): Promise<Answer | undefined> {
@@ -151,8 +171,8 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
   catch (e) {
     if (!start || !absent(e)) throw e;
   }
-  if (((upgradePid || migrate) && process.platform === 'linux') || process.platform === 'darwin') {
-    // 旧进程先关闭套接字，后释放工程锁。只在当前连接里等待，不把等待锁的启动命令留在后台。
+  if (process.platform === 'linux' || process.platform === 'darwin') {
+    // 升级或自动回收时旧进程先关闭套接字，后释放工程锁。只在当前连接里等待。
     // 若另一个窗口先取得锁，直接加入它，避免它以后正常退出时又启动一份常驻进程。
     const lock = projectLock(paths);
     for (let n = 0; n < 50; n++) {
@@ -169,7 +189,7 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
     }
   }
   let failure: Error | undefined;
-  launch(paths, start(), e => { failure = e; });
+  await launch(paths, start(), e => { failure = e; });
   for (let i = 0; i < 100; i++) {
     await delay(80);
     try { return await attempt(); }
@@ -191,11 +211,11 @@ function launch(paths: Paths, options: ReturnType<Start>, onError: (e: Error) =>
     // 两种模式保留各自的历史索引，但同一工程只能有一个持锁的 Remote Codex 执行者。
     command.unshift('/usr/bin/flock', '-n', '-F', projectLock(paths));
   }
-  detached(paths, command, onError);
+  return detached(paths, command, onError);
 }
 
 /** 两种界面均使用独立进程组，且没有继承编辑器的 stdin/stdout。 */
-export function detached(paths: Pick<Paths, 'dir' | 'log'>, command: string[], onError: (e: Error) => void) {
+export async function detached(paths: Pick<Paths, 'dir' | 'log'>, command: string[], onError: (e: Error) => void) {
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' } as NodeJS.ProcessEnv;
   for (const key of Object.keys(env)) {
     if (key.startsWith('VSCODE_') || key === 'NODE_OPTIONS' || key === 'NODE_CHANNEL_FD') delete env[key];
@@ -204,8 +224,8 @@ export function detached(paths: Pick<Paths, 'dir' | 'log'>, command: string[], o
   // 没有用户总线的精简 Linux 主机依靠独立进程组。两者都不继承 VS Code 的管道。
   const systemd = process.platform === 'linux' && env.XDG_RUNTIME_DIR && existsSync(join(env.XDG_RUNTIME_DIR, 'bus'))
     && existsSync('/usr/bin/systemd-run')
-    && spawnSync('/usr/bin/systemctl', ['--user', 'show-environment'],
-      { stdio: 'ignore', timeout: 1500 }).status === 0;
+    && await execute('/usr/bin/systemctl', ['--user', 'show', '--property=Version', '--value'],
+      { timeout: 1500 }).then(() => true, () => false);
   if (systemd) command.unshift('/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect');
   const fd = openSync(paths.log, 'w', 0o600);
   try {

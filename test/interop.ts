@@ -55,6 +55,7 @@ async function testInterop() {
     await until(() => !state.turnId, '旧任务自然完成');
     agent.dispose();
     // 模拟映射端从启用标记识别共享，首次连接不带扩展宿主记录的旧 PID。
+    process.env.REMOTE_CODEX_IDLE_SECONDS = '1';
     agent = await connect();
     assert.equal(state.shared, true);
     assert.notEqual(state.pid, oldPid);
@@ -126,6 +127,17 @@ async function testInterop() {
     assert.equal(state.tasks[0].entries.filter(e => e.text === '从桥接端追加').length, 1);
     assert.equal(f.count, 7);
     assert.equal(serverPid(base), pid);
+    const adapter = state.pid;
+    const bridge = state.codexPid;
+    agent.dispose();
+    await until(() => !existsSync(paths.socket) && !existsSync('/proc/' + adapter)
+      && !existsSync('/proc/' + bridge), '只回收工程桥接进程');
+    assert.equal(serverPid(base), pid);
+    agent = await connect();
+    assert.notEqual(state.pid, adapter);
+    assert.equal(state.threadId, created);
+    assert.equal(f.count, 7);
+    console.log('共享模式空闲后工程服务及桥接已退出，官方后台 PID 保持不变，重连没有重复提交。');
     await agent.send({ type: 'stop' });
     assert.equal(serverPid(base), pid);
     assert.equal(await stopIdle(base), true);

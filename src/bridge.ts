@@ -43,7 +43,7 @@ async function openServer(executable: string) {
   const pass = args.filter(arg => arg !== '--stdio' && arg !== '--listen=stdio://');
   const i = pass.indexOf('--listen');
   if (i >= 0) pass.splice(i, 2);
-  detached({ dir, log }, ['/usr/bin/flock', '-n', '-F', join(dir, 'lock'), executable,
+  await detached({ dir, log }, ['/usr/bin/flock', '-n', '-F', join(dir, 'lock'), executable,
     ...pass, '--listen', 'unix://' + socket], e => { failure = e; });
   for (let n = 0; n < 120; n++) {
     await delay(80);

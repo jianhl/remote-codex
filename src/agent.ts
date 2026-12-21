@@ -2,6 +2,7 @@ import { createServer, type Socket } from 'node:net';
 import { closeSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { AppServer } from './rpc';
+import { idleSeconds, verifyIdle } from './idle';
 import { validIde } from './ideContext';
 import { Session } from './session';
 import { message, validAction, validPresence, validQuery, type Packet } from './protocol';
@@ -21,6 +22,7 @@ if (process.platform === 'darwin') {
 const clients = new Set<Socket>();
 let closing = false;
 let timer: NodeJS.Timeout | undefined;
+let idleTimer: NodeJS.Timeout | undefined;
 // 纯输出增量只需投递给查看对应线程的连接，审批、轮次和连接状态变化仍广播到整个工程。
 const streaming = new Set<string>();
 let allViews = false;
@@ -30,10 +32,38 @@ const token = windows ? pipeToken(paths.dir) : undefined;
 let rpc: AppServer;
 let session: Session;
 
+// 只有最后一个连接离开且所有线程都空闲时才开始计时。检查期间有重连或新任务，
+// 即使很快又回到空闲也必须重新等待整个宽限期。
+function updateIdle() {
+  if (closing || clients.size || !session.idle) {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    return;
+  }
+  if (idleTimer) return;
+  const ticket = idleTimer = setTimeout(async () => {
+    await queue;
+    if (ticket !== idleTimer) return;
+    try {
+      // 共享模式仅退出本工程的桥接客户端，官方后台有独立的生命周期。
+      if (!paths.shared) await verifyIdle(rpc.request.bind(rpc));
+      if (ticket === idleTimer && !clients.size && session.idle) shutdown();
+    } catch {
+      // CLI 超时、仍在执行或状态不明，保留服务，下个周期再检查。
+      if (ticket === idleTimer) {
+        idleTimer = undefined;
+        updateIdle();
+      }
+    }
+  }, idleSeconds * 1000);
+  ticket.unref();
+}
+
 function send(client: Socket, packet: Packet) {
   if (client.writable) client.write(JSON.stringify(packet) + '\n');
 }
 function broadcast(only?: Set<string>) {
+  updateIdle();
   clearTimeout(timer);
   timer = undefined;
   allViews = false;
@@ -47,7 +77,8 @@ function broadcast(only?: Set<string>) {
   streaming.clear();
 }
 function schedule(threadId?: string) {
-  if (closing || !clients.size) return;
+  if (closing) return;
+  if (!clients.size) return updateIdle();
   if (threadId) streaming.add(threadId);
   else allViews = true;
   timer ??= setTimeout(() => broadcast(allViews ? undefined : streaming), 65);
@@ -59,6 +90,7 @@ const server = createServer(client => {
     if (!clients.delete(client) || closing) return;
     session.detach(client);
     if (clients.size) broadcast();
+    else updateIdle();
   });
   const join = () => {
     client.setTimeout(0);
