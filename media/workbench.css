@@ -162,6 +162,7 @@ article.user { padding: 0; align-items: flex-end; background: transparent; margi
 .hljs-comment { color: var(--muted); }
 .progress { border: none; margin: 4px 0 12px; }
 .progress > summary { padding: 4px 0; color: var(--muted); }
+.progress > summary.inProgress { color: var(--accent); }
 .progress > summary::before { order: 2; }
 .progress > article { margin-top: 8px; color: var(--muted); }
 .operation { font-size: 12px; }
@@ -211,6 +212,7 @@ footer { margin-inline: var(--gutter); padding-bottom: 10px; position: relative;
 body:has(#options:popover-open, #addMenu:popover-open) #environment { visibility: hidden; }
 #connection, #environment button { font-size: 12px; margin: 0; color: inherit; }
 #environment button { padding: 4px 6px; min-height: 27px; }
+#environment #syncOfficial { color: var(--accent); white-space: nowrap; flex: none; }
 #environment #project { min-width: 0; display: block; text-align: right; }
 #connectionMenu { flex: none; }
 #connectionMenu > svg { width: 13px; height: 13px; }

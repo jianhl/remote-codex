@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { additionalContext } from './ideContext';
@@ -11,6 +12,7 @@ import { message, version, type Action, type Answer, type Entry, type Id, type P
   type Presence, type Settings, type State, type Task } from './protocol';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, submittedAt, threadSummary } from './history';
+import { activeWriter, historyFile, historyStamp, resolveLastTurn } from './historySync';
 import { idleSeconds } from './idle';
 import { readUsage, type Usage } from './usage';
 import { normalizedTier, readModels, validateSelection } from './models';
@@ -25,7 +27,15 @@ interface ThreadResult extends WireAccess {
   model: string;
   reasoningEffort?: string | null;
   serviceTier?: string | null;
-  thread: { id: string; cwd: string; source?: string; model?: string | null; reasoningEffort?: string | null };
+  thread: { id: string; cwd: string; source?: string; model?: string | null; reasoningEffort?: string | null;
+    path?: string | null; status?: { type: string } };
+}
+
+interface ObservedHistory {
+  file?: string;
+  stamp?: string;
+  checked: number;
+  checking?: boolean;
 }
 
 function hasActiveWriter(error: unknown, threadId: string) {
@@ -108,6 +118,7 @@ export class Session {
   private readonly scopes = new Map<object, WorkspaceScope>();
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
+  private readonly observed = new WeakMap<State, ObservedHistory>();
   private readonly coldTimers = new Map<State, NodeJS.Timeout>();
   private readonly unsubscribing = new Map<string, Promise<unknown>>();
   private submitting?: State;
@@ -129,7 +140,7 @@ export class Session {
   private loading?: { id: string; events?: [string, Params, Id?][] };
 
   constructor(private readonly rpc: Rpc, cwd: string, private readonly index: string, codexPid?: number,
-    private readonly shared = false, private readonly changed = () => {}, private workspace?: WorkspaceScope,
+    private readonly shared = false, private readonly changed: (threadId?: string) => void = () => {}, private workspace?: WorkspaceScope,
     private readonly workspaceIndexes?: string) {
     this.history = new History(rpc);
     this.additions = new Additions(rpc, cwd);
@@ -176,6 +187,7 @@ export class Session {
       supportsHistoryPages: true,
       supportsAllChats: true,
       supportsPassiveHistory: true,
+      supportsHistorySync: true,
       access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
   }
 
@@ -313,6 +325,7 @@ export class Session {
     s.access = accessFrom(result) ?? s.access;
     s.plan = result.collaborationMode?.mode === 'plan';
     this.disabledPlugins.set(s, result.disabledPluginIds ?? []);
+    this.observed.delete(s);
     s.historySnapshot = undefined;
     s.writerConflict = undefined;
     s.threadId = result.thread.id;
@@ -466,7 +479,9 @@ export class Session {
     if (!query.cursor && project === this.project && live?.turnId)
       return { type: 'preview', cwd: live.cwd, workspace, threadId, tasks: live.tasks, next: live.historyCursor ?? null };
     const thread = await this.checkProject(threadId, project, scope);
-    return { type: 'preview', cwd: thread.cwd, workspace, threadId, ...await this.historyPage(threadId, query.cursor) };
+    const page = await this.historyPage(threadId, query.cursor);
+    if (!query.cursor) await resolveLastTurn(this.rpc.codexHome, thread, page.tasks.at(-1));
+    return { type: 'preview', cwd: thread.cwd, workspace, threadId, ...page };
   }
 
   private models(cwd: string) {
@@ -513,24 +528,66 @@ export class Session {
     return { turns, goal: goal?.goal ?? undefined };
   }
 
-  private async readSnapshot(s: State, thread: ThreadResult['thread'], conflict = false) {
+  // 只跟踪屏幕上正在看的历史。同一线程的多个视图共用一次检查，不占用提交、审批队列。
+  pollHistory() {
+    const checks: Promise<void>[] = [];
+    for (const [client, presence] of this.presences) {
+      const s = this.views.get(client);
+      if (!presence.visible || !s?.historySnapshot || !s.threadId || this.submitting === s) continue;
+      const watch = this.observed.get(s);
+      if (!watch || watch.checking) continue;
+      watch.checking = true;
+      checks.push(this.syncHistory(s, s.threadId, client, watch).catch(() => {
+        // 轮次落盘和归档时可能暂时无法读取。保留上一份快照，下一次检查再试。
+      }).finally(() => { watch.checking = false; }));
+    }
+    return Promise.all(checks);
+  }
+
+  private async syncHistory(s: State, id: string, client: object, watch: ObservedHistory) {
+    const stamp = await historyStamp(watch.file);
+    if (stamp === watch.stamp) {
+      // 没有本地文件时退回定期查询。文件未变时只复查写入进程是否异常退出。
+      if (Date.now() - watch.checked < 5000) return;
+      watch.checked = Date.now();
+      if (stamp) {
+        const last = s.tasks.at(-1);
+        if (last?.status !== 'inProgress' || await activeWriter(this.rpc.codexHome, id, last.startedAt)) return;
+      }
+    }
+    const scope = this.scope(client);
+    const current = () => this.observed.get(s) === watch && this.views.get(client) === s &&
+      this.presences.get(client)?.visible === true && this.scope(client) === scope && this.submitting !== s;
+    if (!current()) return;
+    const thread = await this.checkProject(id, this.project, scope);
+    if (thread.cwd !== s.cwd || !current()) return;
+    await this.readSnapshot(s, thread, s.writerConflict, current);
+  }
+
+  private async readSnapshot(s: State, thread: ThreadResult['thread'], conflict = false, current?: () => boolean) {
+    // 在请求之前取文件版本。查询期间写入的新内容留给下一次同步。
+    const file = historyFile(this.rpc.codexHome, thread);
+    const stamp = await historyStamp(file);
     const { turns, goal } = await this.recentHistory(thread.id);
-    s.cwd = thread.cwd;
-    s.threadId = thread.id;
-    s.tasks = turns.data.map(taskFrom);
-    s.historyCursor = turns.nextCursor ?? null;
-    s.earlierTurns = !!turns.nextCursor;
-    this.trimRecent(s);
+    const tasks = turns.data.map(taskFrom);
+    await resolveLastTurn(this.rpc.codexHome, thread, tasks.at(-1));
+    // 显式切换、手动刷新或取得写入权后，迟到的后台读取不能覆盖新状态。
+    if (current && !current()) return;
+    this.observed.set(s, { file, stamp, checked: Date.now() });
     // thread/read 可提供上次的模型，但不能据此推断权限或接管另一进程的在途轮次。
-    s.model = thread.model ?? '';
-    s.effort = thread.reasoningEffort ?? undefined;
-    s.historySnapshot = true;
-    s.goal = goal;
-    s.writerConflict = conflict || undefined;
-    s.notice = conflict ? occupiedThread : '';
+    const next: State = {
+      ...s, cwd: thread.cwd, threadId: thread.id, tasks, goal,
+      historyCursor: turns.nextCursor ?? null, earlierTurns: !!turns.nextCursor,
+      model: thread.model ?? '', effort: thread.reasoningEffort ?? undefined, historySnapshot: true,
+      writerConflict: conflict || undefined, notice: conflict ? occupiedThread : '',
+    };
+    this.trimRecent(next);
+    if (current && isDeepStrictEqual(s, next)) return;
+    Object.assign(s, next);
     this.threads.set(thread.id, s);
     if (conflict || s.tasks.at(-1)?.status !== 'completed') this.replies.clear(s);
     else this.replies.show(s);
+    if (current) this.changed(thread.id);
   }
 
   private async openThread(id: string, s: State, scope = this.workspace, writing = false) {

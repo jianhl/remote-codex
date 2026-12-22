@@ -205,6 +205,11 @@ server.listen(paths.socket, () => {
     if (!closing) shutdown(reason);
   }, process.argv[5] === '--analytics-default-enabled');
   session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule, paths.workspace, paths.workspaceIndexes);
+  const historyTimer = setInterval(() => {
+    if (!closing && clients.size && session.state.ready) void session.pollHistory();
+  }, 1200);
+  historyTimer.unref();
+  server.once('close', () => clearInterval(historyTimer));
   const alternate = process.platform === 'linux' && !paths.workspace
     ? projectPaths(paths.cwd, undefined, !paths.shared, false).index : undefined;
   queue = rpc.initialize().then(() => session.restore(alternate)).then(() => broadcast()).catch(e => shutdown(message(e)));

@@ -34,11 +34,12 @@ async function coexist() {
     await server.initialize();
     return server;
   };
-  const submit = async (threadId: string, text: string) => {
+  const submit = async (threadId: string, text: string, during?: (id: string) => Promise<void>) => {
     f.setNext('wait');
     const { turn } = await standard!.request<{ turn: { id: string } }>('turn/start',
       { threadId, input: [{ type: 'text', text }] });
     await f.waitRequest();
+    await during?.(turn.id);
     const answer = f.release();
     await until(() => completed.has(turn.id), '标准端完成');
     return answer;
@@ -76,22 +77,41 @@ async function coexist() {
       if (!restart) await closeStandard();
     }
     console.log('空工作区索引发现标准端会话，打开和冷恢复期间另一进程仍能写入。');
-    const second = await submit(threadId, '从标准插件继续');
-    await agent.send({ type: 'refreshHistory', threadId });
-    assert.equal(state.tasks.at(-1)?.entries.at(-1)?.text, second);
+    await agent.send({ type: 'presence', visible: true, decision: 'decline', timeoutSeconds: 1 });
+    const second = await submit(threadId, '从标准插件继续', async turnId => {
+      await until(() => state.tasks.at(-1)?.id === turnId, '工作台自动发现另一端的进行中轮次', 8000);
+      assert.equal(state.tasks.at(-1)?.status, 'inProgress');
+      assert.equal(state.turnId, null);
+      assert.deepEqual(state.running, []);
+      const preview = await agent!.send({ type: 'preview', threadId });
+      assert.ok(preview?.type === 'preview' && preview.tasks.at(-1)?.status === 'inProgress');
+      await assert.rejects(agent!.send({ type: 'interrupt', threadId, turnId }), /已结束或已切换/);
+    });
+    await until(() => state.tasks.at(-1)?.entries.at(-1)?.text === second, '工作台自动收到另一端的最终回复', 8000);
+    assert.equal(state.tasks.at(-1)?.status, 'completed');
+    console.log('独立工作台自动跟进另一端的执行状态和完成回复，未取得中断或追加权限。');
     const follow = { type: 'send', threadId, text: '在原会话接续' } as const;
     await assert.rejects(agent.send(follow), /只读历史/);
     assert.ok(state.writerConflict);
     assert.equal(f.count, 2);
+    f.setNext('wait');
+    const { turn } = await standard!.request<{ turn: { id: string } }>('turn/start',
+      { threadId, input: [{ type: 'text', text: '这次手动停止' }] });
+    await f.waitRequest();
+    await until(() => state.tasks.at(-1)?.id === turn.id, '写入冲突后继续跟踪标准插件', 8000);
+    assert.equal(state.tasks.at(-1)?.status, 'inProgress');
+    await standard!.request('turn/interrupt', { threadId, turnId: turn.id });
+    await until(() => state.tasks.at(-1)?.status === 'interrupted', '标准端主动停止', 8000);
+    assert.ok(state.tasks.at(-1)?.completedAt);
     await closeStandard();
     await agent.send({ type: 'switch', threadId });
     await agent.send(follow);
-    await until(() => !state.turnId && state.tasks.length === 3, '在工作台继续原会话');
+    await until(() => !state.turnId && state.tasks.length === 4, '在工作台继续原会话');
     assert.equal(state.threadId, threadId);
     assert.equal(state.historySnapshot, undefined);
-    assert.equal(f.count, 3);
+    assert.equal(f.count, 4);
     assert.deepEqual(JSON.parse(readFileSync(paths.index, 'utf8')).history, []);
-    console.log('切回刷新可见标准端新回复。占用时没有重复发送，释放后在同一线程完成第三轮。');
+    console.log('主动停止后显示已中断，占用时没有重复发送，释放后可继续同一线程。');
   } finally {
     standard?.close();
     await agent?.send({ type: 'stop' }).catch(() => {});

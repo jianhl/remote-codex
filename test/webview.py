@@ -651,7 +651,21 @@ def picker_and_pictures(page, send, measure, widths):
     snapshot = {**state, 'threadId': 'occupied', 'turnId': None, 'tasks': [task],
                 'supportsWriterConflict': True, 'historySnapshot': True}
     stored = {**snapshot, 'writerConflict': True, 'notice': '当前显示只读历史。'}
+    observing = {**snapshot, 'tasks': [{**task, 'status': 'inProgress'}]}
+    send({**SNAPSHOT, 'remote': 'wsl', 'state': observing, 'canEnableOfficial': True})
+    expect(page.locator('#connection')).to_have_text('WSL · 同步中')
+    expect(page.locator('#timeline')).to_contain_text('另一端执行中')
+    expect(page.locator('#interrupt')).to_be_hidden()
+    expect(page.locator('#prompt')).to_be_enabled()
+    page.locator('#prompt').fill('等待对方执行完毕')
+    expect(page.locator('#send')).to_be_disabled()
+    for w in [240, 290, 320, 700]:
+        measure(w, 640, ',#syncOfficial')
+    page.locator('#syncOfficial').click()
+    assert page.evaluate("packets.at(-1)") == "enableOfficial"
     send({**SNAPSHOT, 'state': snapshot, 'canEnableOfficial': True})
+    expect(page.locator('#prompt')).to_have_value('等待对方执行完毕')
+    expect(page.locator('#send')).to_be_enabled()
     page.locator('#toggle').click()
     expect(page.locator('#info')).to_contain_text('尚未占用写入权')
     page.locator('#enableOfficial').click()

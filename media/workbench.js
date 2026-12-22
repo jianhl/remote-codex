@@ -75,7 +75,11 @@ let visiting = false;
 let homeRunning = [];
 const chatHistory = setupChatHistory({ send, conversations, makeRow: recentRow, open: openHistory, visiting: () => visiting });
 const words = { inProgress: '执行中', completed: '已完成', failed: '失败', interrupted: '已中断',
-  declined: '已拒绝', pending: '待处理', success: '成功' };
+  declined: '已拒绝', pending: '待处理', success: '成功', unconfirmed: '状态待确认' };
+
+function followingTurn() {
+  return !!state?.historySnapshot && state.tasks.at(-1)?.status === 'inProgress';
+}
 
 // 自绘线性图标。按钮仍有可由键盘和屏幕阅读器使用的名称。
 const paths = {
@@ -137,8 +141,10 @@ function controls(changedProject = false) {
   const busy = !!state?.turnId;
   const blocked = !state?.ready || sending || switching;
   const writerConflict = !!state?.writerConflict;
-  const disabled = blocked || writerConflict;
-  input.disabled = disabled;
+  const following = followingTurn();
+  // 独立进程能查看另一端的进度和编辑草稿。只有订阅该轮的客户端才能追加或中断。
+  input.disabled = blocked || writerConflict;
+  const disabled = input.disabled || following;
   const canSteer = busy && state.supportsSteer;
   additions.update(state, changedProject, disabled);
   const content = !!input.value.trim() || additions.ready();
@@ -146,7 +152,7 @@ function controls(changedProject = false) {
   const stop = busy && (!canSteer || !content);
   $('send').disabled = disabled || !content || stop;
   $('send').hidden = stop;
-  $('send').title = canSteer ? '追加到当前执行中的任务' : '发送';
+  $('send').title = following ? '请在执行端追加消息' : canSteer ? '追加到当前执行中的任务' : '发送';
   $('send').setAttribute('aria-label', $('send').title);
   const canSwitch = !busy || !!state?.running;
   $('new').disabled = blocked || !canSwitch;
@@ -156,7 +162,8 @@ function controls(changedProject = false) {
   $('interrupt').disabled = disabled;
   $('history').disabled = blocked;
   if ($('library').open) libraryControls();
-  input.placeholder = writerConflict ? '历史会话只读' : additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
+  input.placeholder = writerConflict ? '历史会话只读' : following ? '另一端正在执行，可先编辑草稿…'
+    : additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
     : busy ? '任务正在运行…' : state?.threadId ? '提出后续变更要求' : '随心输入';
   const error = failure || state?.notice;
   $('alert').hidden = !error;
@@ -166,7 +173,9 @@ function controls(changedProject = false) {
   $('retryThread').disabled = blocked || switching;
   $('shareThread').hidden = !writerConflict || $('enableOfficial').hidden;
   $('shareThread').disabled = blocked;
-  permissions.update(state, changedProject, sending || writerConflict);
+  $('syncOfficial').hidden = !state?.historySnapshot || writerConflict || $('enableOfficial').hidden;
+  $('syncOfficial').disabled = blocked;
+  permissions.update(state, changedProject, sending || writerConflict || following);
   const live = state?.live;
   const notes = [];
   if (live && !!live.plan !== !!state.plan) notes.push('下轮' + (state.plan ? '开启' : '关闭') + '计划模式');
@@ -181,7 +190,7 @@ function controls(changedProject = false) {
   $('settingsNote').textContent = notes.join(' · ');
   $('autoResult').hidden = !state?.autoResult;
   $('autoResult').textContent = state?.autoResult || '';
-  picker.update(state, changedProject, sending || writerConflict);
+  picker.update(state, changedProject, sending || writerConflict || following);
 }
 function selections() {
   return { ...picker.selection(), ...permissions.selection(), ...additions.selection() };
@@ -237,7 +246,7 @@ $('retryThread').onclick = () => switchChat(state.threadId);
 $('new').onclick = () => switchChat(null);
 $('settings').onclick = () => send('settings');
 $('editor').onclick = () => send('editor');
-$('shareThread').onclick = $('enableOfficial').onclick = () => send('enableOfficial');
+$('syncOfficial').onclick = $('shareThread').onclick = $('enableOfficial').onclick = () => send('enableOfficial');
 $('ide').onclick = () => send('context');
 $('reconnect').onclick = () => send('reconnect');
 $('toggle').onclick = () => { aside.hidden = !aside.hidden; };
@@ -633,7 +642,8 @@ function renderTasks(follow = nearLatest()) {
   let replyList;
   for (const [i, task] of tasks.entries()) {
     const pending = state.approvals.find(a => a.turnId === task.id);
-    const status = pending ? pending.questions ? '等待回答' : '等待审批' : words[task.status] ?? task.status;
+    const status = pending ? pending.questions ? '等待回答' : '等待审批'
+      : state.historySnapshot && task.status === 'inProgress' ? '另一端执行中' : words[task.status] ?? task.status;
     const older = i < tasks.length - 1 && task.status !== 'inProgress' && !pending && task.id !== state.replyCard?.turnId;
     const populate = block => {
       const list = renderTurn(block, task, status, older, expanded, collapsed);
@@ -669,7 +679,7 @@ function renderTurn(block, task, status, older, expanded, collapsed) {
   const page = history.entryPage(task.id);
   const more = state.supportsHistoryPages && task.earlierEntries && page?.next !== null;
   const heading = task.status === 'completed' ? seconds ? '已工作 ' + duration : '执行记录' : status;
-  process.append(element('summary', heading + (more ? ' · 有更早记录' : '')));
+  process.append(element('summary', heading + (more ? ' · 有更早记录' : ''), live ? 'inProgress' : undefined));
   if (more) process.append(historyButton(page, '加载本轮更早的记录', () => history.loadEntries(task)));
   for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
   const final = [];
@@ -832,7 +842,8 @@ window.addEventListener('message', ({ data }) => {
     if (!library.open) $('scope').textContent = $('scope').title = data.projectName || folder;
     const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows', macos: 'macOS',
       'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
-    $('connection').textContent = remote + ' · ' + (state?.ready ? '常驻' : failure ? '已断开' : '连接中');
+    const mode = data.shared ? '共享' : followingTurn() ? '同步中' : '常驻';
+    $('connection').textContent = remote + ' · ' + (state?.ready ? mode : failure ? '已断开' : '连接中');
     $('connectionMenu').title = state?.ready ? '查看用量 · ' + (data.targetHost || remote) + ' · ' + state.cwd : '查看用量';
     $('connection').title = [remote, data.targetHost, state?.cwd, state?.connections && state.connections + ' 个连接'].filter(Boolean).join(' · ');
     $('connection').classList.toggle('online', !!state?.ready);
@@ -846,7 +857,8 @@ window.addEventListener('message', ({ data }) => {
     for (const [name, value] of [['服务更新', waiting && '等待整个工程空闲后自动更新'],
       ['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
       ['后台模式', data.shared ? '共享官方常驻服务' : '独立常驻服务'], ['编辑器上下文', data.ideContext],
-      ['当前会话', state?.historySnapshot && (state.writerConflict ? '其他后台正在使用' : '查看历史，尚未占用写入权')],
+      ['当前会话', state?.historySnapshot && (followingTurn() ? '另一端执行中，自动同步记录' :
+        state.writerConflict ? '其他后台正在使用' : '查看历史，尚未占用写入权')],
       ['执行中会话', state?.running?.length], ['缓存会话', state?.cachedThreads],
       ['自动回收', grace && '全部断开且空闲 ' + duration + '后' + (data.shared ? '关闭工程桥接' : '停止工程服务')],
       ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],

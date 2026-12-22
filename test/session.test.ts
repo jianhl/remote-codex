@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -140,6 +140,59 @@ test('冷启动只恢复本项目原线程，恢复失败后不能静默创建�
   await failed.restore();
   equal(failed.state.threadId, 't1');
   await rejects(failed.act({ type: 'send', threadId: 't1', text: '继续' }), /provider mismatch/);
+});
+
+test('只同步可见历史，多个面板共用一次读取，接手续写后忽略迟到的快照', async t => {
+  const { dir, index, rpc, start, complete } = setup(t);
+  await start();
+  complete();
+  const path = join(dir, 'sessions', 'rollout-test-t1.jsonl');
+  mkdirSync(join(dir, 'sessions'));
+  writeFileSync(path, '1');
+  let id = 'old';
+  let reads = 0;
+  let pause: (() => Promise<void>) | undefined;
+  const changed: (string | undefined)[] = [];
+  const session = new Session({ ...rpc, codexHome: dir,
+    async request<T>(method: string, params: object) {
+      if (method === 'thread/read') return { thread: { id: 't1', cwd: dir, path } } as T;
+      if (method !== 'thread/turns/list') return rpc.request<T>(method, params);
+      const data = [{ id, status: 'completed', items: [] }];
+      reads++;
+      const pending = pause;
+      pause = undefined;
+      await pending?.();
+      return { data } as T;
+    },
+  }, dir, index, undefined, false, thread => changed.push(thread));
+  await session.restore();
+  const clients = [{}, {}];
+  const presence = { type: 'presence', visible: false, decision: 'decline', timeoutSeconds: 10 } as const;
+  for (const c of clients) { session.attach(c); session.presence(c, presence); }
+  id = 'updated';
+  writeFileSync(path, '12');
+  await session.pollHistory();
+  equal(reads, 1);
+  for (const c of clients) session.presence(c, { ...presence, visible: true });
+  await Promise.all([session.pollHistory(), session.pollHistory()]);
+  await session.pollHistory();
+  equal(reads, 2);
+  deepEqual(changed, ['t1']);
+  for (const c of clients) equal(session.snapshot(c).tasks[0].id, id);
+
+  let release!: () => void;
+  const started = new Promise<void>(resolve => {
+    pause = () => new Promise<void>(finish => { release = finish; resolve(); });
+  });
+  writeFileSync(path, '123');
+  const slow = session.pollHistory();
+  await started;
+  await session.act({ type: 'send', threadId: 't1', text: '接手续写' }, clients[0]);
+  release();
+  await slow;
+  equal(session.state.historySnapshot, undefined);
+  equal(session.state.turnId, 'v1');
+  deepEqual(changed, ['t1']);
 });
 
 test('其他 Codex 持有会话时只读打开，写入锁释放后重试接续原线程', async t => {

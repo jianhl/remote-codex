@@ -1,6 +1,8 @@
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import { History } from '../src/history';
+import { resolveLastTurn } from '../src/historySync';
+import type { Task } from '../src/protocol';
 import type { Rpc } from '../src/rpc';
 
 const thread = (id: string, updatedAt: number, recencyAt?: number) => ({
@@ -10,6 +12,22 @@ function mock(request: (name: string, params: Record<string, unknown>) => object
   return { request: async <T>(method: string, params: object) =>
     request(method, params as Record<string, unknown>) as T, reply() {}, unsupported() {} };
 }
+
+test('只推断没有结束信息的最后一轮，证据不足时保留未知状态', async () => {
+  const last: Task = { id: 'turn', status: 'interrupted', entries: [] };
+  const active = thread('t', 1);
+  await resolveLastTurn(undefined, active, last);
+  equal(last.status, 'unconfirmed');
+  active.status.type = 'active';
+  const current: Task = { ...last, status: 'interrupted' };
+  await resolveLastTurn(undefined, active, current);
+  equal(current.status, 'inProgress');
+  for (const extra of [{ completedAt: 10 }, { durationMs: 0 }, { error: 'cancelled' }]) {
+    const stopped: Task = { ...last, ...extra, status: 'interrupted' };
+    await resolveLastTurn(undefined, active, stopped);
+    equal(stopped.status, 'interrupted');
+  }
+});
 
 test('按提交时间分页，访问时间、回复完成时间和另一工程的同名记录均不影响顺序', async () => {
   let lastVisit = 600;

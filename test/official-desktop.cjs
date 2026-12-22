@@ -119,25 +119,34 @@ async function main() {
       await editor.fill('Continue in the official sidebar');
       await editor.press('Enter');
       await f.waitRequest();
-      const answer = f.release();
-      await sidebar.getByText(answer).first().waitFor();
-      await open();
-      await workbench.locator('#timeline').getByText(answer).first().waitFor();
-      await workbench.locator('#timeline .history-turn > summary').click();
-      await preview();
+      // 两个界面同时可见，工作台应在标准侧栏收到答案之前更新，不需切换会话。
+      const latest = workbench.locator('#timeline > section.turn');
+      await latest.getByText('另一端执行中', { exact: true }).waitFor();
+      assert.equal(await latest.getByText('已中断').count(), 0);
+      assert.ok(await workbench.locator('#syncOfficial').isVisible());
+      assert.ok(await workbench.locator('#interrupt').isHidden());
       const prompt = workbench.locator('#prompt');
       const draft = '独立服务占用时不重复提交';
       await prompt.fill(draft);
+      assert.ok(await workbench.locator('#send').isDisabled());
+      const answer = f.release();
+      await sidebar.getByText(answer).first().waitFor();
+      await workbench.locator('#timeline').getByText(answer).first().waitFor();
+      assert.equal(await prompt.inputValue(), draft);
+      await workbench.locator('#timeline .history-turn > summary').click();
+      await preview();
       await prompt.press('Enter');
       await workbench.locator('#shareThread').click();
       await page.getByText('让官方 Codex 界面使用远端常驻服务？', { exact: true }).first().waitFor();
       await page.keyboard.press('Escape');
       assert.equal(await prompt.inputValue(), draft);
       assert.equal(f.count, 2);
-      console.log('官方扩展', plugin.version, '独立模式下当前工作区可打开原会话和图片，标准侧栏仍可继续，刷新后两轮内容同步，写入冲突保留草稿');
+      console.log('官方扩展', plugin.version, '标准侧栏继续执行后工作台自动显示进行中和最终答复，历史图片、冲突时保留草稿通过');
       return;
     }
     await workbench.locator('#timeline .assistant').filter({ hasText: '离线执行完成' }).first().waitFor();
+    assert.match(await workbench.locator('#connection').innerText(), /共享/);
+    assert.ok(await workbench.locator('#syncOfficial').isHidden());
     const file = join(f.cwd, 'approved.txt');
     const cases = [[editor, workbench, '允许本次'], [workbench.locator('#prompt'), sidebar, 'Deny'],
       [editor, workbench, '拒绝']];
@@ -147,6 +156,7 @@ async function main() {
       await origin.fill('审批测试 ' + label);
       await origin.press('Enter');
       await f.waitRequest();
+      await workbench.locator('#interrupt').waitFor();
       f.release(true);
       const officialButton = sidebar.getByRole('button', { name: 'Allow once', exact: true });
       const remoteButton = workbench.getByRole('button', { name: '允许本次', exact: true });

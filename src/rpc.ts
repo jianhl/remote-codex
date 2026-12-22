@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { dirname, delimiter } from 'node:path';
+import { dirname, delimiter, isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { version, type Entry, type FileChange, type Goal, type Id, type Question } from './protocol';
 
@@ -62,6 +62,7 @@ export interface Params {
   networkApprovalContext?: unknown; additionalPermissions?: unknown; permissions?: unknown;
 }
 export interface Rpc {
+  readonly codexHome?: string;
   request<T>(method: string, params: object, timeoutMs?: number): Promise<T>;
   reply(id: Id, result: object): void;
   unsupported(id: Id, method: string): void;
@@ -78,6 +79,7 @@ interface Pending {
  * Codex 省略 jsonrpc 字段。服务端请求也有 id，因此必须先看 method 再查等待表。
  */
 export class AppServer implements Rpc {
+  codexHome?: string;
   private readonly proc: ChildProcessWithoutNullStreams;
   private readonly requests = new Map<Id, Pending>();
   private sequence = 0;
@@ -129,10 +131,11 @@ export class AppServer implements Rpc {
   get pid() { return this.proc.pid; }
 
   async initialize(timeoutMs?: number) {
-    await this.request('initialize', {
+    const info = await this.request<{ codexHome?: string }>('initialize', {
       clientInfo: { name: 'remote_codex_vscode', title: 'Remote Codex', version },
       capabilities: clientCapabilities,
     }, timeoutMs);
+    if (info?.codexHome && isAbsolute(info.codexHome)) this.codexHome = info.codexHome;
     this.write({ method: 'initialized', params: {} });
   }
 

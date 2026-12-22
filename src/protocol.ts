@@ -173,7 +173,7 @@ export interface Entry {
 }
 export interface Task {
   id: string;
-  status: 'inProgress' | 'completed' | 'interrupted' | 'failed';
+  status: 'inProgress' | 'completed' | 'interrupted' | 'failed' | 'unconfirmed';
   entries: Entry[];
   startedAt?: number;
   title?: string;
@@ -261,6 +261,7 @@ export interface State {
   supportsHistoryPages?: boolean;
   supportsAllChats?: boolean;
   supportsPassiveHistory?: boolean;
+  supportsHistorySync?: boolean;
   idleSeconds?: number;
   cachedThreads?: number;
   earlierTurns?: boolean;
@@ -293,7 +294,7 @@ export interface State {
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
-    || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || (mapped && !s.supportsChangeText);
+    || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */

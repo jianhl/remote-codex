@@ -119,7 +119,7 @@ async function main() {
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.supportsPassiveHistory);
+    if (legacy) assert.ok(!state!.supportsHistorySync);
     if (history) {
       const cwd = join(f.dir, 'other-project');
       mkdirSync(cwd);
