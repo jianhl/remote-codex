@@ -67,7 +67,8 @@ export type Query =
   | { type: 'files'; directory: string; root?: string; search?: string }
   // 仅允许扩展宿主从已确认的会话记录构造图片查询。
   | { type: 'image'; source: string; project?: string; cwd?: string }
-  | { type: 'entryImage'; threadId: string; turnId: string; entryId: string; index: number }
+  | { type: 'entryImage'; threadId: string; turnId: string; entryId: string; index: number;
+      markdown?: { source: string; clicked: boolean } }
   // 本地映射的工程文件由宿主根据变更记录定位，只向发起请求的编辑器返回正文。
   | { type: 'changeText'; path: string; root?: string }
   | { type: 'projects'; cursor: string | null }
@@ -131,7 +132,9 @@ export function validQuery(value: unknown): value is Query {
     (q.project === undefined || typeof q.project === 'string') && validRoot(q.cwd);
   if (q.type === 'entryImage') return [q.threadId, q.turnId, q.entryId].every(id =>
     typeof id === 'string' && id.length > 0 && id.length <= 256) &&
-    Number.isSafeInteger(q.index) && q.index >= 0 && q.index < 16;
+    Number.isSafeInteger(q.index) && q.index >= 0 && (q.markdown === undefined ? q.index < 16 :
+      !!q.markdown && typeof q.markdown.clicked === 'boolean' && typeof q.markdown.source === 'string' &&
+      !!q.markdown.source && q.markdown.source.length <= 8192);
   if (q.type === 'changeText') return validPath(q.path) && validRoot(q.root);
   if (q.type === 'turnHistory' || q.type === 'entryHistory') {
     const validId = (id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 256;
@@ -166,7 +169,7 @@ export interface Entry {
   output?: string;
   changes?: FileChange[];
   questions?: { title: string; options?: string[] | null }[];
-  // 图片字节只按需读取。快照只发送名称和可在当前工程读取的文件引用。
+  // 图片只按条目读取。新服务只发名称，source 用于兼容旧服务的工程图片。
   pictures?: { name: string; source?: string }[];
   phase?: string;
   status?: string;
@@ -262,6 +265,8 @@ export interface State {
   supportsAllChats?: boolean;
   supportsPassiveHistory?: boolean;
   supportsHistorySync?: boolean;
+  supportsWriterRecovery?: boolean;
+  supportsRecordedImages?: boolean;
   idleSeconds?: number;
   cachedThreads?: number;
   earlierTurns?: boolean;
@@ -294,7 +299,8 @@ export interface State {
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
-    || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync || (mapped && !s.supportsChangeText);
+    || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
+    || !s.supportsWriterRecovery || !s.supportsRecordedImages || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */

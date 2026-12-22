@@ -11,12 +11,13 @@ import { localFile, RecentEditors } from './ideContext';
 import { HistoryPages } from './turnHistory';
 import { Snapshots } from './snapshots';
 import { DiffEditor } from './diffEditor';
-import { readProjectImage } from './images';
-import { itemPictureQuery, pictureSource } from './pictureSource';
+import { outsideProjectImage, readProjectImage } from './images';
+import { addressSource, itemPictureQuery, markdownPictureQuery } from './pictureSource';
+import { AddressMenu } from './addressMenu';
 import { Client } from './client';
 import { readLegacyUsage, type Usage } from './usage';
 import { findCodex, runnable } from './executable';
-import { connectTarget, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
+import { connectTarget, loadItemPicture, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
 import { idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
 import { fileUri, sameProject, windowProject } from './workspace';
 
@@ -55,6 +56,7 @@ function html(webview: vscode.Webview, media: vscode.Uri) {
 
 class Workbench {
   private readonly diff: DiffEditor;
+  private readonly addresses = new AddressMenu();
   private readonly editors = new RecentEditors();
   private catalog = false;
   private panel?: vscode.WebviewPanel;
@@ -69,8 +71,9 @@ class Workbench {
   private get state() { return this.visit?.state ?? this.homeState; }
 
   private get canEnableOfficial() {
-    return process.platform === 'linux' && this.target?.kind === 'native' && !this.state?.shared &&
-      !!this.target.settings.bundled && !this.target.settings.shared;
+    // 工作台可能已加入另一台电脑启用的后台，但此窗口的标准插件仍由本机设置决定。
+    return process.platform === 'linux' && this.target?.kind === 'native' &&
+      !!this.target.settings.bundled && !officialEnabled();
   }
   private scopeId?: string;
   private scopeKey?: string;
@@ -615,14 +618,13 @@ class Workbench {
       if (!vscode.workspace.isTrusted) throw new Error('请先信任当前工程');
       const preview = this.previewPages.get(view);
       const timeline = this.historyState(state, view);
-      const query = data.itemPicture === true ? itemPictureQuery(timeline, preview, data) : {
-        type: 'image' as const, source: pictureSource(timeline, preview, data),
-        cwd: data.preview === true ? preview?.cwd : state.cwd, project: state.workspace?.id,
-      };
+      const query = data.itemPicture === true ? itemPictureQuery(timeline, preview, data) :
+        markdownPictureQuery(timeline, preview, data);
       // 与旧服务共存时，仅同机宿主能直接访问真实文件。本地映射不能擅自读取同名副本。
       if (query.type === 'entryImage' ? !state.supportsEntryImages : !state.supportsImages && this.target?.kind !== 'native')
         throw new Error('请在空闲后重启执行端的常驻服务');
-      const answer = query.type === 'entryImage' || state.supportsImages ? await client.send(query)
+      const answer = query.type === 'entryImage' ? await loadItemPicture(this.target!, client, state, query)
+        : state.supportsImages ? await client.send(query)
         : await readProjectImage(state.cwd, query.source);
       if (answer?.type !== 'image' || !/^image\/(png|jpeg|gif|webp)$/.test(answer.mime))
         throw new Error('图片格式无效');
@@ -631,6 +633,8 @@ class Workbench {
       respond({ mime: answer.mime, bytes });
     } catch (e) {
       const reason = message(e);
+      if (state.supportsRecordedImages && !data.itemPicture && !data.clicked && reason === outsideProjectImage)
+        return respond({ error: '工程外图片，点击查看', outside: true });
       respond({ error: /^[\u4e00-\u9fff]/.test(reason) ? reason : '文件不存在或无法读取' });
     }
   }
@@ -669,6 +673,17 @@ class Workbench {
 
   private async receive(data: unknown, webview: vscode.Webview) {
     if (data && typeof data === 'object' && 'type' in data) {
+      if (data.type === 'openAddress') {
+        const target = this.target;
+        const state = this.state;
+        const preview = this.previewPages.get(webview);
+        if (!target || !state?.ready || !vscode.workspace.isTrusted) return;
+        const request = data as Record<string, unknown>;
+        const address = addressSource(this.historyState(state, webview), preview, request);
+        const current = () => this.target === target && vscode.workspace.isTrusted &&
+          this.state?.threadId === state.threadId && (!request.preview || this.previewPages.get(webview) === preview);
+        return this.addresses.open(target, address, current, request.forward === true);
+      }
       if (data.type === 'openElicitation' && 'token' in data) {
         // 地址取自仍有效的请求，绝不把网页提供的字符串当成外部命令或 URL。
         const url = this.state?.approvals.find(a => a.token === data.token)?.form?.url;
@@ -899,6 +914,7 @@ class Workbench {
 
   dispose() {
     this.binding++;
+    this.addresses.dispose();
     this.panel?.dispose();
     this.disconnect();
     this.bar.dispose();

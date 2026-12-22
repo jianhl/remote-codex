@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it';
+import { parseAddress, findAddresses } from './addresses';
 
 export interface Picture { source: string; alt: string }
 
@@ -16,23 +17,52 @@ function localPictureLink(source: string) {
 export function createMarkdown(highlight?: (code: string, lang: string) => string) {
   const parser = new MarkdownIt({ html: false, linkify: false, highlight });
   const http = (url: string) => /^https?:\/\//i.test(url);
+  const escape = parser.utils.escapeHtml;
+  function addressButton(url: URL, html: string, addresses: string[]) {
+    const index = addresses.push(url.href) - 1;
+    return '<button type="button" class="address-link" data-index="' + index + '">' + html + '</button>';
+  }
+  function renderText(text: string, addresses: string[]) {
+    let from = 0, html = '';
+    for (const { start, label, url } of findAddresses(text)) {
+      html += escape(text.slice(from, start)) + addressButton(url, escape(label), addresses);
+      from = start + label.length;
+    }
+    return html + escape(text.slice(from));
+  }
+  parser.renderer.rules.text = (tokens, index, _options, env) => {
+    const text = tokens[index].content;
+    return env.inLink ? escape(text) : renderText(text, env.addresses);
+  };
+  const code = parser.renderer.rules.code_inline!;
+  parser.renderer.rules.code_inline = (tokens, index, options, env, renderer) => {
+    const url = !env.inLink && parseAddress(tokens[index].content);
+    const html = code(tokens, index, options, env, renderer);
+    return url ? addressButton(url, html, env.addresses) : html;
+  };
   // markdown-it 对普通链接和图片共用 validateLink。仅扩展本地文件名解析，
   // 并在渲染普通链接时移除非 HTTP(S) 的 href，避免 file:、command: 等协议跳转。
-  parser.validateLink = url => http(url) || /^(?:file:\/\/\/|[a-z]:(?:\/|%5c)|[^:]+$)/i.test(url);
+  parser.validateLink = url => http(url) || !!parseAddress(url) || /^(?:file:\/\/\/|[a-z]:(?:\/|%5c)|[^:]+$)/i.test(url);
+  parser.renderer.rules.link_close = (tokens, index, options, env, renderer) => {
+    env.inLink = false;
+    return renderer.renderToken(tokens, index, options);
+  };
   parser.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+    env.inLink = true;
     const token = tokens[index];
     const source = token.attrGet('href') ?? '';
+    const address = parseAddress(source);
     if (!http(source)) token.attrs = null;
     // [查看效果](截图.png) 保留原来的文字和行内格式。链接中已有缩略图时交给 image 处理。
-    if (localPictureLink(source)) {
+    if (address || localPictureLink(source)) {
       let end = index + 1;
       while (end < tokens.length && tokens[end].type !== 'link_close') end++;
       const label = tokens.slice(index + 1, end);
       if (end < tokens.length && !label.some(t => t.type === 'image')) {
-        const alt = renderer.renderInlineAsText(label, options, env) || '图片';
-        const ordinal = env.pictures.push({ source, alt }) - 1;
+        const ordinal = address ? env.addresses.push(address.href) - 1 :
+          env.pictures.push({ source, alt: renderer.renderInlineAsText(label, options, env) || '图片' }) - 1;
         token.tag = tokens[end].tag = 'button';
-        token.attrs = [['type', 'button'], ['class', 'picture-link'], ['data-index', String(ordinal)]];
+        token.attrs = [['type', 'button'], ['class', address ? 'address-link' : 'picture-link'], ['data-index', String(ordinal)]];
       }
     }
     return renderer.renderToken(tokens, index, options);
@@ -45,9 +75,10 @@ export function createMarkdown(highlight?: (code: string, lang: string) => strin
     const ordinal = pictures.push({ source, alt }) - 1;
     return '<span class="picture" data-index="' + ordinal + '"></span>';
   };
-  return (text: string) => {
+  return (text: string, plain = false) => {
     const pictures: Picture[] = [];
-    const html = parser.render(text, { pictures });
-    return { html, pictures };
+    const addresses: string[] = [];
+    const html = plain ? renderText(text, addresses) : parser.render(text, { pictures, addresses });
+    return { html, pictures, addresses };
   };
 }

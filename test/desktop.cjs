@@ -89,6 +89,68 @@ async function run() {
     const frame = await wait(async () => {
       for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0)) return f;
     }, 'Remote Codex Webview');
+    if (legacy === 'picture') {
+      const analysis = frame.locator('#timeline .progress').filter({ hasText: '查看图片' });
+      await analysis.waitFor();
+      if (await analysis.getAttribute('open') === null) await analysis.locator(':scope > summary').click();
+      const thumb = analysis.locator('.image-step .picture-thumbnail img');
+      await thumb.waitFor();
+      assert.equal(await thumb.evaluate(img => img.naturalWidth), 960);
+      assert.doesNotMatch(await analysis.innerText(), /只显示当前工程内的图片/);
+      await thumb.click();
+      await frame.locator('#pictureViewer').waitFor();
+      assert.equal(await frame.locator('#pictureViewer span').innerText(), 'calib.png');
+      await frame.locator('#closePicture').click();
+      console.log(mode, '旧服务运行中，查看图片直接显示 calib.png，点击放大通过');
+      return;
+    }
+    if (legacy === 'ports') {
+      const links = frame.locator('#timeline .address-link');
+      const forwards = frame.getByRole('button', { name: '通过端口转发打开', exact: true });
+      const items = page.locator('.quick-input-list .monaco-list-row');
+      const option = text => items.filter({ hasText: text }).first();
+      const file = join(root, 'opened');
+      const opened = n => wait(() => existsSync(file) && readFileSync(file, 'utf8').trim().split('\n')[n], '浏览器目标');
+      const menu = async (link, forwarded) => {
+        await option('直接打开').waitFor({ state: 'hidden' });
+        await link.click();
+        await option('通过端口转发打开').waitFor();
+        assert.equal(await option('删除转发端口').isVisible(), forwarded);
+      };
+      await menu(links.first(), false);
+      await option('直接打开').click();
+      const direct = await opened(0);
+      assert.equal(direct, await links.first().textContent());
+      await option('直接打开').waitFor({ state: 'hidden' });
+      assert.equal(await forwards.count(), 2);
+      await forwards.first().click();
+      const local = new URL(await opened(1));
+      assert.equal(await option('直接打开').isVisible(), false);
+      assert.notEqual(local.port, new URL(direct).port);
+      assert.equal(local.hash, '#top');
+      const get = async url => (await fetch(url, { signal: AbortSignal.timeout(10000) })).text();
+      assert.equal(await get(local), 'WSL /a%2Fb?q=a%26b');
+      await forwards.last().press('Enter');
+      const second = new URL(await opened(2));
+      assert.equal(second.host, local.host);
+      assert.equal(await get(second), 'WSL /second');
+      await menu(links.last(), true);
+      await option('通过端口转发打开').click();
+      assert.equal(await opened(3), second.href);
+      await menu(links.first(), true);
+      await option('删除转发端口').click();
+      await page.getByText(/已删除转发端口/).first().waitFor();
+      await menu(links.last(), false);
+      await page.keyboard.press('Escape');
+      await assert.rejects(get(local));
+      await wait(() => new Promise(resolve => {
+        const socket = require('node:net').connect(Number(local.port), local.hostname);
+        socket.once('connect', () => { socket.destroy(); resolve(false); });
+        socket.once('error', error => resolve(error.code === 'ECONNREFUSED'));
+      }), '删除后本机端口停止监听', 6000);
+      console.log(mode, '真实工作台原链接直接打开、旁边按钮一键建立转发、跨页面与菜单复用、删除和停用通过');
+      return;
+    }
     if (legacy === 'history') {
       const history = frame.getByRole('button', { name: '查看历史记录' });
       const tabs = frame.locator('#quickTabs');

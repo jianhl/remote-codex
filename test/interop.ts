@@ -6,6 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { Client } from '../src/client';
 import { projectPaths } from '../src/paths';
 import { AppServer } from '../src/rpc';
+import { writerPid } from '../src/historySync';
 import { serverPid, stopIdle } from '../src/maintenance';
 import { installBridge } from '../src/runtime';
 import type { Id, State } from '../src/protocol';
@@ -138,6 +139,55 @@ async function testInterop() {
     assert.equal(state.threadId, created);
     assert.equal(f.count, 7);
     console.log('共享模式空闲后工程服务及桥接已退出，官方后台 PID 保持不变，重连没有重复提交。');
+    // 开启共享前就存在的标准侧栏，任务结束后仍持有同一条会话。两个窗口需要一起恢复。
+    const old = new AppServer(f.executable, f.cwd, (method, params) => {
+      if (method === 'turn/completed') completed.add(params.turn!.id);
+    }, () => {});
+    let other: Client | undefined;
+    let twin: State | undefined;
+    try {
+      await old.initialize();
+      const { thread: stale } = await old.request<{ thread: { id: string } }>('thread/start', { cwd: f.cwd });
+      const id = stale.id;
+      f.setNext('answer');
+      const { turn: done } = await old.request<{ turn: { id: string } }>('turn/start',
+        { threadId: id, input: [{ type: 'text', text: '共享前的最后一轮' }] });
+      await until(() => completed.has(done.id), '旧窗口执行完成');
+      assert.equal(await writerPid(old.codexHome, id), old.pid);
+      await agent.send({ type: 'browse', cursor: null, find: id });
+      await agent.send({ type: 'switch', threadId: id });
+      assert.ok(state.writerConflict && state.historySnapshot);
+      assert.ok(state.notice.includes('PID ' + old.pid));
+      const visible = { type: 'presence', visible: true, decision: 'decline', timeoutSeconds: 1 } as const;
+      await agent.send(visible);
+      other = await Client.connect(paths, s => { twin = s; }, () => {});
+      await other.send(visible);
+      await other.send({ type: 'switch', threadId: id });
+      assert.ok(twin?.writerConflict);
+      old.close();
+      await until(() => !state.writerConflict && twin && !twin.writerConflict, '两个窗口自动接回旧会话', 8000);
+      for (const view of [state, twin]) {
+        assert.equal(view.threadId, id);
+        assert.equal(view.historySnapshot, undefined);
+        assert.equal(view.tasks.at(-1)?.id, done.id);
+        assert.equal(view.notice, '');
+      }
+      assert.equal(await writerPid(old.codexHome, id), pid);
+      assert.equal(f.count, 8);
+      await official.request('thread/resume', { threadId: id, excludeTurns: true });
+      f.setNext('wait');
+      await other.send({ type: 'send', threadId: id, text: '另一台电脑接续原会话' });
+      await f.waitRequest();
+      const continued = twin.turnId!;
+      await until(() => state.turnId === continued, '同一轮同步到第一个窗口');
+      f.release();
+      await until(() => completed.has(continued) && !state.turnId && !twin?.turnId, '标准端和两台电脑同步完成');
+      assert.equal(f.count, 9);
+      console.log('旧独立后台释放后，两个共享窗口自动恢复同一条会话，标准端同步完成，无重复发送。');
+    } finally {
+      other?.dispose();
+      if (existsSync('/proc/' + old.pid)) old.close();
+    }
     await agent.send({ type: 'stop' });
     assert.equal(serverPid(base), pid);
     assert.equal(await stopIdle(base), true);

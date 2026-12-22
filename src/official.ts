@@ -20,6 +20,11 @@ export function officialEnabled() {
 export function registerOfficial(context: vscode.ExtensionContext, executable: () => string) {
   const state = context.globalState;
   const previous = 'official.previous.' + launcher;
+  let enablingHere = false;
+  async function offerReload(message: string) {
+    const restart = await vscode.window.showInformationMessage(message, '重新加载窗口');
+    if (restart) await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
   const repair = () => {
     if (process.platform !== 'linux' || !vscode.workspace.isTrusted)
       throw new Error('请先连接受信任的 WSL 或 SSH Linux 工程。');
@@ -51,7 +56,9 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
       repair();
       // 保存 null 和没有设置这两种不同的情况。重复启用只刷新程序，不覆盖最初的备份。
       if (old !== launcher) await state.update(previous, { value: old });
-      await config().update(cli, launcher, vscode.ConfigurationTarget.Global);
+      enablingHere = true;
+      try { await config().update(cli, launcher, vscode.ConfigurationTarget.Global); }
+      finally { enablingHere = false; }
       setBridgeEnabled(true);
     } else {
       const saved = state.get<{ value?: string | null }>(previous);
@@ -60,9 +67,7 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
       setBridgeEnabled(false);
       await state.update(previous, undefined);
     }
-    const restart = await vscode.window.showInformationMessage(
-      enable ? '已配置官方界面常驻。请重新加载窗口后使用 Codex。' : '已恢复原设置。重新加载窗口后生效。', '重新加载窗口');
-    if (restart) await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    await offerReload(enable ? '已配置官方界面常驻。请重新加载所有已打开标准 Codex 的窗口。' : '已恢复原设置。重新加载窗口后生效。');
   }
 
   let checking = false;
@@ -130,6 +135,9 @@ export function registerOfficial(context: vscode.ExtensionContext, executable: (
       if (process.platform === 'linux' && ev.affectsConfiguration('chatgpt.cliExecutable')) {
         // 用户也可能直接重置应用级 CLI 路径。撤销本窗口写过的启用标记，保留已经运行的任务。
         const current = config().get(cli) === launcher;
+        if (current && !pointedAtBridge && !enablingHere && extension()?.isActive) {
+          void offerReload('其他窗口已启用共用后台。此窗口的标准 Codex 可能仍占用旧会话，请等任务结束后重新加载此窗口。');
+        }
         if (pointedAtBridge && !current) {
           try { setBridgeEnabled(false); }
           catch (e) { void vscode.window.showWarningMessage('未能刷新常驻状态，' + message(e)); }

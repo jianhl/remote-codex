@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import { name, publisher } from '../package.json';
 import { Client } from './client';
 import { findCodex } from './executable';
+import { inlineImage, type ImageReply } from './images';
+import { readLegacyItem, type ImageQuery } from './itemImages';
 import { projectPaths } from './paths';
 import { bridgeForProject, launcher } from './runtime';
 import type { State } from './protocol';
@@ -137,13 +139,14 @@ export async function resolveWorkspaceTarget(workspace: WorkspaceScope, settings
 
 // 非交互式 WSL 和 SSH 往往不加载用户的 nvm 配置。先尝试 VS Code Server 自带的 Node，
 // 再查系统 Node 和 nvm。以下脚本为固定内容，变量仅以位置参数传递，工程名不参与拼接。
-const bootstrap = `set -eu
+const nodeBootstrap = `set -eu
 unset NODE_OPTIONS NODE_CHANNEL_FD
 node_bin=""
 for bin in "$HOME"/.vscode-server/bin/*/node "$HOME"/.vscode-server/cli/servers/*/server/node "$HOME"/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node; do
   if [ -x "$bin" ] && "$bin" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' >/dev/null 2>&1; then node_bin="$bin"; break; fi
 done
-if [ -z "$node_bin" ]; then echo '请在目标 Linux 安装 Node.js 20+ 或先用远程 VS Code 打开一次工程。' >&2; exit 11; fi
+if [ -z "$node_bin" ]; then echo '请在目标 Linux 安装 Node.js 20+ 或先用远程 VS Code 打开一次工程。' >&2; exit 11; fi`;
+const bootstrap = `${nodeBootstrap}
 relay=""
 if [ "$2" = wsl ]; then
   relay=$(wslpath -u "$(printf %s "$3" | base64 -d)")
@@ -156,27 +159,69 @@ if [ ! -f "$relay" ]; then echo '目标缺少 relay.cjs，请在 SSH 主机安�
 exec "$node_bin" "$relay" "$1"`;
 const encode = (text: string) => Buffer.from(text).toString('base64');
 
-export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number) {
+export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number, picture?: ImageQuery) {
   const { kind, folder, settings } = target;
-  const payload = encode(JSON.stringify({ folder, convert: target.convert, stop, upgradePid, analytics: settings.analytics,
+  // 旧中转不认识单次查询。不给它正常连接所需的 folder，避免误启动常驻服务。
+  const payload = encode(JSON.stringify({ ...(picture ? { picture, pictureFolder: folder } : { folder }),
+    convert: target.convert, stop, upgradePid, analytics: settings.analytics,
     workspace: target.workspace,
     executable: settings.executable?.startsWith('/') ? settings.executable : undefined }));
-  if (kind === 'wsl') {
-    const distribution = target.distribution?.trim();
-    if (distribution && !/^[\w. -]+$/.test(distribution)) throw new Error('WSL 发行版名称无效');
-    return { file: wslProgram(), args: [...(distribution ? ['--distribution', distribution] : []),
-      '--exec', '/bin/sh', '-c', bootstrap, 'remote-codex', payload, 'wsl', encode(bundle)] };
-  }
-  if (kind !== 'ssh' || !target.host || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(target.host))
-    throw new Error('未指定有效的 SSH 主机');
+  if (kind === 'wsl') return wslCommand(target, bootstrap, payload, 'wsl', encode(bundle));
   // SSH 远端命令会经过登录 shell。脚本固定并转义，仅附加 base64 数据，禁止把路径解释为命令。
   const command = "/bin/sh -c '" + bootstrap.replaceAll("'", "'\\''") + "' remote-codex " + payload
     + " ssh '" + encode(target.relayPath || '') + "'";
+  const ssh = sshCommand(target);
+  return { file: ssh.file, args: [...ssh.args, ssh.host, command] };
+}
+
+/** 0.1.19–0.1.22 的常驻服务把查看图片也限制在工程内。任务运行中不能替换它，
+ * 仅在原条目被旧服务拒绝时由执行主机重新核对。映射窗口绝不访问本地同名文件。 */
+export async function loadItemPicture(target: Target, client: Client, state: State, query: ImageQuery, bundle = __dirname) {
+  try { return await client.send(query); }
+  catch (error) {
+    if (state.supportsRecordedImages || query.markdown || !(error instanceof Error) ||
+        !/^(只显示当前工程内的图片$|ENOENT:|ENOTDIR:)/.test(error.message)) throw error;
+  }
+  if (target.kind === 'native') {
+    const { executable, bundled } = target.settings;
+    const cli = findCodex({ setting: executable, bundled, preferBundled: true });
+    return readLegacyItem(cli, state.cwd, query, state.workspace?.roots ?? [state.cwd]);
+  }
+  const command = relayCommand(target, false, join(bundle, 'relay.cjs'), undefined, query);
+  const { stdout } = await execute(command.file, command.args, {
+    cwd: homedir(), windowsHide: true, timeout: 25000, maxBuffer: 12 * 1024 * 1024,
+  });
+  const reply: ImageReply = JSON.parse(stdout);
+  if (reply.type !== 'image') throw new Error('请更新执行端的 Remote Codex 后重试');
+  return inlineImage(reply.base64, reply.mime);
+}
+
+function wslCommand(target: Target, script: string, ...args: string[]) {
+  const distribution = target.distribution?.trim();
+  if (distribution && !/^[\w. -]+$/.test(distribution)) throw new Error('WSL 发行版名称无效');
+  return { file: wslProgram(), args: [...(distribution ? ['--distribution', distribution] : []),
+    '--exec', '/bin/sh', '-c', script, 'remote-codex', ...args] };
+}
+
+function sshCommand(target: Target) {
+  if (target.kind !== 'ssh' || !target.host || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(target.host))
+    throw new Error('未指定有效的 SSH 主机');
   const file = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe') : '/usr/bin/ssh';
-  const config = settings.sshConfig?.trim();
+  const config = target.settings.sshConfig?.trim();
   if (config && !isAbsolute(config)) throw new Error('SSH 配置文件需要绝对路径');
-  return { file, args: ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    ...(config ? ['-F', config] : []), target.host, command] };
+  return { file, host: target.host, args: ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    ...(config ? ['-F', config] : [])] };
+}
+
+// 本地映射窗口需要从原执行主机连接内网地址。SSH 使用标准直连通道，WSL 使用同一发行版的 Node。
+export function portCommand(target: Target, host: string, port: number) {
+  if (target.kind === 'wsl') {
+    const pipe = 'const socket=require("node:net").connect(+process.argv[2], process.argv[1]);'
+      + 'socket.on("error",()=>process.exit(1)); process.stdin.pipe(socket).pipe(process.stdout);';
+    return wslCommand(target, nodeBootstrap + '\nexec "$node_bin" -e "$1" "$2" "$3"', pipe, host, String(port));
+  }
+  const ssh = sshCommand(target);
+  return { file: ssh.file, args: [...ssh.args, '-o', 'ConnectTimeout=12', '-W', '[' + host + ']:' + port, ssh.host] };
 }
 
 /** 中转仅在首份真实快照抵达时算连接成功。失败不会自动改投另一台主机或重发操作。 */

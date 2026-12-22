@@ -33,7 +33,7 @@ test('禁止 HTML 注入、危险链接、代码块加载和外部图片下载',
   assert.doesNotMatch(doc.html, /<script|<img|href="(?:command|file):|https:\/\/example/);
   assert.equal(doc.pictures.length, 2);
   assert.equal(doc.pictures[1].source, 'file:///tmp/a.png');
-  await assert.rejects(readProjectImage(__dirname, doc.pictures[0].source), /当前工程/);
+  await assert.rejects(readProjectImage(__dirname, doc.pictures[0].source), /路径无效/);
   assert.match(parse('[正常网页](https://example.org)').html, /href="https:\/\/example.org/);
 });
 
@@ -101,7 +101,7 @@ test('分析工具记录和用户图片使用会话内引用，不广播图片�
   const mcp: WireItem = { type: 'mcpToolCall', id: 'mcp',
     result: { content: [{ type: 'image', mimeType: 'image/png', data: base64 }] } };
   const pictures = pictureReferences(view);
-  assert.equal(decodeURIComponent(pictures![0].source!), view.path);
+  assert.deepEqual(pictures, [{ name: '图 #%.png' }]);
   assert.deepEqual(pictureReferences(mcp), [{ name: '工具图片' }]);
   assert.deepEqual(pictureReferences({ type: 'userMessage', id: 'u',
     content: [{ type: 'image', url: 'https://example.org/private.png' }] }), undefined);
@@ -117,7 +117,7 @@ test('分析工具记录和用户图片使用会话内引用，不广播图片�
   assert.notEqual(query.type, 'image');
   if (query.type !== 'entryImage') assert.fail('应按条目读取图片');
   const file = itemPictureQuery(state, undefined, { ...params, entryId: 'view', path: '/tmp/private.png' });
-  assert.equal(file.type === 'image' && decodeURIComponent(file.source), view.path);
+  assert.deepEqual(file, { type: 'entryImage', ...params, entryId: 'view' });
   assert.throws(() => itemPictureQuery(state, { ...state, cwd: '/foreign' }, { ...params, preview: true }), /所属工程/);
   assert.throws(() => itemPictureQuery(state, undefined, { ...params, index: 5 }), /图片引用/);
   const rpc: Rpc = {
@@ -128,8 +128,116 @@ test('分析工具记录和用户图片使用会话内引用，不广播图片�
     },
     reply() {}, unsupported() {},
   };
-  assert.deepEqual(await readEntryImage(rpc, query, state.cwd, [state.cwd]), { type: 'image', mime: 'image/png', base64 });
+  assert.deepEqual(await readEntryImage(rpc, query, state.cwd), { type: 'image', mime: 'image/png', base64 });
   assert.throws(() => inlineImage(base64, 'image/jpeg'), /图片类型/);
   assert.throws(() => inlineImage('data:image/svg+xml;base64,PHN2Zz4='), /图片编码/);
   assert.throws(() => inlineImage('x'.repeat(12_000_000)), /8 MiB/);
+});
+
+test('工程外文件只接受执行端原条目，用户附件、工具和生成图都可显示，伪造路径无效', async t => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'remote-record-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, 'project');
+  mkdirSync(cwd);
+  const path = join(dir, '临时图片 #%.png');
+  writeFileSync(path, source);
+  const link = join(dir, 'link.png');
+  symlinkSync(path, link);
+  const files: WireItem[] = [
+    { id: 'view', type: 'imageView', path },
+    { id: 'user', type: 'userMessage', content: [{ type: 'localImage', path }] },
+    { id: 'gen', type: 'imageGeneration', savedPath: path },
+    { id: 'symlink', type: 'imageView', path: link },
+    { id: 'text', type: 'agentMessage', text: '[图片](' + pathToFileURL(path).href + ')' },
+  ];
+  const rpc: Rpc = {
+    async request<T>(method: string) {
+      if (method === 'thread/images/read') return { result: source.toString('base64') } as T;
+      assert.equal(method, 'thread/items/read');
+      return { data: files.map(item => ({ turnId: 'v', item })) } as T;
+    },
+    reply() {}, unsupported() {},
+  };
+  const ref = { type: 'entryImage', threadId: 't', turnId: 'v', entryId: 'view', index: 0 } as const;
+  for (const entryId of ['view', 'user', 'gen']) {
+    const image = await readEntryImage(rpc, { ...ref, entryId }, cwd);
+    assert.equal(image.base64, source.toString('base64'));
+  }
+  await assert.rejects(readEntryImage(rpc, { ...ref, turnId: 'wrong' }, cwd), /找不到图片记录/);
+  await assert.rejects(readEntryImage(rpc, { ...ref, entryId: 'symlink' }, cwd), /未授权/);
+  await assert.rejects(readEntryImage(rpc, { ...ref, entryId: 'text' }, cwd), /找不到图片记录/);
+  const request = { ...ref, entryId: 'text', markdown: { source: pathToFileURL(path).href, clicked: true } };
+  assert.ok(validQuery(request));
+  const clicked = await readEntryImage(rpc, request, cwd);
+  assert.equal(clicked.base64, source.toString('base64'));
+  await assert.rejects(readEntryImage(rpc, { ...request, markdown: { ...request.markdown, clicked: false } }, cwd), /当前工程/);
+  await assert.rejects(readEntryImage(rpc, { ...request, markdown: { ...request.markdown, source: link } }, cwd), /引用已变化/);
+  await assert.rejects(readProjectImage(cwd, encodeURIComponent(path)), /当前工程/);
+  rmSync(path);
+  assert.equal((await readEntryImage(rpc, { ...ref, entryId: 'gen' }, cwd)).base64, source.toString('base64'));
+});
+
+test('旧后台快照中的 calib.png 按原工具条目查询，不把临时路径作为普通工程图片发送', () => {
+  const ref = { threadId: 't', turnId: 'v', entryId: 'exec-view', index: 0 };
+  const file = { name: 'calib.png', source: encodeURIComponent('/tmp/session-a/calib.png') };
+  const state = { cwd: '/project', ready: true, pid: 3, model: 'test', threadId: 't', turnId: 'v',
+    agentVersion: '0.1.21', shared: true, supportsEntryImages: true, approvals: [], history: [], notice: '',
+    tasks: [{ id: 'v', status: 'inProgress', entries: [
+      { id: ref.entryId, kind: 'tool', text: '查看图片', pictures: [file] },
+    ] }] } satisfies State;
+  const request = { ...ref, source: '/tmp/other/calib.png', itemPicture: true };
+  assert.deepEqual(itemPictureQuery(state, undefined, request), { type: 'entryImage', ...ref });
+  assert.deepEqual(itemPictureQuery(state, state, { ...request, preview: true }), { type: 'entryImage', ...ref });
+  assert.throws(() => itemPictureQuery(state, undefined, { ...request, turnId: 'another' }), /引用无效/);
+});
+
+test('同名临时图按原轮次和工具调用还原，跳过无法唯一匹配、被替换或越界的记录', async t => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'remote-saved-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, 'project');
+  mkdirSync(cwd);
+  mkdirSync(join(dir, 'sessions'));
+  const path = join(dir, '画面 #1.png');
+  const log = join(dir, 'sessions', 'rollout-x-t.jsonl');
+  const url = pathToFileURL(path).href;
+  const original = source.toString('base64');
+  const replacement = readFileSync(join(__dirname, '../media/icon.png'));
+  writeFileSync(path, replacement);
+  const payload = (type: string, payload: object) => JSON.stringify({ type, payload }) + '\r\n';
+  const response = (p: object) => payload('response_item', p);
+  const view = (id: string, turn: string) => payload('event_msg', {
+    type: 'item_completed', thread_id: 't', turn_id: turn, item: { type: 'ImageView', id, path: url },
+  });
+  const picture = (base64: string) => ({ type: 'input_image', image_url: 'data:image/png;base64,' + base64 });
+  const call = (id: string) => response({ type: 'custom_tool_call', name: 'exec', call_id: id });
+  const result = (id: string) => response({ type: 'custom_tool_call_output', call_id: id, output: [picture(original)] });
+  const rows = response({ type: 'message', text: '长'.repeat(100000) }) +
+    call('code') + view('exec-1', 'older') + result('code') +
+    response({ type: 'function_call', name: 'view_image', call_id: 'direct' }) + view('direct', 'newer') +
+    response({ type: 'function_call_output', call_id: 'direct', output: [picture(replacement.toString('base64'))] }) +
+    call('ambiguous') + view('exec-2', 'v') + view('exec-3', 'v') + result('ambiguous') +
+    call('other') + view('exec-4', 'v') + result('wrong');
+  writeFileSync(log, rows);
+  let file = log;
+  const rpc: Rpc = {
+    codexHome: dir,
+    async request<T>(method: string, params: object) {
+      if (method === 'thread/read') return { thread: { id: 't', path: file } } as T;
+      assert.equal(method, 'thread/items/read');
+      const { itemIds, turnId } = params as { itemIds: string[]; turnId: string };
+      return { data: [{ turnId, item: { type: 'imageView', id: itemIds[0], path } }] } as T;
+    },
+    reply() {}, unsupported() {},
+  };
+  const load = (entryId: string, turnId: string) =>
+    readEntryImage(rpc, { type: 'entryImage', threadId: 't', turnId, entryId, index: 0 }, cwd);
+  assert.equal((await load('exec-1', 'older')).base64, original);
+  rmSync(path);
+  assert.equal((await load('direct', 'newer')).base64, replacement.toString('base64'));
+  await assert.rejects(load('exec-1', 'newer'));
+  await assert.rejects(load('exec-2', 'v'));
+  await assert.rejects(load('exec-4', 'v'));
+  file = join(dir, 'outside-t.jsonl');
+  writeFileSync(file, rows);
+  await assert.rejects(load('exec-1', 'older'));
 });

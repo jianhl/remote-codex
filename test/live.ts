@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '../src/client';
 import { projectPaths } from '../src/paths';
+import { itemPictureQuery } from '../src/pictureSource';
 import type { State } from '../src/protocol';
 import { createFixture, until } from './fixture';
 
@@ -212,18 +213,19 @@ async function main() {
     const attachment = await a.send({ type: 'entryImage', threadId: planThread, turnId: submitted.id, entryId: uploaded.id, index: 0 });
     assert.ok(attachment?.type === 'image' && attachment.base64 === imageBytes);
 
-    const path = join(f.cwd, '工具图片 #%.png');
+    const path = join(f.dir, '工具图片 #%.png');
     writeFileSync(path, Buffer.from(imageBytes, 'base64'));
     f.setNext('wait');
-    await a.send({ type: 'send', threadId: planThread, text: '查看工程的图片' });
+    await a.send({ type: 'send', threadId: planThread, text: '查看临时目录中的图片' });
     await f.waitRequest();
     f.setNext('wait');
     f.viewImage(path);
     await f.waitRequest();
-    const viewed = await until(() => states[0].tasks.at(-1)?.entries.find(e => e.text === '查看图片' && e.pictures?.[0].source),
+    const viewed = await until(() => states[0].tasks.at(-1)?.entries.find(e => e.text === '查看图片' && e.pictures?.length),
       '模型仍在执行时收到图片记录');
-    assert.ok(viewed?.pictures?.[0].source, 'Codex 仍在执行时即可看到工具图片');
-    const image = await a.send({ type: 'image', source: viewed.pictures[0].source });
+    const ref = { threadId: planThread, turnId: states[0].tasks.at(-1)!.id, entryId: viewed.id, index: 0 };
+    await assert.rejects(a.send({ type: 'image', source: encodeURIComponent(path) }), /当前工程/);
+    const image = await a.send(itemPictureQuery(states[0], undefined, ref));
     assert.ok(image?.type === 'image' && image.base64 === imageBytes);
     f.release();
     await until(() => !states[0].turnId, '查看图片的任务完成');
@@ -231,7 +233,10 @@ async function main() {
     assert.ok(history?.type === 'preview' && history.tasks.flatMap(t => t.entries).some(e =>
       e.text === '查看图片' && e.pictures?.[0].name === '工具图片 #%.png'));
     assert.equal(JSON.stringify(history).includes('data:image'), false);
-    console.log('真实 Codex 发送的附件及 view_image 工具图片可读取，历史预览保留引用');
+    rmSync(path);
+    const savedPicture = await a.send(itemPictureQuery(states[0], history, { ...ref, preview: true }));
+    assert.deepEqual(savedPicture, image);
+    console.log('真实 Codex 的工程外工具图片实时可见，原文件删除后历史预览仍能从会话还原');
     await a.send({ type: 'switch', threadId: null });
     f.setNext('wait');
     const beforeGoal = f.count;

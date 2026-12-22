@@ -28,6 +28,13 @@ const streaming = new Set<string>();
 let allViews = false;
 let queue = Promise.resolve();
 
+// 重新接入和用户切换、发送都可能执行 thread/resume。失败留给下次检查，队列继续工作。
+function enqueueRecovery(run: () => Promise<void>) {
+  const job = queue.then(() => { if (!closing) return run(); });
+  queue = job.catch(() => {});
+  return job;
+}
+
 const token = windows ? pipeToken(paths.dir) : undefined;
 let rpc: AppServer;
 let session: Session;
@@ -206,7 +213,7 @@ server.listen(paths.socket, () => {
   }, process.argv[5] === '--analytics-default-enabled');
   session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule, paths.workspace, paths.workspaceIndexes);
   const historyTimer = setInterval(() => {
-    if (!closing && clients.size && session.state.ready) void session.pollHistory();
+    if (!closing && clients.size && session.state.ready) void session.pollHistory(enqueueRecovery);
   }, 1200);
   historyTimer.unref();
   server.once('close', () => clearInterval(historyTimer));

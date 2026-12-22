@@ -21,12 +21,14 @@ async function main() {
   const home = process.env.HOME = mkdtempSync(join(tmpdir(), 'rc-desktop-'));
   // runtime 在模块初始化时确定常驻目录，必须在测试 HOME 生效后再导入。
   const { createFixture, until } = require('./fixture.ts');
-  const { installBridge, launcher, officialDir } = require('../src/runtime.ts');
+  const { installBridge, launcher, officialDir, setBridgeEnabled } = require('../src/runtime.ts');
   const { serverPid } = require('../src/maintenance.ts');
   const { Client } = require('../src/client.ts');
   const { projectPaths } = require('../src/paths.ts');
   const { workspaceId } = require('../src/workspace.ts');
-  const independent = process.argv[2] === 'independent';
+  const handoff = process.argv[2] === 'handoff';
+  const independent = process.argv[2] === 'independent' || handoff;
+  const sharedWorkbench = !independent || handoff;
   assert.equal(officialDir, join(home, '.remote-codex', 'official'));
   const extensions = join(home, 'extensions');
   const profile = join(home, 'profile');
@@ -39,14 +41,16 @@ async function main() {
     const codexHome = process.env.CODEX_HOME = join(f.dir, 'codex-home');
     const workspace = join(home, 'demo.code-workspace');
     writeFileSync(workspace, JSON.stringify({ folders: [{ path: f.cwd }] }));
-    paths = projectPaths(f.cwd, home, !independent, true,
+    paths = projectPaths(f.cwd, home, sharedWorkbench, true,
       { id: workspaceId(workspace), name: 'demo', roots: [f.cwd], file: workspace });
     mkdirSync(join(profile, 'User'), { recursive: true });
     mkdirSync(extensions);
     cpSync(official, join(extensions, 'openai.chatgpt-' + plugin.version), { recursive: true });
     execFileSync('unzip', ['-q', pkg.name + '-' + pkg.version + '.vsix', '-d', home]);
     renameSync(join(home, 'extension'), install);
-    if (!independent) installBridge(f.executable, plugin.version, join(install, 'dist/bridge.cjs'));
+    if (sharedWorkbench) installBridge(f.executable, plugin.version, join(install, 'dist/bridge.cjs'));
+    // 模拟另一台电脑已经接入，而本机 VS Code 仍通过独立 CLI 打开标准侧栏。
+    if (handoff) setBridgeEnabled(true);
     writeFileSync(join(profile, 'User/settings.json'), JSON.stringify({
       'chatgpt.cliExecutable': independent ? f.executable : launcher, 'chatgpt.openOnStartup': true, 'remoteCodex.executable': f.executable,
       'remoteCodex.checkForUpdates': false, 'workbench.startupEditor': 'none', 'workbench.tips.enabled': false,
@@ -97,16 +101,39 @@ async function main() {
     await sidebar.getByText(/离线执行完成/).first().waitFor();
     const pid = serverPid();
     if (!independent) assert.ok(pid, '官方侧栏必须通过隔离的常驻后台执行');
-    await page.keyboard.press('F1');
-    await page.locator('.quick-input-widget input').first().fill('>Remote Codex: 在编辑器中打开聊天');
-    await page.locator('.quick-input-list .monaco-list-row').filter({ hasText: '在编辑器中打开聊天' }).first().click();
-    const workbench = await frame('#effortTrack');
+    const openWorkbench = async () => {
+      await page.keyboard.press('F1');
+      await page.locator('.quick-input-widget input').first().fill('>Remote Codex: 在编辑器中打开聊天');
+      await page.locator('.quick-input-list .monaco-list-row').filter({ hasText: '在编辑器中打开聊天' }).first().click();
+      return frame('#effortTrack');
+    };
+    const workbench = await openWorkbench();
     const open = async () => {
       await workbench.locator('#history').click();
       assert.equal(await workbench.locator('#quickCurrent').getAttribute('aria-selected'), 'true');
       await workbench.locator('#quickList .recent').filter({ hasText: title }).click();
     };
     await open();
+    if (handoff) {
+      const notice = workbench.locator('#alert').filter({ hasText: '标准 Codex 的独立后台' });
+      await notice.waitFor();
+      await workbench.locator('#retryThread').click();
+      await notice.waitFor();
+      assert.match(await workbench.locator('#connection').innerText(), /只读/);
+      await workbench.locator('#shareThread').filter({ hasText: '接入标准端…' }).click();
+      await page.getByText('启用常驻', { exact: true }).first().click();
+      await page.getByText('重新加载窗口', { exact: true }).first().click();
+      await until(() => sidebar.isDetached(), '重载旧标准窗口');
+      await frame('.ProseMirror[contenteditable=true]');
+      const restored = await openWorkbench();
+      await restored.locator('#connection').filter({ hasText: '共享' }).waitFor();
+      await restored.locator('#timeline .assistant').filter({ hasText: '离线执行完成' }).first().waitFor();
+      assert.ok(await restored.locator('#prompt').isEnabled());
+      assert.ok(await restored.locator('#syncOfficial').isHidden());
+      assert.equal(f.count, 1);
+      console.log('识别独立标准窗口占用，接入已有的共享后台后恢复原对话，未重复发送。');
+      return;
+    }
     if (independent) {
       const preview = async () => {
         await workbench.getByRole('button', { name: '查看折叠效果' }).click();
@@ -151,6 +178,8 @@ async function main() {
     const cases = [[editor, workbench, '允许本次'], [workbench.locator('#prompt'), sidebar, 'Deny'],
       [editor, workbench, '拒绝']];
     for (const [index, [origin, responder, label]] of cases.entries()) {
+      // 回复正文可能先于 turn/completed 到达。此处要启动新一轮，避免把审批测试追加到上一轮。
+      await workbench.locator('#activeChats').waitFor({ state: 'hidden' });
       f.setNext('wait');
       const prior = f.count;
       await origin.fill('审批测试 ' + label);

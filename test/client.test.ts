@@ -36,7 +36,11 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforePassiveHistory));
   const beforeHistorySync = { ...beforePassiveHistory, supportsPassiveHistory: true };
   assert.ok(needsServiceUpgrade(beforeHistorySync));
-  const current = { ...beforeHistorySync, supportsHistorySync: true };
+  const beforeWriterRecovery = { ...beforeHistorySync, supportsHistorySync: true };
+  assert.ok(needsServiceUpgrade(beforeWriterRecovery));
+  const beforeRecordedImages = { ...beforeWriterRecovery, supportsWriterRecovery: true };
+  assert.ok(needsServiceUpgrade(beforeRecordedImages));
+  const current = { ...beforeRecordedImages, supportsRecordedImages: true };
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
   assert.ok(!needsServiceUpgrade({ ...current, supportsChangeText: true }, true));

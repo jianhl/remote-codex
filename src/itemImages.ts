@@ -1,10 +1,11 @@
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { inlineImage, readProjectImage } from './images';
+import { inlineImage, readProjectImage, readRecordedImage } from './images';
+import { createMarkdown } from './markdown';
+import { savedView } from './savedView';
 import type { Entry, Query } from './protocol';
-import type { Rpc, WireItem } from './rpc';
+import { AppServer, type Rpc, type WireItem } from './rpc';
 
-type ImageQuery = Extract<Query, { type: 'entryImage' }>;
+export type ImageQuery = Extract<Query, { type: 'entryImage' }>;
+const parse = createMarkdown();
 type ItemImage =
   | { kind: 'file'; name: string; source: string }
   | { kind: 'inline'; name: string; data: string; mime?: string }
@@ -66,29 +67,57 @@ function itemImages(item: WireItem): ItemImage[] {
 
 export function pictureReferences(item: WireItem): Entry['pictures'] {
   const images = itemImages(item);
-  return images.length ? images.map(image => ({
-    name: image.name, ...(image.kind === 'file' && { source: image.source }),
-  })) : undefined;
+  return images.length ? images.map(({ name }) => ({ name })) : undefined;
+}
+
+/** 旧后台仍有活动任务时，另开只读连接核对同一工程的原条目，不恢复线程或转移写入权。 */
+export async function readLegacyItem(executable: string, cwd: string, query: ImageQuery, roots: readonly string[]) {
+  if (query.markdown) throw new Error('仅允许查看会话内的工具图片和附件');
+  const rpc = new AppServer(executable, cwd, () => {}, () => {});
+  try {
+    await rpc.initialize(8000);
+    const { thread } = await rpc.request<{ thread: { id: string; cwd: string } }>(
+      'thread/read', { threadId: query.threadId, includeTurns: false }, 8000);
+    if (thread.id !== query.threadId || !roots.includes(thread.cwd)) throw new Error('图片不属于该会话的工程');
+    return await readEntryImage(rpc, query, thread.cwd, roots);
+  } finally { rpc.close(); }
 }
 
 /** 根据已校验的会话和条目读取图片。大块 base64 不随任务快照广播。 */
-export async function readEntryImage(rpc: Rpc, query: ImageQuery, cwd: string, roots: readonly string[]) {
+export async function readEntryImage(rpc: Rpc, query: ImageQuery, cwd: string, roots: readonly string[] = [cwd]) {
   const { threadId, turnId, entryId, index } = query;
   const { data } = await rpc.request<{ data: { turnId: string; item: WireItem }[] }>('thread/items/read',
     { threadId, turnId, itemIds: [entryId], deferImages: false });
   const item = data.find(row => row.turnId === turnId && row.item.id === entryId)?.item;
+  if (query.markdown) {
+    if (!item?.text || (item.type !== 'agentMessage' && item.type !== 'plan'))
+      throw new Error('找不到原消息中的图片');
+    const source = parse(item.text).pictures[index]?.source;
+    if (!source || source !== query.markdown.source) throw new Error('图片引用已变化，请重新打开会话');
+    // Markdown 是非可信文本。被动渲染不能触发对工程外文件的读取。
+    return query.markdown.clicked ? readRecordedImage(cwd, source, roots) : readProjectImage(cwd, source, roots);
+  }
   const image = item && itemImages(item)[index];
-  if (!image) throw new Error('找不到图片记录，请刷新会话后重试');
-  if (image.kind === 'file') return readProjectImage(cwd, image.source, roots);
+  if (!item || !image) throw new Error('找不到图片记录，请刷新会话后重试');
+  if (image.kind === 'file') {
+    if (item.type === 'imageView' && item.path) {
+      const saved = await savedView(rpc, threadId, turnId, entryId, item.path).catch(() => undefined);
+      if (saved) return inlineImage(saved);
+    }
+    return readRecordedImage(cwd, image.source, roots);
+  }
   if (image.kind === 'inline') return inlineImage(image.data, image.mime);
   if (image.data) return inlineImage(image.data);
   if (image.source) {
-    // Codex 生成的图片也可能保存到账号存储的 generated_images 目录。
-    const generated = join(resolve(process.env.CODEX_HOME || join(homedir(), '.codex')), 'generated_images');
-    return readProjectImage(cwd, image.source, [...roots, generated]);
+    try { return await readRecordedImage(cwd, image.source, roots); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // 生成目录可以单独清理，执行端可能仍保存着生成结果。
+    }
   }
-  const { result } = await rpc.request<{ result?: string }>('thread/images/read',
+  const { result, url } = await rpc.request<{ result?: string; url?: string }>('thread/images/read',
     { threadId, turnId, itemId: entryId, index: 0 });
-  if (!result) throw new Error('生成图片尚未保存或已不可用');
-  return inlineImage(result);
+  if (result) return inlineImage(result);
+  if (url?.startsWith('data:image/')) return inlineImage(url);
+  throw new Error('生成图片尚未保存或已不可用');
 }

@@ -5,6 +5,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { Client } from '../src/client';
@@ -22,14 +24,16 @@ async function main() {
   const questions = process.argv[3] === 'questions';
   const context = process.argv[3] === 'context';
   const history = process.argv[3] === 'history';
-  const legacy = diff || questions || context || history ? undefined : process.argv[3];
-  const previous = legacy ? process.argv[4] || '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
+  const picture = process.argv[3] === 'picture';
+  const ports = process.argv[3] === 'ports';
+  const legacy = diff || questions || context || history || ports ? undefined : process.argv[3];
+  const previous = legacy ? process.argv[4] || (picture ? '0.1.21' : '0.1.1') : diff && process.argv[4] === 'upgrade' ? '0.1.7'
     : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
   if (previous) assert.match(previous, /^\d+\.\d+\.\d+$/);
   const busy = legacy === 'busy';
   const prior = busy ? 1 : 0;
   const remote = mode === 'remote-wsl';
-  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions || context || history) && !previous);
+  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (picture || (diff || questions || context || history || ports) && !previous));
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const vsix = join(process.cwd(), pkg.name + '-' + pkg.version + '.vsix');
   assert.ok(existsSync(vsix), '请先运行 npm run package');
@@ -45,12 +49,36 @@ async function main() {
   let other: Client | undefined;
   let otherState: State | undefined;
   let otherPaths: ReturnType<typeof projectPaths> | undefined;
+  const origin = createServer((req, res) => res.end('WSL ' + req.url));
+  let testPort: number | undefined;
   try {
     run('unzip', '-q', vsix, '-d', dir);
     const extensions = join(dir, 'extensions');
     const install = join(extensions, pkg.publisher + '.' + pkg.name + '-' + pkg.version);
     mkdirSync(extensions);
     renameSync(join(dir, 'extension'), install);
+    if (ports) {
+      origin.listen(0, '127.0.0.1');
+      await once(origin, 'listening');
+      const address = origin.address();
+      assert.ok(address && typeof address !== 'string');
+      testPort = address.port;
+      // 只替换临时副本最后一步的浏览器启动。Windows 测试进程会按实际返回的地址访问隔离服务。
+      const main = join(install, 'dist/extension.cjs');
+      const code = readFileSync(main, 'utf8');
+      const open = /vscode\d*\.commands\.executeCommand\("vscode.open", href\)/;
+      assert.match(code, open);
+      writeFileSync(main, code.replace(open,
+        'require("node:fs").appendFileSync(require("node:path").join(__dirname, "../../../opened"), href + "\\n")'));
+    }
+    if (remote) {
+      // Remote-WSL 不继承 Windows 端的 machine 设置。仅给临时开发宿主指定测试 CLI，
+      // 避免该用户已启用的共享后台接管测试工程，或把测试消息发给日常账号。
+      const manifest = join(install, 'package.json');
+      const config = JSON.parse(readFileSync(manifest, 'utf8'));
+      config.contributes.configuration.properties['remoteCodex.executable'].default = f.executable;
+      writeFileSync(manifest, JSON.stringify(config));
+    }
     const data = join(dir, 'data', 'User');
     mkdirSync(data, { recursive: true });
     // Windows 项目本身为空，四张图片只放在实际执行端，避免碰巧读到本机文件导致误判。
@@ -60,7 +88,7 @@ async function main() {
     let mapping: object = { ...target, distribution: process.env.WSL_DISTRO_NAME };
     let sshConfig: string | undefined;
     if (mode === 'ssh') {
-      ssh = await sshTransport(f.dir);
+      ssh = await sshTransport(f.dir, testPort);
       // Windows 的 OpenSSH 只能读取 Windows 路径。配置和临时密钥限定在测试目录，
       // 只匹配本次启动的回环服务器，不接触日常用户的 SSH 配置。
       copyFileSync(join(f.dir, 'known_hosts'), join(dir, 'known_hosts'));
@@ -119,12 +147,20 @@ async function main() {
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.supportsHistorySync);
+    if (legacy) assert.ok(!state!.supportsRecordedImages);
+    if (ports) {
+      f.setNext('wait');
+      await client.send({ type: 'send', threadId: null, text: '部署版本' });
+      await f.waitRequest();
+      const address = 'http://127.0.0.1:' + testPort;
+      f.release(false, undefined, '- 管理界面：' + address + '/a%2Fb?q=a%26b#top\n- [页面二](' + address + '/second)');
+      await until(() => !state?.turnId, '内网地址就绪');
+    }
     if (history) {
       const cwd = join(f.dir, 'other-project');
       mkdirSync(cwd);
       const first = join(cwd, '命令与历史折叠示例.png');
-      const second = join(cwd, '查看命令输出示例.png');
+      const second = join(f.dir, '查看命令输出示例.png');
       for (const path of [first, second]) copyFileSync(join(__dirname, 'fixtures/示例.png'), path);
       const images = '\n\n[查看折叠效果](' + first + ') · [查看展开效果](' + second + ')';
       otherPaths = projectPaths(cwd);
@@ -148,6 +184,21 @@ async function main() {
         await until(() => !existsSync(otherPaths!.socket), '回收另一工程的服务');
       }
       f.setNext('wait');
+    }
+    if (picture) {
+      const file = join(f.dir, 'calib.png');
+      copyFileSync(join(__dirname, 'fixtures/示例.png'), file);
+      f.setNext('wait');
+      await client.send({ type: 'send', threadId: null, text: '查看临时目录里的校准图' });
+      await f.waitRequest();
+      f.setNext('wait');
+      f.viewImage(file);
+      await f.waitRequest();
+      const view = await until(() => state?.tasks.at(-1)?.entries.find(e => e.pictures?.[0]?.name === 'calib.png'),
+        '旧后台已收到图片条目');
+      const source = view.pictures![0].source!;
+      await assert.rejects(client.send({ type: 'image', source }), /只显示当前工程内的图片/);
+      if (mode === 'ssh') rmSync(file);
     }
     if (busy) {
       await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
@@ -184,6 +235,16 @@ async function main() {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('桌面窗口退出码 ' + code)));
     });
+    if (picture) {
+      await done;
+      assert.equal(state?.pid, oldPid);
+      assert.ok(state?.turnId);
+      assert.equal(f.count, 2);
+      f.release();
+      await until(() => !state?.turnId, '原任务正常完成');
+      return;
+    }
+    if (ports) return await done;
     if (history) {
       const reply = async () => {
         await until(() => f.count > 2 || child.exitCode !== null, '继续其他工程的会话', 70000);
@@ -280,8 +341,11 @@ async function main() {
       assert.equal(f.lastInput.image, true);
       assert.deepEqual(f.lastModel, { model: 'gpt-6.3-astra', effort: 'max', tier: mode === 'ssh' ? 'priority' : undefined });
       f.setNext('wait');
-      f.viewImage(join(folder, '共享-本地WSL.png'));
+      const outside = join(f.dir, '共享-本地WSL.png');
+      copyFileSync(join(__dirname, 'fixtures/示例.png'), outside);
+      f.viewImage(outside);
       await f.waitRequest();
+      rmSync(outside);
       f.setNext('wait');
       f.release(false, undefined, '### 测试图片\n\n| Windows 本地连接 WSL | Windows 本地连接 SSH |\n|---|---|\n| '
         + links.slice(0, 2).join(' | ') + ' |\n| Remote WSL | Remote SSH |\n| ' + links.slice(2).join(' | ') + ' |');
@@ -294,9 +358,12 @@ async function main() {
       assert.equal(state?.live?.access, 'ask');
       f.release(true);
       const approval = await until(() => state?.approvals[0], '可见的 Windows 工作台收到审批');
-      assert.ok(approval.deadline! - Date.now() > 8500);
+      // WSL 校时可能回拨系统时间。收到审批时把剩余时长换成单调时钟的截止点。
+      const waitMs = approval.deadline! - Date.now();
+      const due = performance.now() + waitMs;
+      assert.ok(waitMs > 8500);
       await until(() => f.count === prior + 5 && !state?.turnId, '默认审批后续请求', 25000);
-      assert.ok(Date.now() >= approval.deadline! - 30);
+      assert.ok(performance.now() >= due - 30);
       assert.equal(f.lastModel.effort, 'high');
       assert.equal(readFileSync(join(f.cwd, 'approved.txt'), 'utf8'), 'remote-codex-approved');
       f.release(false, undefined, '第二条会话独立完成');
@@ -318,6 +385,7 @@ async function main() {
     assert.equal(f.count, prior + 5);
     console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与独立自动模式的 10 秒审批通过');
   } finally {
+    if (origin.listening) { origin.closeAllConnections(); origin.close(); }
     ssh?.close();
     if (!other && otherPaths && existsSync(otherPaths.socket))
       other = await Client.connect(otherPaths, s => { otherState = s; }, () => {}).catch(() => undefined);

@@ -17,7 +17,7 @@ async function freePort() {
 }
 
 /** 独立的非特权 OpenSSH 服务器。仅监听本机，测试密钥与 known_hosts 均在临时目录内。 */
-export async function sshTransport(dir: string) {
+export async function sshTransport(dir: string, testPort?: number) {
   const binary = process.env.RC_SSHD || '/usr/sbin/sshd';
   if (!existsSync(binary)) throw new Error('缺少 sshd，请设置 RC_SSHD 指向 OpenSSH 服务端绝对路径');
   const port = await freePort();
@@ -36,7 +36,7 @@ AuthorizedKeysFile "${dir}/client.pub"
 AllowUsers ${user}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-DisableForwarding yes
+${testPort ? 'AllowTcpForwarding local\nPermitOpen 127.0.0.1:' + testPort : 'DisableForwarding yes'}
 UsePAM no
 `);
   execFileSync(binary, ['-t', '-f', config]);

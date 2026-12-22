@@ -610,6 +610,53 @@ def picker_and_pictures(page, send, measure, widths):
     expect(page.locator('#alert')).to_be_hidden()
     print('历史页图片、嵌套预览、外链拦截、代码块和缺失文件提示通过。')
 
+    address = 'http://192.168.10.180:18853/'
+    deployment = {**task, 'entries': [
+        {'kind': 'user', 'id': 'entry-user', 'text': '测试 192.168.10.180:18853'},
+        {'kind': 'assistant', 'id': 'entry-url', 'text':
+         '一、部署版本\n- 管理界面：' + address + '\n- [控制台](' + address + 'app?x=1&y=2#home)'}]}
+    send({**SNAPSHOT, 'state': {**state, 'tasks': [deployment]}})
+    links = page.locator('#timeline .address-link')
+    expect(links).to_have_count(3)
+    forwards = page.locator('#timeline .address-forward')
+    expect(forwards).to_have_count(3)
+    assert forwards.evaluate_all("buttons=>buttons.every(b=>b.previousElementSibling.matches('.address-link') && b.textContent==='通过端口转发打开')")
+    for width in widths:
+        measure(width, 800, ',#timeline .user .content,#timeline .markdown,#timeline .address-forward')
+    measure(840, 915)
+    assert not page.evaluate('packets.some(p => p.type === "openAddress")')
+    links.first.click()
+    assert page.evaluate('packets.at(-1).entryId') == 'entry-user'
+    links.nth(1).press('Enter')
+    assert page.evaluate('packets.at(-1)') == {'type': 'openAddress', 'address': address, 'index': 0,
+        'entryId': 'entry-url', 'turnId': task['id'], 'threadId': state['threadId'], 'preview': False}
+    links.last.click()
+    assert page.evaluate('packets.at(-1).address') == address + 'app?x=1&y=2#home'
+    forwards.nth(1).click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'openAddress', 'address': address, 'index': 0,
+        'entryId': 'entry-url', 'turnId': task['id'], 'threadId': state['threadId'], 'preview': False, 'forward': True}
+    forwards.last.press('Enter')
+    assert page.evaluate('packets.at(-1).forward && packets.at(-1).address') == address + 'app?x=1&y=2#home'
+
+    def show_links(text):
+        entry = {'kind': 'assistant', 'id': 'entry-ports', 'text': text}
+        send({**SNAPSHOT, 'state': {**state, 'tasks': [{**task, 'entries': [entry]}]}})
+
+    show_links('已部署测试版本。\n\n管理页面：' + address + '  \n镜像版本：demo-1.2.3')
+    expect(forwards).to_have_count(1)
+    if os.getenv('RC_UI_SHOTS'):
+        for width in [320, 680]:
+            measure(width, 800)
+            page.locator('#timeline .assistant').screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], 'ip-' + str(width) + '.png'))
+        measure(840, 915)
+    show_links('[域名](https://example.com) [192.168.1.1](https://example.org) localhost:8080 '
+               '[服务](https://203.0.113.2:8443) `http://[::1]:9090`\n\n~~~\nhttp://127.0.0.1:9000/\n~~~')
+    expect(links).to_have_count(3)
+    expect(forwards).to_have_count(2)
+    expect(forwards.first).to_have_attribute('title', '通过端口转发打开 · https://203.0.113.2:8443/')
+    expect(forwards.last).to_have_attribute('title', '通过端口转发打开 · http://[::1]:9090/')
+    print('IP 链接保留打开菜单，旁边的按钮可以点击或按 Enter 直接请求转发，不影响域名和代码块。')
+
     linked = {**task, 'entries': [{'kind': 'assistant', 'id': 'entry-img', 'text':
               '[查看折叠效果](/demo/remote-codex/.tmp/命令与历史折叠示例.png) · [查看展开效果](<截图/展开 效果.png>)'}]}
     send({**SNAPSHOT, 'state': {**state, 'tasks': [linked]}})
@@ -636,7 +683,14 @@ def picker_and_pictures(page, send, measure, widths):
     send({'type': 'page', 'cwd': FOLDER, 'next': None, 'rows': [
         {'title': '文字链接', 'updated': 1700000000000, 'id': 'preview-link'}]})
     page.locator('#sessions button').click()
-    send({'type': 'preview', 'cwd': FOLDER, 'threadId': 'preview-link', 'tasks': [linked], 'next': None})
+    preview_link = {**linked, 'entries': [*linked['entries'], deployment['entries'][1]]}
+    send({'type': 'preview', 'cwd': FOLDER, 'threadId': 'preview-link', 'tasks': [preview_link], 'next': None})
+    page.locator('#preview .address-link').first.click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'openAddress', 'address': address, 'index': 0,
+        'entryId': 'entry-url', 'turnId': task['id'], 'threadId': 'preview-link', 'preview': True}
+    page.locator('#preview .address-forward').first.click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'openAddress', 'address': address, 'index': 0,
+        'entryId': 'entry-url', 'turnId': task['id'], 'threadId': 'preview-link', 'preview': True, 'forward': True}
     page.locator('#preview .picture-link').last.click()
     picture(13, True)
     expect(page.locator('#pictureViewer')).to_be_visible()
@@ -697,6 +751,27 @@ def picker_and_pictures(page, send, measure, widths):
     expect(retry).to_be_hidden()
     expect(page.locator('#prompt')).to_be_enabled()
     expect(page.locator('#prompt')).to_have_value('另一端占用时保留的跟进内容')
+    # 工作台已经共用后台。旧的标准窗口释放会话后，只有服务状态更新，没有按钮回执。
+    sharing = {**SNAPSHOT, 'remote': 'ssh-remote', 'shared': True}
+    send({**sharing, 'state': {**stored, 'shared': True}})
+    expect(page.locator('#connection')).to_have_text('SSH · 只读')
+    expect(retry).to_have_text('重试接续')
+    expect(page.locator('#shareThread')).to_be_hidden()
+    send({**sharing, 'state': {**stored, 'shared': True}, 'canEnableOfficial': True})
+    expect(page.locator('#shareThread')).to_have_text('接入标准端…')
+    expect(page.locator('#shareThread')).to_be_visible()
+    sent = page.evaluate('packets.filter(p => p.type === "send").length')
+    send({**sharing, 'state': {**snapshot, 'shared': True, 'historySnapshot': False}, 'canEnableOfficial': True})
+    expect(page.locator('#connection')).to_have_text('SSH · 共享')
+    expect(page.locator('#alert')).to_be_hidden()
+    expect(page.locator('#prompt')).to_have_value('另一端占用时保留的跟进内容')
+    expect(page.locator('#send')).to_be_enabled()
+    assert page.evaluate('packets.filter(p => p.type === "send").length') == sent
+    expect(page.locator('#syncOfficial')).to_have_text('接入标准端…')
+    page.locator('#syncOfficial').click()
+    assert page.evaluate("packets.at(-1)") == "enableOfficial"
+    send({**sharing, 'state': {**snapshot, 'shared': True, 'historySnapshot': False}})
+    expect(page.locator('#syncOfficial')).to_be_hidden()
     page.locator('#prompt').fill('')
     print('其他后台写入时可查看只读历史，重新接续后恢复输入。')
 
@@ -716,6 +791,21 @@ def picker_and_pictures(page, send, measure, widths):
     assert Path(downloaded.value.path()).read_bytes() == base64.b64decode(data)
     page.locator('#closePicture').click()
     print('运行中的工具图片可放大并下载原始文件。')
+
+    count = page.evaluate(requests + '.length')
+    outside = {**task, 'entries': [{'kind': 'assistant', 'id': 'entry-img', 'text': '![测试图片](../frames.png)'}]}
+    send({**SNAPSHOT, 'state': {**state, 'tasks': [outside], 'supportsRecordedImages': True}})
+    req = wait_request(count + 1)
+    assert not req.get('clicked')
+    send({'type': 'picture', 'requestId': req['requestId'], 'error': '工程外图片，点击查看', 'outside': True})
+    prompt = page.locator('#timeline .picture-status')
+    expect(prompt).to_contain_text('工程外图片，点击查看')
+    prompt.click()
+    assert wait_request(count + 2)['clicked']
+    picture(count + 2)
+    expect(page.locator('#pictureViewer')).to_be_visible()
+    page.locator('#closePicture').click()
+    print('回复里的工程外图片在点击后才读取并打开。')
 
 
 def execution_history(page, send, measure, widths):

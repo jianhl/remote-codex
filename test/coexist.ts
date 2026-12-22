@@ -1,9 +1,10 @@
 /** 同一存储、两个独立 App Server。另一端必须能在工作台仍显示该线程时重新取得写入权。 */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Client } from '../src/client';
 import { projectPaths } from '../src/paths';
+import { itemPictureQuery } from '../src/pictureSource';
 import type { State } from '../src/protocol';
 import { AppServer } from '../src/rpc';
 import { workspaceId } from '../src/workspace';
@@ -86,6 +87,19 @@ async function coexist() {
       const preview = await agent!.send({ type: 'preview', threadId });
       assert.ok(preview?.type === 'preview' && preview.tasks.at(-1)?.status === 'inProgress');
       await assert.rejects(agent!.send({ type: 'interrupt', threadId, turnId }), /已结束或已切换/);
+      const file = join(f.dir, 'frames.png');
+      const original = join(__dirname, 'fixtures/示例.png');
+      copyFileSync(original, file);
+      f.setNext('wait');
+      f.viewImage(file);
+      await f.waitRequest();
+      const entry = await until(() => state.tasks.at(-1)?.entries.find(e => e.pictures?.[0]?.name === 'frames.png'),
+        '标准端仍在运行，工作台跟进工程外的工具图片', 8000);
+      rmSync(file);
+      const image = await agent!.send(itemPictureQuery(state, undefined, { threadId, turnId, entryId: entry.id, index: 0 }));
+      assert.ok(image?.type === 'image' && image.base64 === readFileSync(original, 'base64'));
+      assert.equal(state.historySnapshot, true);
+      console.log('标准端执行期间删除工程外临时文件，工作台从只读历史取回同一张图片。');
     });
     await until(() => state.tasks.at(-1)?.entries.at(-1)?.text === second, '工作台自动收到另一端的最终回复', 8000);
     assert.equal(state.tasks.at(-1)?.status, 'completed');
@@ -93,7 +107,7 @@ async function coexist() {
     const follow = { type: 'send', threadId, text: '在原会话接续' } as const;
     await assert.rejects(agent.send(follow), /只读历史/);
     assert.ok(state.writerConflict);
-    assert.equal(f.count, 2);
+    assert.equal(f.count, 3);
     f.setNext('wait');
     const { turn } = await standard!.request<{ turn: { id: string } }>('turn/start',
       { threadId, input: [{ type: 'text', text: '这次手动停止' }] });
@@ -104,12 +118,15 @@ async function coexist() {
     await until(() => state.tasks.at(-1)?.status === 'interrupted', '标准端主动停止', 8000);
     assert.ok(state.tasks.at(-1)?.completedAt);
     await closeStandard();
-    await agent.send({ type: 'switch', threadId });
+    await until(() => !state.writerConflict, '写入进程释放后自动恢复输入', 8000);
+    assert.equal(state.historySnapshot, true);
+    assert.equal(state.threadId, threadId);
+    assert.equal(f.count, 4);
     await agent.send(follow);
     await until(() => !state.turnId && state.tasks.length === 4, '在工作台继续原会话');
     assert.equal(state.threadId, threadId);
     assert.equal(state.historySnapshot, undefined);
-    assert.equal(f.count, 4);
+    assert.equal(f.count, 5);
     assert.deepEqual(JSON.parse(readFileSync(paths.index, 'utf8')).history, []);
     console.log('主动停止后显示已中断，占用时没有重复发送，释放后可继续同一线程。');
   } finally {

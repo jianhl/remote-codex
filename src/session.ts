@@ -12,7 +12,7 @@ import { message, version, type Action, type Answer, type Entry, type Id, type P
   type Presence, type Settings, type State, type Task } from './protocol';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, submittedAt, threadSummary } from './history';
-import { activeWriter, historyFile, historyStamp, resolveLastTurn } from './historySync';
+import { historyFile, historyStamp, resolveLastTurn, writerNotice, writerPid } from './historySync';
 import { idleSeconds } from './idle';
 import { readUsage, type Usage } from './usage';
 import { normalizedTier, readModels, validateSelection } from './models';
@@ -36,14 +36,23 @@ interface ObservedHistory {
   stamp?: string;
   checked: number;
   checking?: boolean;
+  conflict?: { pid?: number; notice: string; nextCheck: number };
+}
+
+type Enqueue = (run: () => Promise<void>) => Promise<void>;
+
+const writerCheckMs = 2400;
+const fallbackRetryMs = 12000;
+
+async function followWriter(pid: number | undefined, shared: boolean) {
+  const notice = await writerNotice(pid, shared);
+  return { pid, notice, nextCheck: Date.now() + (pid === undefined ? fallbackRetryMs : writerCheckMs) };
 }
 
 function hasActiveWriter(error: unknown, threadId: string) {
   const conflict = /\bthread (\S+) already has (?:an active|a live local) writer\b/i.exec(message(error));
   return conflict?.[1] === threadId;
 }
-
-const occupiedThread = '另一个 Codex 后台正在使用此会话，当前显示只读历史。对方释放后可重试。';
 
 function clipped(text: string, max = 48000) {
   return text.length > max ? '…（前文已折叠）\n' + text.slice(-max) : text;
@@ -188,6 +197,8 @@ export class Session {
       supportsAllChats: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
+      supportsWriterRecovery: true,
+      supportsRecordedImages: true,
       access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
   }
 
@@ -402,8 +413,11 @@ export class Session {
       return readProjectImage(base, query.source, roots);
     }
     if (query.type === 'entryImage') {
-      const thread = this.threads.get(query.threadId) ?? await this.checkProject(query.threadId, this.project, scope);
-      return readEntryImage(this.rpc, query, thread.cwd, scope?.roots ?? [thread.cwd]);
+      // 全部工程的预览沿用已发现并经 thread/read 核验的原工程，不能取当前目录下的同名文件。
+      const project = this.discovered.get(query.threadId) ?? this.project;
+      const thread = this.threads.get(query.threadId) ?? await this.checkProject(query.threadId, project, scope);
+      const workspace = project === this.project ? scope : this.projects.get(project)?.workspace;
+      return readEntryImage(this.rpc, query, thread.cwd, workspace?.roots ?? [thread.cwd]);
     }
     if (query.type === 'turnHistory' || query.type === 'entryHistory') {
       // 恢复失败时也保留了原线程 ID，只有校验过归属的已加载会话可继续翻页。
@@ -528,8 +542,8 @@ export class Session {
     return { turns, goal: goal?.goal ?? undefined };
   }
 
-  // 只跟踪屏幕上正在看的历史。同一线程的多个视图共用一次检查，不占用提交、审批队列。
-  pollHistory() {
+  // 只跟踪可见的历史。同一线程的多个视图共用一次检查，仅重新订阅时进入工程队列。
+  pollHistory(enqueue: Enqueue = run => run()) {
     const checks: Promise<void>[] = [];
     for (const [client, presence] of this.presences) {
       const s = this.views.get(client);
@@ -537,14 +551,32 @@ export class Session {
       const watch = this.observed.get(s);
       if (!watch || watch.checking) continue;
       watch.checking = true;
-      checks.push(this.syncHistory(s, s.threadId, client, watch).catch(() => {
+      checks.push(this.syncHistory(s, s.threadId, client, watch, enqueue).catch(() => {
         // 轮次落盘和归档时可能暂时无法读取。保留上一份快照，下一次检查再试。
       }).finally(() => { watch.checking = false; }));
     }
     return Promise.all(checks);
   }
 
-  private async syncHistory(s: State, id: string, client: object, watch: ObservedHistory) {
+  private async syncHistory(s: State, id: string, client: object, watch: ObservedHistory, enqueue: Enqueue) {
+    const scope = this.scope(client);
+    const current = () => this.observed.get(s) === watch && this.views.get(client) === s &&
+      this.presences.get(client)?.visible === true && this.scope(client) === scope && this.submitting !== s;
+    // 关闭旧窗口只会释放写入锁，对话文件可能完全不变。另一端也可能先一步接入了共享后台。
+    const conflict = watch.conflict;
+    if (conflict && Date.now() >= conflict.nextCheck) {
+      const owner = await writerPid(this.rpc.codexHome, id);
+      conflict.nextCheck = Date.now() + (owner === undefined ? fallbackRetryMs : writerCheckMs);
+      // 无法查看进程时，只有已选共用后台的用户才定期通过 App Server 核对。
+      const retry = owner === undefined ? this.shared : owner === 0 || owner !== conflict.pid;
+      if (retry) {
+        return enqueue(async () => {
+          if (!current() || !s.writerConflict) return;
+          await this.openThread(id, s, scope);
+          this.changed();
+        });
+      }
+    }
     const stamp = await historyStamp(watch.file);
     if (stamp === watch.stamp) {
       // 没有本地文件时退回定期查询。文件未变时只复查写入进程是否异常退出。
@@ -552,19 +584,16 @@ export class Session {
       watch.checked = Date.now();
       if (stamp) {
         const last = s.tasks.at(-1);
-        if (last?.status !== 'inProgress' || await activeWriter(this.rpc.codexHome, id, last.startedAt)) return;
+        if (last?.status !== 'inProgress' || await writerPid(this.rpc.codexHome, id, last.startedAt)) return;
       }
     }
-    const scope = this.scope(client);
-    const current = () => this.observed.get(s) === watch && this.views.get(client) === s &&
-      this.presences.get(client)?.visible === true && this.scope(client) === scope && this.submitting !== s;
     if (!current()) return;
     const thread = await this.checkProject(id, this.project, scope);
     if (thread.cwd !== s.cwd || !current()) return;
-    await this.readSnapshot(s, thread, s.writerConflict, current);
+    await this.readSnapshot(s, thread, conflict, current);
   }
 
-  private async readSnapshot(s: State, thread: ThreadResult['thread'], conflict = false, current?: () => boolean) {
+  private async readSnapshot(s: State, thread: ThreadResult['thread'], conflict?: ObservedHistory['conflict'], current?: () => boolean) {
     // 在请求之前取文件版本。查询期间写入的新内容留给下一次同步。
     const file = historyFile(this.rpc.codexHome, thread);
     const stamp = await historyStamp(file);
@@ -573,13 +602,13 @@ export class Session {
     await resolveLastTurn(this.rpc.codexHome, thread, tasks.at(-1));
     // 显式切换、手动刷新或取得写入权后，迟到的后台读取不能覆盖新状态。
     if (current && !current()) return;
-    this.observed.set(s, { file, stamp, checked: Date.now() });
+    this.observed.set(s, { file, stamp, conflict, checked: Date.now() });
     // thread/read 可提供上次的模型，但不能据此推断权限或接管另一进程的在途轮次。
     const next: State = {
       ...s, cwd: thread.cwd, threadId: thread.id, tasks, goal,
       historyCursor: turns.nextCursor ?? null, earlierTurns: !!turns.nextCursor,
       model: thread.model ?? '', effort: thread.reasoningEffort ?? undefined, historySnapshot: true,
-      writerConflict: conflict || undefined, notice: conflict ? occupiedThread : '',
+      writerConflict: conflict ? true : undefined, notice: conflict?.notice ?? '',
     };
     this.trimRecent(next);
     if (current && isDeepStrictEqual(s, next)) return;
@@ -596,7 +625,10 @@ export class Session {
     const thread = await this.checkProject(id, this.project, scope);
     if (s.threadId && s.cwd !== thread.cwd) throw new Error('会话执行目录已改变，请重新打开。');
     // thread/resume 会取得独占写入权。共享后台需要附着到进行中的轮次，独立后台只在写入时恢复。
-    if (!this.shared && !writing) return this.readSnapshot(s, thread);
+    if (!this.shared && !writing) {
+      const pid = s.writerConflict && await writerPid(this.rpc.codexHome, id);
+      return this.readSnapshot(s, thread, pid ? await followWriter(pid, false) : undefined);
+    }
     this.loading = { id, events: [] };
     try {
       const result = await this.rpc.request<ThreadResult>('thread/resume',
@@ -607,8 +639,9 @@ export class Session {
         return undefined;
       });
       if (!result) {
-        await this.readSnapshot(s, thread, true);
-        if (writing) throw new Error(occupiedThread);
+        const pid = await writerPid(this.rpc.codexHome, id);
+        await this.readSnapshot(s, thread, await followWriter(pid, this.shared));
+        if (writing) throw new Error(s.notice);
         return;
       }
       if (result.thread.id !== id) throw new Error('返回的会话 ID 不匹配');
@@ -635,7 +668,7 @@ export class Session {
       return;
     }
     if (s.writerConflict && action.type !== 'switch' && action.type !== 'stop')
-      throw new Error(occupiedThread);
+      throw new Error(s.notice);
     // 这些写操作经过工程队列串行执行。等待 CLI 应答时最后一个窗口可能恰好断开。
     if (['send', 'reply', 'goal', 'settings'].includes(action.type)) {
       this.submitting = s;

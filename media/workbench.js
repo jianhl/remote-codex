@@ -173,7 +173,8 @@ function controls(changedProject = false) {
   $('retryThread').disabled = blocked || switching;
   $('shareThread').hidden = !writerConflict || $('enableOfficial').hidden;
   $('shareThread').disabled = blocked;
-  $('syncOfficial').hidden = !state?.historySnapshot || writerConflict || $('enableOfficial').hidden;
+  $('syncOfficial').hidden = !(state?.historySnapshot || state?.shared) || writerConflict || $('enableOfficial').hidden;
+  $('syncOfficial').textContent = $('shareThread').textContent = state?.shared ? '接入标准端…' : '共用后台…';
   $('syncOfficial').disabled = blocked;
   permissions.update(state, changedProject, sending || writerConflict || following);
   const live = state?.live;
@@ -253,11 +254,34 @@ $('toggle').onclick = () => { aside.hidden = !aside.hidden; };
 // 新服务支持将当前轮留在后台。旧服务依然允许在运行中只读浏览。
 $('back').onclick = () => state?.turnId && !state.running ? openLibrary() : $('new').click();
 
-function markdown(text, context) {
-  const el = element('div', undefined, 'markdown');
+function messageBody(text, context, plain) {
+  const el = element('div', undefined, plain ? 'content' : 'markdown');
   // 唯一允许写入 HTML 的位置。原始 HTML 已被 markdown-it 禁用，代码内容经过转义。
-  const result = md(text);
+  const result = md(text, plain);
   el.innerHTML = result.html;
+  for (const link of el.querySelectorAll('button.address-link')) {
+    const index = Number(link.dataset.index);
+    const address = result.addresses[index];
+    const request = { type: 'openAddress', ...context, index, address };
+    if (!link.textContent.trim()) link.textContent = address;
+    link.title = '选择打开方式 · ' + address;
+    link.setAttribute('aria-haspopup', 'listbox');
+    link.onclick = event => {
+      event.stopPropagation();
+      send(request);
+    };
+    // 识别的是原始链接的目标，Markdown 里显示的文字可能只是「管理页面」。
+    if (new URL(address).hostname === 'localhost') continue;
+    const forward = button('通过端口转发打开', event => {
+      event.stopPropagation();
+      send({ ...request, forward: true });
+    }, 'address-forward');
+    forward.type = 'button';
+    forward.title = '通过端口转发打开 · ' + address;
+    forward.prepend(icon('openFile'));
+    link.after(forward);
+  }
+  if (plain) return el;
   if (result.pictures.length) pictures.mount(el, result.pictures, context);
   for (const block of el.querySelectorAll('pre')) {
     const code = block.querySelector('code');
@@ -483,8 +507,7 @@ function displayEntry(e, task, previewContext, expanded) {
   if (user && task) actions.append(tool('edit', '编辑后重新发送', () => {
     input.value = e.text; input.oninput(); input.focus();
   }));
-  box.append(user ? element('div', e.text, 'content')
-    : markdown(e.text || '…', { ...context, entryId: e.id }));
+  box.append(messageBody(e.text || (user ? '' : '…'), { ...context, entryId: e.id }, user));
   if (gallery) box.append(gallery);
   box.append(actions);
   return box;
@@ -842,7 +865,7 @@ window.addEventListener('message', ({ data }) => {
     if (!library.open) $('scope').textContent = $('scope').title = data.projectName || folder;
     const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows', macos: 'macOS',
       'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
-    const mode = data.shared ? '共享' : followingTurn() ? '同步中' : '常驻';
+    const mode = state?.writerConflict ? '只读' : data.shared ? '共享' : followingTurn() ? '同步中' : '常驻';
     $('connection').textContent = remote + ' · ' + (state?.ready ? mode : failure ? '已断开' : '连接中');
     $('connectionMenu').title = state?.ready ? '查看用量 · ' + (data.targetHost || remote) + ' · ' + state.cwd : '查看用量';
     $('connection').title = [remote, data.targetHost, state?.cwd, state?.connections && state.connections + ' 个连接'].filter(Boolean).join(' · ');

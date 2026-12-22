@@ -60,7 +60,7 @@ export function setupPictures(send, nearLatest) {
       item.url = undefined;
     }
   }
-  function placeholder(item, reason) {
+  function placeholder(item, reason, outside = false) {
     const button = item.button;
     unload(item);
     if (item.link) {
@@ -72,9 +72,10 @@ export function setupPictures(send, nearLatest) {
     }
     button.className = 'picture-status';
     button.textContent = item.alt + ' · ' + (reason || '加载中…');
-    button.title = reason ? reason + '，点击重试' : item.alt;
+    button.title = outside ? reason : reason ? reason + '，点击重试' : item.alt;
     button.disabled = !reason;
     button.onclick = reason ? () => {
+      if (outside) opening = item;
       placeholder(item);
       item.queued = true;
       pump();
@@ -89,7 +90,7 @@ export function setupPictures(send, nearLatest) {
       item.queued = false;
       pending = item;
       item.requestId = ++sequence;
-      send({ type: 'picture', requestId: sequence, ...item.request });
+      send({ type: 'picture', requestId: sequence, ...item.request, ...(opening === item && { clicked: true }) });
       return;
     }
   }
@@ -158,7 +159,10 @@ export function setupPictures(send, nearLatest) {
     const item = pending;
     pending = undefined;
     if (item.button.isConnected) {
-      if (!data.bytes || data.error) placeholder(item, data.error || '无法读取');
+      if (!data.bytes || data.error) {
+        if (opening === item) opening = undefined;
+        placeholder(item, data.error || '无法读取', data.outside);
+      }
       else {
         // 释放远离视区的旧资源。用户滚回去时观察器可再次读取。
         for (const previous of records.values()) {
@@ -193,6 +197,7 @@ export function setupPictures(send, nearLatest) {
             event.stopPropagation();
             view(item);
           };
+          if (opening === item && item.button.isConnected) view(item);
           if (follow) $('scroll').scrollTop = $('scroll').scrollHeight;
         }).catch(() => { if (item.url === url) placeholder(item, '图片解码失败'); });
       }

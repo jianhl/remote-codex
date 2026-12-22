@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { projectPaths } from '../src/paths';
+import { itemPictureQuery } from '../src/pictureSource';
 import { validAction, validQuery, type Id } from '../src/protocol';
 import type { Rpc } from '../src/rpc';
 import { Session } from '../src/session';
@@ -195,6 +196,47 @@ test('只同步可见历史，多个面板共用一次读取，接手续写后�
   deepEqual(changed, ['t1']);
 });
 
+test('共享后台无法核实锁时只重试可见的会话，排队期间切换不会抢回焦点或重复提交', async t => {
+  const { dir, index, rpc, start, complete, calls } = setup(t);
+  await start();
+  complete();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let attempts = 0, locked = true;
+  const session = new Session({ ...rpc,
+    async request<T>(method: string, params: object) {
+      if (method === 'thread/resume') {
+        attempts++;
+        if (locked) throw new Error('thread t1 already has an active writer');
+      }
+      return rpc.request<T>(method, params);
+    },
+  }, dir, index, undefined, true);
+  await session.restore();
+  const a = {}, b = {};
+  const presence = { type: 'presence', visible: true, decision: 'decline', timeoutSeconds: 10 } as const;
+  for (const c of [a, b]) session.attach(c);
+  equal(session.snapshot(a).writerConflict, true);
+  t.mock.timers.tick(15000);
+  await session.pollHistory();
+  equal(attempts, 1);
+  for (const c of [a, b]) session.presence(c, presence);
+  locked = false;
+  await session.pollHistory(async run => {
+    await session.act({ type: 'switch', threadId: null }, a);
+    await run();
+  });
+  equal(attempts, 1);
+  equal(session.snapshot(b).writerConflict, true);
+  t.mock.timers.tick(15000);
+  await Promise.all([session.pollHistory(), session.pollHistory()]);
+  equal(attempts, 2);
+  equal(session.snapshot(a).threadId, null);
+  equal(session.snapshot(b).threadId, 't1');
+  equal(session.snapshot(b).historySnapshot, undefined);
+  equal(session.snapshot(b).writerConflict, undefined);
+  equal(calls.filter(([method]) => method === 'turn/start').length, 1);
+});
+
 test('其他 Codex 持有会话时只读打开，写入锁释放后重试接续原线程', async t => {
   const { dir, index, rpc, start, complete } = setup(t);
   await start();
@@ -373,13 +415,20 @@ test('全局目录允许跨工程预览，不能在本工程加载另一目录�
   await start();
   complete();
   const other = dir + '-other';
+  mkdirSync(other);
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const bytes = readFileSync(join(__dirname, 'fixtures/示例.png'));
+  writeFileSync(join(other, 'frames.png'), bytes);
+  writeFileSync(join(dir, 'frames.png'), '当前工程同名文件');
+  const item = { type: 'imageView', id: 'view', path: 'frames.png' };
   const row = { id: 'cross', cwd: other, preview: '兄弟工程', updatedAt: 5,
     source: 'vscode', status: { type: 'notLoaded' } };
   rpc.request = async <T>(method: string) => {
     if (method === 'project/list') throw new Error('旧版本不支持此方法');
     if (method === 'thread/list') return { data: [row], nextCursor: null } as T;
     if (method === 'thread/read') return { thread: row } as T;
-    if (method === 'thread/turns/list') return { data: [] } as T;
+    if (method === 'thread/turns/list') return { data: [{ id: 'v', status: 'completed', items: [item] }] } as T;
+    if (method === 'thread/items/read') return { data: [{ turnId: 'v', item }] } as T;
     throw new Error('不允许调用 ' + method);
   };
   await rejects(session.query({ type: 'browse', project: other, cursor: null }), /全部工程/);
@@ -389,6 +438,9 @@ test('全局目录允许跨工程预览，不能在本工程加载另一目录�
   await session.query({ type: 'browse', project: other, cursor: null });
   const preview = await session.query({ type: 'preview', threadId: row.id, project: other });
   ok(preview.type === 'preview' && preview.cwd === other);
+  const query = itemPictureQuery(s, preview, { threadId: row.id, turnId: 'v', entryId: item.id, index: 0, preview: true });
+  const answer = await session.query(query);
+  ok(answer.type === 'image' && answer.base64 === bytes.toString('base64'));
   await rejects(session.act({ type: 'switch', threadId: row.id }), /本项目/);
   equal(s.threadId, 't1');
 });

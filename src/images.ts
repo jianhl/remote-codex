@@ -1,12 +1,13 @@
 import { constants } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Answer } from './protocol';
 
 export type ImageReply = Extract<Answer, { type: 'image' }>;
 const maximum = 8 * 1024 * 1024;
-const denied = '只显示当前工程内的图片';
+export const outsideProjectImage = '图片不在当前工程内';
+const denied = '图片路径无效或文件不可读取';
 
 function inside(root: string, file: string) {
   const name = relative(root, file);
@@ -55,10 +56,23 @@ export async function readProjectImage(cwd: string, source: string, roots?: read
   const base = roots ? cwd : await realpath(cwd);
   const path = localPath(base, source);
   const root = (roots ?? [base]).find(root => inside(root, path));
-  if (!root) throw new Error(denied);
+  if (!root) throw new Error(outsideProjectImage);
+  return readRaster(path, file => !!inside(root, file));
+}
+
+/** 仅用于执行端已从会话条目核实的图片。授权精确到文件，不扩大工程的可读目录。 */
+export async function readRecordedImage(cwd: string, source: string, roots: readonly string[]): Promise<ImageReply> {
+  const path = localPath(cwd, source);
+  const root = roots.find(root => inside(root, path));
+  if (root) return readRaster(path, file => !!inside(root, file));
+  const expected = join(await realpath(dirname(path)), basename(path));
+  return readRaster(path, file => file === expected);
+}
+
+async function readRaster(path: string, allowed: (file: string) => boolean): Promise<ImageReply> {
   if (!/^\.(?:png|jpe?g|gif|webp)$/i.test(extname(path))) throw new Error('图片格式不支持');
   const file = await realpath(path);
-  if (!inside(root, file)) throw new Error(denied);
+  if (!allowed(file)) throw new Error('图片路径指向未授权的文件');
   // 打开前排除目录、设备和管道。打开后再次验证文件身份，防止检查与读取之间换成其他文件。
   const info = await stat(file);
   if (!info.isFile()) throw new Error(denied);
@@ -66,7 +80,7 @@ export async function readProjectImage(cwd: string, source: string, roots?: read
   try {
     const opened = await handle.stat();
     if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) throw new Error(denied);
-    if (process.platform === 'linux' && !inside(root, await realpath('/proc/self/fd/' + handle.fd))) throw new Error(denied);
+    if (process.platform === 'linux' && !allowed(await realpath('/proc/self/fd/' + handle.fd))) throw new Error(denied);
     if (opened.size > maximum) throw new Error('图片超过 8 MiB');
     // 按已检查的大小分配，读取期间即使文件还在增长，也不会突破上限。
     const bytes = Buffer.alloc(opened.size);
