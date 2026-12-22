@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { projectPaths } from '../src/paths';
-import { validAction, type Id } from '../src/protocol';
+import { validAction, validQuery, type Id } from '../src/protocol';
 import type { Rpc } from '../src/rpc';
 import { Session } from '../src/session';
 
@@ -133,7 +133,8 @@ test('冷启动只恢复本项目原线程，恢复失败后不能静默创建�
   const next = new Session(rpc, dir, index);
   await next.restore();
   equal(next.state.threadId, 't1');
-  deepEqual(calls.slice(2).map(c => c[0]), ['thread/read', 'thread/resume', 'thread/turns/list', 'thread/goal/get']);
+  equal(next.state.historySnapshot, true);
+  deepEqual(calls.slice(2).map(c => c[0]), ['thread/read', 'thread/turns/list', 'thread/goal/get']);
   rpc.request = async () => { throw new Error('provider mismatch'); };
   const failed = new Session(rpc, dir, index);
   await failed.restore();
@@ -163,35 +164,42 @@ test('其他 Codex 持有会话时只读打开，写入锁释放后重试接续�
   await restored.restore();
   const client = {};
   restored.attach(client);
+  const send = { type: 'send', threadId: 't1', text: '继续' } as const;
+  equal(restored.snapshot(client).writerConflict, undefined);
+  deepEqual(attempted, ['thread/read', 'thread/turns/list', 'thread/goal/get']);
+  await rejects(restored.act(send, client), /只读历史/);
   const readOnly = restored.snapshot(client);
   equal(readOnly.threadId, 't1');
   equal(readOnly.writerConflict, true);
   equal(readOnly.turnId, null);
   equal(readOnly.tasks[0].entries[0].text, '已保存的答复');
   deepEqual(readOnly.running, []);
-  deepEqual(attempted, ['thread/read', 'thread/resume', 'thread/turns/list']);
-  await rejects(restored.act({ type: 'send', threadId: 't1', text: '继续' }, client), /只读历史/);
+  deepEqual(attempted.slice(3), ['thread/read', 'thread/resume', 'thread/turns/list', 'thread/goal/get']);
+  await rejects(restored.act(send, client), /只读历史/);
   await rejects(restored.act({ type: 'settings', threadId: 't1', turnId: null, access: 'full' }, client), /只读历史/);
-  equal(attempted.length, 3);
+  equal(attempted.length, 7);
 
   // 常见的另一种错误格式也不应导致空白会话。显式切换回来重新读历史。
   await restored.act({ type: 'switch', threadId: null }, client);
   error = 'error resuming thread: invalid thread-store request: thread t1 already has a live local writer';
   await restored.act({ type: 'switch', threadId: 't1' }, client);
+  equal(restored.snapshot(client).writerConflict, undefined);
+  await rejects(restored.act(send, client), /只读历史/);
   equal(restored.snapshot(client).writerConflict, true);
   equal(attempted.filter(method => method === 'thread/resume').length, 2);
 
   error = 'thread t2 already has an active writer';
-  await rejects(restored.act({ type: 'switch', threadId: 't1' }, client), /thread t2/);
-  error = '';
   await restored.act({ type: 'switch', threadId: 't1' }, client);
+  await rejects(restored.act(send, client), /thread t2/);
+  error = '';
+  deepEqual(JSON.parse(readFileSync(index, 'utf8')).history, history);
+  await restored.act(send, client);
   const resumed = restored.snapshot(client);
   equal(resumed.writerConflict, undefined);
   equal(resumed.threadId, 't1');
   equal(resumed.access, 'ask');
   equal(resumed.notice, '');
-  deepEqual(JSON.parse(readFileSync(index, 'utf8')).history, history);
-  await restored.act({ type: 'send', threadId: 't1', text: '继续' }, client);
+  equal(attempted.filter(method => method === 'turn/start').length, 1);
   equal(attempted.at(-1), 'turn/start');
 });
 
@@ -261,6 +269,52 @@ test('即使服务端忽略工程筛选，也仅展示当前根目录；预览�
   equal(s.threadId, 't1');
 });
 
+test('全部工作区按时间跨目录分页，打开前核验真实归属且不预读、不接管其他工程', async t => {
+  const { session, start, complete, rpc, dir, s, index } = setup(t);
+  await start();
+  complete();
+  const before = readFileSync(index, 'utf8');
+  const remote = { id: 'foreign', cwd: dir + '-other', name: '另一条', preview: '摘要', updatedAt: 50,
+    recencyAt: 5, source: 'vscode', status: { type: 'notLoaded' } };
+  const older = { ...remote, id: 'old', cwd: dir, recencyAt: 2, updatedAt: 70 };
+  const calls: string[] = [];
+  rpc.request = async <T>(method: string, params: object) => {
+    calls.push(method);
+    if (method === 'thread/list') {
+      ok(!('cwd' in params));
+      const { cursor, sortKey } = params as { cursor: string | null; sortKey: string };
+      equal(sortKey, 'recency_at');
+      return (cursor === 'next' ? { data: [older], nextCursor: null } : { data: [
+        { ...older, id: 'home', recencyAt: 3 }, remote, { ...older, id: 'bad', cwd: 'relative' },
+      ], nextCursor: 'next' }) as T;
+    }
+    if (method === 'thread/read') return { thread: remote } as T;
+    throw new Error('未预期的调用 ' + method);
+  };
+  const locate = { type: 'locate', threadId: remote.id } as const;
+  await rejects(session.query(locate), /刷新/);
+  const page = await session.query({ type: 'browse', all: true, cursor: null });
+  ok(page.type === 'page' && page.all);
+  equal(page.next, 'next');
+  deepEqual(page.rows.map(row => [row.id, row.project, row.updated]), [
+    ['foreign', remote.cwd, 5000], ['home', dir, 3000],
+  ]);
+  const more = await session.query({ type: 'browse', all: true, cursor: page.next });
+  ok(more.type === 'page' && more.rows[0].id === 'old' && !more.next);
+  const location = await session.query(locate);
+  ok(location.type === 'locate' && location.cwd === remote.cwd && location.threadId === remote.id);
+  await rejects(session.act({ type: 'switch', threadId: remote.id }), /不属于本项目/);
+  remote.cwd = dir + '-moved';
+  await rejects(session.query(locate), /不一致/);
+  deepEqual(calls, ['thread/list', 'thread/list', 'thread/read', 'thread/read']);
+  equal(s.threadId, 't1');
+  equal(readFileSync(index, 'utf8'), before);
+  ok(validQuery(locate));
+  ok(!validQuery({ ...locate, threadId: '' }));
+  ok(!validQuery({ type: 'browse', cursor: null, all: true, project: dir }));
+  ok(!validQuery({ type: 'browse', cursor: null, all: 'true' }));
+});
+
 test('全局目录允许跨工程预览，不能在本工程加载另一目录的线程', async t => {
   const { session, start, complete, rpc, dir, s } = setup(t);
   await start();
@@ -303,7 +357,7 @@ test('打开历史和发送失败不改变提交索引，冷启动仍能恢复�
   await start();
   complete();
   const original = s.history.slice();
-  const thread = { id: 'outside', cwd: dir, recencyAt: 50, updatedAt: 500, preview: '较早的会话',
+  const thread = { id: 'outside', cwd: dir, model: 'test', recencyAt: 50, updatedAt: 500, preview: '较早的会话',
     source: 'cli', status: { type: 'idle' } };
   rpc.request = async <T>(method: string) => {
     if (method === 'thread/list') return { data: [thread], nextCursor: null } as T;
@@ -538,6 +592,8 @@ test('审批人可在本轮切换，沙箱只改下轮，过期切换不能影�
   equal(s.live?.access, 'ask');
   const next = new Session(rpc, dir, index);
   await next.restore();
+  equal(next.state.access, 'inherit');
+  await next.act({ type: 'send', threadId: 't1', text: '恢复后继续' });
   equal(next.state.access, 'ask');
   deepEqual(calls.find(c => c[0] === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true });
 });
@@ -655,6 +711,9 @@ test('执行历史按服务端游标和条目锚点向前翻页，保留整页�
   await rejects(restored.query({ ...query, threadId: 'other' }), /切换/);
   equal(JSON.stringify(s), before);
   await rejects(session.query({ type: 'turnHistory', threadId: 'different', cursor: null }), /切换/);
+  restored.event('turn/started', { threadId: 't1', turn: { ...long, id: 'other-window', status: 'inProgress' } });
+  equal(JSON.stringify(s), before, '只读快照不订阅其他客户端事件');
+  await restored.act({ type: 'send', threadId: 't1', text: '继续执行' });
   restored.event('turn/started', { threadId: 't1', turn: { ...long, id: 'latest', status: 'inProgress' } });
   equal(s.earlierTurns, true);
   equal(s.historyCursor, undefined);
@@ -720,6 +779,8 @@ test('断开、切换和离线完成后的会话按需取消订阅，活跃、�
   release();
   await resuming;
   equal(count(), 1);
+  equal(calls.filter(([method]) => method === 'thread/resume').length, 0);
+  await session.act({ type: 'send', text: '接续', threadId: 't1' }, a);
   equal(calls.filter(([method]) => method === 'thread/resume').length, 1);
 });
 

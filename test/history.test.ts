@@ -27,6 +27,18 @@ test('按提交时间分页，访问时间、回复完成时间和另一工程�
   deepEqual(await history.browse('/demo', null), page);
 });
 
+test('CLI 忽略精确 ID 条件时，打开全部工作区列表后页的会话仍能查到原记录', async () => {
+  const history = new History(mock((method, params) => {
+    equal(method, 'thread/list');
+    deepEqual(params.includedThreadIds, ['earlier']);
+    return params.cursor === 'next'
+      ? { data: [thread('earlier', 2, 2)], nextCursor: null }
+      : { data: [thread('later', 3, 3)], nextCursor: 'next' };
+  }));
+  const page = await history.browse('/demo', null, 'earlier');
+  deepEqual(page.rows.map(row => row.id), ['earlier']);
+});
+
 test('旧 CLI 跨页排序，跳过无人提交的后台轮次，未知时间不以访问时刻补齐', async () => {
   let reads = 0;
   const history = new History(mock((name, params) => {

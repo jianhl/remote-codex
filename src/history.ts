@@ -1,5 +1,6 @@
 import { AppServer, type Rpc, type WireTurn } from './rpc';
 import type { Answer, Query } from './protocol';
+import { threadWorkspace, type WorkspaceScope } from './workspace';
 
 interface ListedThread {
   id: string; cwd: string; recencyAt?: number | null; updatedAt: number; name?: string; preview: string;
@@ -8,12 +9,20 @@ interface ListedThread {
 type Page = { data: ListedThread[]; nextCursor: string | null };
 interface WorkspaceFilter {
   id?: string;
-  owners: ReadonlyMap<string, { id: string }>;
+  owners: ReadonlyMap<string, WorkspaceScope>;
+  current?: WorkspaceScope;
 }
 
 /** 时间统一用毫秒返回给前端。0 表示没有可核对的提交，不能把访问时间显示为“刚刚”。 */
 export function submittedAt(t: Pick<ListedThread, 'recencyAt'>) {
   return t.recencyAt && t.recencyAt > 0 ? t.recencyAt * 1000 : 0;
+}
+
+export function threadSummary(t: ListedThread) {
+  return {
+    id: t.id, updated: submittedAt(t), source: t.source, status: t.status.type,
+    title: (t.name?.trim() || t.preview?.trim() || '未命名会话').slice(0, 160),
+  };
 }
 
 /** 旧版 CLI 没有 recency_at。向前找最后含用户输入的轮次，跳过后台自动产生的轮次。
@@ -61,35 +70,36 @@ export class History {
   async browse(cwd: string, cursor: string | null, find?: string, scope?: WorkspaceFilter): Promise<Extract<Answer, { type: 'page' }>> {
     if (!cwd) throw new Error('请选择一个有效的工程目录');
     const page = await this.list(cursor, scope?.id ? undefined : cwd, find, scope);
-    const rows = page.data.map(t => ({
-      id: t.id, updated: submittedAt(t), source: t.source, status: t.status.type,
-      title: (t.name || t.preview || '未命名会话').trim().slice(0, 160),
-    }));
+    const rows = page.data.map(threadSummary);
     return { type: 'page', cwd, ...(scope?.id && { project: scope.id }), rows, next: page.nextCursor };
   }
 
   async list(cursor: string | null, cwd?: string, find?: string, scope?: WorkspaceFilter): Promise<Page> {
     const limit = cwd || scope ? 30 : 100;
     const ids = scope?.id ? [...scope.owners].flatMap(([id, owner]) => owner.id === scope.id ? [id] : []) : undefined;
-    if (ids && (!ids.length || find && !ids.includes(find))) return { data: [], nextCursor: null };
-    const included = find ? [find] : ids && ids.length <= 100 ? ids : undefined;
+    const roots = scope?.id && scope.id === scope.current?.id ? scope.current.roots : undefined;
+    if (!roots && ids && (!ids.length || find && !ids.includes(find))) return { data: [], nextCursor: null };
+    // 当前工作区可能同时包含有索引的线程和标准插件刚创建的线程。不能用索引白名单限制查询。
+    // 有旧绑定时仍须能找到已移除根目录下的历史，使用同一条全局时间游标过滤。
+    const included = find ? [find] : !roots && ids && ids.length <= 100 ? ids : undefined;
+    const filter = cwd ?? (!ids?.length && roots?.length === 1 ? roots[0] : undefined);
     const fetch = (token: string | null, native: boolean) => this.rpc.request<Page>('thread/list', {
-      ...(cwd ? { cwd } : {}), ...(included ? { includedThreadIds: included } : {}), archived: false,
+      ...(filter ? { cwd: filter } : {}), ...(included ? { includedThreadIds: included } : {}), archived: false,
       sortKey: native ? 'recency_at' : 'created_at', sortDirection: 'desc',
       sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
       modelProviders: [], limit: native ? limit : 100, cursor: token,
     });
     const allowed = (t: ListedThread) => (!cwd || t.cwd === cwd) && (!find || t.id === find)
-      && (!scope || scope.owners.get(t.id)?.id === scope.id);
+      && (!scope || threadWorkspace(t, scope.owners, scope.current)?.id === scope.id);
     if (!this.legacy) {
       // 新版 App Server 在用户提交时更新 recencyAt。用同一字段在服务端排序和分页，
       // 避免打开旧记录、长任务结束后把上一页的最后一条挤到下一页。
       try {
         let page = await fetch(cursor, true);
         let data = page.data.filter(allowed);
-        // 工作区线程可能分散在存储里。跳过只含其他工程线程的页。
+        // 部分 CLI 会忽略 includedThreadIds。按 ID 打开旧会话时也要继续找后面的页。
         const seen = new Set([cursor]);
-        while (!data.length && scope && page.nextCursor && !seen.has(page.nextCursor)) {
+        while (!data.length && (scope || find) && page.nextCursor && !seen.has(page.nextCursor)) {
           seen.add(page.nextCursor);
           page = await fetch(page.nextCursor, true);
           data = page.data.filter(allowed);

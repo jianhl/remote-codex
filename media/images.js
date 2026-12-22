@@ -25,9 +25,11 @@ export function setupPictures(send, nearLatest) {
   let sequence = 0;
   let pending;
   let showing;
+  let opening;
   let cachedBytes = 0;
 
   function view(item) {
+    opening = undefined;
     showing = item;
     viewer.querySelector('span').textContent = large.alt = item.alt;
     large.src = item.url;
@@ -61,6 +63,13 @@ export function setupPictures(send, nearLatest) {
   function placeholder(item, reason) {
     const button = item.button;
     unload(item);
+    if (item.link) {
+      if (opening === item) opening = undefined;
+      button.disabled = false;
+      button.dataset.status = reason ? '（' + reason + '，点击重试）' : '';
+      button.title = reason ? reason + '，点击重试' : '预览图片 · ' + item.alt;
+      return;
+    }
     button.className = 'picture-status';
     button.textContent = item.alt + ' · ' + (reason || '加载中…');
     button.title = reason ? reason + '，点击重试' : item.alt;
@@ -74,7 +83,8 @@ export function setupPictures(send, nearLatest) {
   // 每个视图同时只搬运一张图。离开视区较远的图片延迟读取，长对话不会抢占审批消息的带宽。
   function pump() {
     if (pending) return;
-    for (const item of records.values()) {
+    const first = opening?.queued && opening.button.isConnected ? opening : undefined;
+    for (const item of first ? [first] : records.values()) {
       if (!item.queued || !item.button.isConnected) continue;
       item.queued = false;
       pending = item;
@@ -100,7 +110,7 @@ export function setupPictures(send, nearLatest) {
   const owner = item => item.request.preview ? preview : timeline;
 
   function mount(el, pictures, context) {
-    for (const slot of el.querySelectorAll('span.picture')) {
+    for (const slot of el.querySelectorAll('span.picture, button.picture-link')) {
       const index = Number(slot.dataset.index);
       const { source, alt, name } = pictures[index];
       const request = { ...context, index };
@@ -109,19 +119,37 @@ export function setupPictures(send, nearLatest) {
         slot.textContent = alt + ' · 未加载外部图片';
         continue;
       }
-      const key = JSON.stringify([request, source, alt, name]);
+      const link = slot.classList.contains('picture-link');
+      const key = JSON.stringify([request, source, alt, name, link]);
       let item = records.get(key);
       if (!item) {
-        const button = document.createElement('button');
+        const button = link ? slot : document.createElement('button');
         button.type = 'button';
-        button.dataset.key = key;
-        item = { alt, name, source, button, request };
+        if (!link) button.dataset.key = key;
+        item = { alt, name, source, button, request, link };
         records.set(key, item);
         placeholder(item);
-        owner(item).observe(button);
+        // 文字链接只在用户点击时读取。连续点击不同链接时只打开最后选中的图片。
+        if (link) {
+          if (!button.textContent.trim()) button.textContent = alt;
+          button.onclick = event => {
+            event.stopPropagation();
+            if (item.url) return view(item);
+            if (opening?.queued) {
+              opening.queued = false;
+              placeholder(opening);
+            }
+            opening = item;
+            button.disabled = true;
+            button.dataset.status = '（加载中…）';
+            item.queued = true;
+            pump();
+          };
+        } else owner(item).observe(button);
       }
       // 流式刷新会重建 Markdown。复用按钮及其 img，避免闪烁、重复传输和高度跳变。
-      slot.replaceChildren(item.button);
+      if (!link) slot.replaceChildren(item.button);
+      else if (slot !== item.button) slot.replaceWith(item.button);
     }
   }
 
@@ -147,6 +175,13 @@ export function setupPictures(send, nearLatest) {
         img.src = url;
         img.decode().then(() => {
           if (item.url !== url) return;
+          if (item.link) {
+            item.button.disabled = false;
+            item.button.dataset.status = '';
+            item.button.title = '预览图片 · ' + item.alt;
+            if (opening === item && item.button.isConnected) view(item);
+            return;
+          }
           // 先解码再替换，更新高度前判断是否在底部，避免阅读历史时被拉回最后一条。
           const follow = !item.request.preview && nearLatest();
           item.button.replaceChildren(img);
@@ -170,6 +205,7 @@ export function setupPictures(send, nearLatest) {
     for (const [key, item] of records) {
       if (!reset && item.button.isConnected && (!item.request.preview || $('library').open)) continue;
       if (pending === item) pending = undefined;
+      if (opening === item) opening = undefined;
       owner(item).unobserve(item.button);
       unload(item);
       records.delete(key);

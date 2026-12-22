@@ -83,7 +83,10 @@ textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 #send svg { stroke-width: 2.2; }
 #alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; }
 #alert span { max-height: 90px; overflow: auto; overflow-wrap: anywhere; }
-#reconnect, #retryThread { flex: none; color: var(--vscode-foreground); }
+#reconnect, #retryThread, #shareThread { flex: none; color: var(--vscode-foreground); }
+#alert:has(#shareThread:not([hidden])) { flex-wrap: wrap; justify-content: flex-start; }
+#alert:has(#shareThread:not([hidden])) span { flex-basis: 100%; }
+#shareThread { color: var(--vscode-textLink-foreground); }
 #approvals { max-height: 38vh; overflow: auto; }
 .approval { border: 1px solid var(--amber); padding: 12px; border-radius: 9px; margin-bottom: 8px; }
 .approval b { color: var(--amber); }
@@ -125,8 +128,10 @@ article.user { padding: 0; align-items: flex-end; background: transparent; margi
 .markdown > :last-child { margin-bottom: 0; }
 .markdown p, .markdown ol, .markdown ul { margin: 9px 0; }
 .markdown ul, .markdown ol { padding-left: 1.6em; }
-.markdown a[href] { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-.markdown a[href]:hover { color: var(--vscode-textLink-activeForeground, var(--accent)); }
+.markdown .picture-link { display: inline; padding: 0; border: 0; border-radius: 0; text-align: inherit; overflow-wrap: anywhere; }
+.markdown .picture-link::after { content: attr(data-status); color: var(--muted); }
+.markdown :is(a[href], .picture-link) { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.markdown :is(a[href], .picture-link):hover { color: var(--vscode-textLink-activeForeground, var(--accent)); }
 .markdown .reply-options { padding: 0; list-style: none; }
 .reply-options > li {
   position: relative; padding-left: 1.6em; border-radius: 5px; cursor: pointer;
@@ -261,14 +266,40 @@ body:is(.vscode-high-contrast,.vscode-high-contrast-light) { --full-access: var(
 
 aside { position: absolute; top: 0; right: 8px; max-height: 95%; min-height: 240px; width: min(300px, 96%);
   box-shadow: var(--vscode-widget-shadow) 0 8px 25px; border-radius: 12px; border: 1px solid var(--line); z-index: 4; }
-#editor { margin: 0 10px 10px; }
+#editor, #enableOfficial { margin: 0 10px 10px; }
 .popup { position: absolute; z-index: 5; padding: 6px; border-radius: 16px; background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
   box-shadow: 0 6px 20px var(--vscode-widget-shadow); border: 1px solid var(--line); overflow: auto; max-height: 60vh; }
-#quick { top: 30px; right: 8px; width: min(100% - 16px, 540px); }
-#quickSearch { color: inherit; border: 0; background: transparent; width: 100%; font: inherit;
-  padding: 6px; outline: none; border-bottom: 1px solid var(--line); margin-bottom: 5px; }
-#quickList { max-height: 38vh; overflow: auto; }
-#quick > button { color: var(--muted); }
+/* Webview 即面板的可用区域。顶栏换行时菜单仍从顶栏下沿开始。 */
+#top { anchor-name: --chat-header; }
+#quick {
+  inset: 30px var(--gutter) auto; top: anchor(--chat-header bottom, 30px);
+  margin: 0; display: flex; flex-direction: column;
+  max-height: min(340px, 76vh, 100vh - 42px); overflow: hidden; border-radius: 12px;
+}
+#quickPanel { display: flex; flex-direction: column; min-height: 0; }
+#quickTabs { display: flex; flex: none; gap: 3px; padding: 3px; border-radius: 8px; background: var(--soft); }
+#quickTabs button { flex: 1; min-width: 0; justify-content: center; padding: 3px 2px; color: var(--muted); font-size: 13px; }
+#quickTabs [aria-selected=true] {
+  background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-toolbar-hoverBackground));
+  color: var(--vscode-list-inactiveSelectionForeground, var(--vscode-foreground)); font-weight: 500;
+}
+#quickFilter { flex: none; display: flex; align-items: center; gap: 7px; padding: 5px 6px;
+  margin-block: 3px; color: var(--muted); border-bottom: 1px solid var(--line); }
+#quickFilter:focus-within { color: var(--vscode-foreground); }
+#quickSearch { min-width: 0; flex: 1; border: 0; background: transparent; color: inherit; padding: 2px 0; font: inherit; outline: none; }
+#quickSearch::-webkit-search-cancel-button { display: none; }
+#clearQuick { flex: none; padding: 2px; }
+#quickScroll { overflow: hidden auto; min-height: 0; overscroll-behavior: contain; }
+#quickList .recent { padding: 5px 8px; text-align: start; gap: 9px; font-size: 13px; }
+#quickList .recent:focus-visible { outline-offset: -1px; }
+#quickList .recent small { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#quickStatus, #quickMore { text-align: center; padding: 11px 6px; width: 100%; color: var(--muted);
+  font-size: 12px; overflow-wrap: anywhere; justify-content: center; }
+@media(max-height: 220px) {
+  #quick { padding: 3px; max-height: calc(100vh - 38px); }
+  #quickFilter { padding-block: 1px; margin-block: 1px; }
+  #quickTabs button { padding-block: 1px; }
+}
 /* 审批菜单与输入区分离，浮层显示期间不会引起消息区跳动。焦点、Esc 及点空白关闭由浏览器处理。 */
 #options {
   position: fixed; inset: auto; margin: 0; width: min(320px, 100vw - 16px);

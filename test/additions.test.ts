@@ -127,6 +127,12 @@ test('用户主动设置和清除目标不重复发言，恢复计划模式及�
   assert.deepEqual(calls, ['thread/start', 'thread/settings/update', 'thread/goal/set']);
   const next = new Session(rpc, cwd, binding);
   await next.restore();
+  assert.deepEqual(next.state.goal, goal);
+  assert.ok(next.idle, '不把快照中的目标误当成自己的活动任务');
+  assert.ok(!calls.includes('thread/resume'));
+  await next.act({ type: 'settings', threadId: 't1', turnId: null, plan: true });
+  assert.equal(calls.filter(method => method === 'thread/resume').length, 1);
+  assert.ok(!next.idle);
   assert.equal(next.state.plan, true);
   assert.deepEqual(next.state.goal, goal);
   next.event('thread/goal/cleared', { threadId: 'other' });

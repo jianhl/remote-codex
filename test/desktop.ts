@@ -21,14 +21,15 @@ async function main() {
   const diff = ['diff', 'inline', 'narrow'].includes(process.argv[3]);
   const questions = process.argv[3] === 'questions';
   const context = process.argv[3] === 'context';
-  const legacy = diff || questions || context ? undefined : process.argv[3];
+  const history = process.argv[3] === 'history';
+  const legacy = diff || questions || context || history ? undefined : process.argv[3];
   const previous = legacy ? process.argv[4] || '0.1.1' : diff && process.argv[4] === 'upgrade' ? '0.1.7'
     : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
   if (previous) assert.match(previous, /^\d+\.\d+\.\d+$/);
   const busy = legacy === 'busy';
   const prior = busy ? 1 : 0;
   const remote = mode === 'remote-wsl';
-  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions || context) && !previous);
+  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (diff || questions || context || history) && !previous);
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const vsix = join(process.cwd(), pkg.name + '-' + pkg.version + '.vsix');
   assert.ok(existsSync(vsix), '请先运行 npm run package');
@@ -41,6 +42,9 @@ async function main() {
   let client: Client | undefined;
   let ssh: Awaited<ReturnType<typeof sshTransport>> | undefined;
   let state: State | undefined;
+  let other: Client | undefined;
+  let otherState: State | undefined;
+  let otherPaths: ReturnType<typeof projectPaths> | undefined;
   try {
     run('unzip', '-q', vsix, '-d', dir);
     const extensions = join(dir, 'extensions');
@@ -115,7 +119,36 @@ async function main() {
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.idleSeconds);
+    if (legacy) assert.ok(!state!.supportsPassiveHistory);
+    if (history) {
+      const cwd = join(f.dir, 'other-project');
+      mkdirSync(cwd);
+      const first = join(cwd, '命令与历史折叠示例.png');
+      const second = join(cwd, '查看命令输出示例.png');
+      for (const path of [first, second]) copyFileSync(join(__dirname, 'fixtures/示例.png'), path);
+      const images = '\n\n[查看折叠效果](' + first + ') · [查看展开效果](' + second + ')';
+      otherPaths = projectPaths(cwd);
+      other = await Client.connect(otherPaths, s => { otherState = s; }, () => {},
+        () => ({ executable: f.executable, agentFile }));
+      await until(() => otherState?.ready, '第二个工作区就绪');
+      for (const [connection, title] of [[client, '当前工作区任务'], [other, '其他工作区任务']] as const) {
+        f.setNext('wait');
+        await connection.send({ type: 'send', threadId: null, text: title });
+        await f.waitRequest();
+        f.release(false, undefined, title + '已完成' + (connection === other ? images : ''));
+        await until(() => !state?.turnId && !otherState?.turnId, '历史会话完成');
+      }
+      // 目标服务的另一客户端停在新聊天。恢复历史不能替它切换会话。
+      await other.send({ type: 'switch', threadId: null });
+      if (mode === 'wsl') {
+        // 同时覆盖其他工程已回收的情况，必须在原工作台内从磁盘恢复。
+        await other.send({ type: 'stop' });
+        other.dispose();
+        other = undefined;
+        await until(() => !existsSync(otherPaths!.socket), '回收另一工程的服务');
+      }
+      f.setNext('wait');
+    }
     if (busy) {
       await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
       await f.waitRequest();
@@ -151,6 +184,31 @@ async function main() {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('桌面窗口退出码 ' + code)));
     });
+    if (history) {
+      const reply = async () => {
+        await until(() => f.count > 2 || child.exitCode !== null, '继续其他工程的会话', 70000);
+        if (child.exitCode !== null) return;
+        await f.waitRequest();
+        assert.equal(f.count, 3);
+        if (!other) {
+          other = await Client.connect(otherPaths!, s => { otherState = s; }, () => {});
+          await until(() => otherState?.turnId, '跨工程冷启动后收到追问');
+          assert.equal(otherState?.cwd, otherPaths?.cwd);
+        } else assert.equal(otherState?.threadId, null);
+        assert.equal(otherState?.running?.length, 1);
+        assert.equal(state?.threadId, oldThread);
+        assert.equal(state?.running?.length, 0);
+        f.release(false, undefined, '原工作区收到新消息');
+      };
+      const response = reply();
+      await Promise.allSettled([done, response]);
+      await done;
+      await response;
+      assert.equal(f.count, 3);
+      assert.equal(state?.threadId, oldThread);
+      await until(() => otherState?.connections === 1, '已离开其他工程');
+      return;
+    }
     if (context) {
       const request = async () => {
         await until(() => f.count || child.exitCode !== null, '从当前编辑器提交消息', 60000);
@@ -254,13 +312,28 @@ async function main() {
       await until(() => f.count > prior || child.exitCode !== null, '桌面工作台提交消息', 90000);
       if (f.count > prior) await reply();
     })();
-    await Promise.allSettled([done, task]);
-    await done;
-    await task;
+    const results = await Promise.allSettled([done, task]);
+    const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (failures.length) throw new AggregateError(failures, '桌面窗口或隔离模型端断言失败');
     assert.equal(f.count, prior + 5);
     console.log('Windows VS Code 打包扩展经 ' + mode + ' 提交，模型、图片、双会话、切换审批方式与独立自动模式的 10 秒审批通过');
   } finally {
     ssh?.close();
+    if (!other && otherPaths && existsSync(otherPaths.socket))
+      other = await Client.connect(otherPaths, s => { otherState = s; }, () => {}).catch(() => undefined);
+    if (other) {
+      for (const running of otherState?.running ?? []) {
+        await other.send({ type: 'switch', threadId: running.id }).catch(() => {});
+        if (otherState?.turnId)
+          await other.send({ type: 'interrupt', threadId: running.id, turnId: otherState.turnId }).catch(() => {});
+      }
+      await other.send({ type: 'stop' }).catch(() => {});
+      other.dispose();
+      if (otherPaths) {
+        await delay(500);
+        if (!existsSync(otherPaths.socket)) rmSync(otherPaths.dir, { recursive: true, force: true });
+      }
+    }
     f.close();
     if (previous && existsSync(paths.socket)) {
       client?.dispose();

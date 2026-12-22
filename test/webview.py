@@ -141,6 +141,82 @@ def run(page):
     expect(menu).to_be_hidden()
     page.keyboard.press("Escape")
 
+    # 历史记录和只读工程浏览器独立。切换标签时即使上一页迟到也不能混入别的工作区。
+    history = page.get_by_role("button", name="查看历史记录", exact=True)
+    current = page.get_by_role("tab", name="当前工作区")
+    all_chats = page.get_by_role("tab", name="全部工作区")
+    search = page.locator("#quickSearch")
+    latest_history = lambda: page.evaluate("packets.filter(p=>p.type==='browse' && p.requestId).at(-1)")
+    def answer_history(request, rows, cursor=None):
+        send({"type": "chatHistory", "requestId": request["requestId"], "all": request["all"],
+              "rows": rows, "next": cursor})
+    now = int(time.time() * 1000)
+    items = [{"id": "row-" + str(n), "title": name, "updated": now - (n + 1) * 3600000}
+             for n, name in enumerate(["检查会话在 SSH 断开后的恢复状态", "在工作台显示历史聊天",
+                                        "整理本周的工作记录", "改进图表导出", "调整安装流程",
+                                        "修复文件预览窗口", "验证 Windows 与 WSL 的文件映射"]
+                                       + ["历史会话 " + str(i) + " 小结" * 25 for i in range(20)])]
+    foreign_row = {"id": "outside", "title": "整理另一工程的需求", "projectName": "其他工作区",
+                   "project": "/another", "updated": now - 300000}
+    history.click()
+    expect(current).to_have_attribute("aria-selected", "true")
+    expect(search).to_be_focused()
+    original = latest_history()
+    assert not original["all"] and original["cursor"] is None
+    all_chats.click()
+    expect(all_chats).to_have_attribute("aria-selected", "true")
+    assert latest_history()["all"]
+    answer_history(latest_history(), [*reversed(items), foreign_row, items[1]], "second")
+    answer_history(original, [{"id": "late", "title": "已失效的响应", "updated": now}])
+    choices = page.locator("#quickList .recent")
+    expect(choices).to_have_count(len(items) + 1)
+    expect(choices.first).to_contain_text(foreign_row["title"])
+    expect(choices.nth(1)).to_contain_text(items[0]["title"])
+    expect(page.locator("#quickList")).not_to_contain_text("已失效")
+    for w in widths:
+        measure(w, 640, ",#quick,#quickTabs,#quickFilter,#quickList,#quickScroll,.recent")
+        box = page.locator("#quick").bounding_box()
+        assert w - 34 <= box["width"] <= w - 12 and box["height"] <= 341, box
+    measure(240, 185, ",#quick,#quickTabs,#quickFilter,#quickScroll")
+    assert page.locator("#quick").evaluate("e=>e.getBoundingClientRect().bottom<=innerHeight")
+    measure(375, 740)
+    if os.getenv("RC_UI_SHOTS"):
+        page.locator("#quick").screenshot(path=os.path.join(os.environ["RC_UI_SHOTS"], "history.png"))
+    y = search.bounding_box()["y"]
+    page.locator("#quickScroll").evaluate("el=>el.scrollTop=el.scrollHeight")
+    expect(page.locator("#quickList")).to_have_attribute("aria-busy", "true")
+    assert latest_history()["cursor"] == "second"
+    assert search.bounding_box()["y"] == y
+    answer_history(latest_history(), [items[-1], {"id": "old", "title": "找到更早的聊天", "updated": 1}])
+    expect(choices).to_have_count(len(items) + 2)
+    search.fill("更早")
+    expect(choices).to_have_count(1)
+    page.locator("#clearQuick").click()
+    search.fill("其他工作区")
+    expect(choices).to_have_count(1)
+    search.press("Enter")
+    assert page.evaluate("packets.at(-1)") == {"type": "openHistory", "threadId": "outside"}
+    expect(page.locator("#quick")).to_be_hidden()
+    expect(page.locator("#library")).to_be_hidden()
+    send({"type": "switched"})
+    history.click()
+    expect(current).to_have_attribute("aria-selected", "true")
+    expect(search).to_have_value("")
+    answer_history(latest_history(), items[:3])
+    search.press("ArrowDown")
+    expect(choices.first).to_be_focused()
+    page.keyboard.press("Enter")
+    assert page.evaluate("packets.at(-1)") == {"type": "switch", "threadId": "row-0"}
+    send({"type": "switched"})
+    history.click()
+    current.press("ArrowRight")
+    expect(all_chats).to_have_attribute("aria-selected", "true")
+    answer_history(latest_history(), [])
+    expect(page.locator("#quickStatus")).to_contain_text("暂无")
+    page.keyboard.press("Escape")
+    expect(history).to_be_focused()
+    print("历史菜单双标签、按时间排序、窄屏宽屏、固定搜索、滚动分页、去重、键盘和直接打开通过。")
+
     # 模拟窄屏、多根工作区、长工程名及包含不可折行代码的真实 Markdown 消息。
     folder = FOLDER + "-" + "x" * 180
     code = "~" * 3 + "ts\n" + "abcd" * 180 + "\n" + "~" * 3
@@ -259,8 +335,7 @@ def run(page):
     assert calls()[-1] == {k: v for k, v in expected.items() if k not in ["entryId", "index"]}
     send({**sample, "state": {**sample["state"], "threadId": "another"}})
     expect(row).to_be_hidden()
-    page.locator("#history").click()
-    page.locator("#browse").click()
+    page.locator("#project").click()
     send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
         {"title": "历史示例", "updated": 1700000000000, "id": "thread"}]})
     # 快速列表结果延迟到达时，不能覆盖正在预览的目录或混进历史分页。
@@ -381,8 +456,7 @@ def run(page):
     assert page.evaluate("packets.at(-1)") == {"type": "answer", "token": "test", "answers": ["简短", "测试回答"]}
     send(streamed)
     expect(page.locator(".question")).to_have_count(0)
-    page.locator("#history").click()
-    page.locator("#browse").click()
+    page.locator("#project").click()
     send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
         {"title": "正在执行的会话", "updated": 1700000000000, "id": "thread"}]})
     page.locator("#sessions button").click()
@@ -510,8 +584,7 @@ def picker_and_pictures(page, send, measure, widths):
     send({**SNAPSHOT, 'state': state})
     print('模型浮层、动态档位、键盘、点击、切换模型、快速模式、发送参数、跨窗口设置同步通过。')
 
-    page.locator('#history').click()
-    page.locator('#browse').click()
+    page.locator('#project').click()
     send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
         {"title": "图片预览", "updated": 1700000000000, "id": "preview-img"}]})
     page.locator('#sessions button').click()
@@ -537,27 +610,80 @@ def picker_and_pictures(page, send, measure, widths):
     expect(page.locator('#alert')).to_be_hidden()
     print('历史页图片、嵌套预览、外链拦截、代码块和缺失文件提示通过。')
 
-    stored = {**state, 'threadId': 'occupied', 'turnId': None, 'tasks': [task],
-              'supportsWriterConflict': True, 'writerConflict': True, 'notice': '当前显示只读历史。'}
-    send({**SNAPSHOT, 'state': stored})
+    linked = {**task, 'entries': [{'kind': 'assistant', 'id': 'entry-img', 'text':
+              '[查看折叠效果](/demo/remote-codex/.tmp/命令与历史折叠示例.png) · [查看展开效果](<截图/展开 效果.png>)'}]}
+    send({**SNAPSHOT, 'state': {**state, 'tasks': [linked]}})
+    links = page.locator('#timeline .picture-link')
+    expect(links).to_have_count(2)
+    assert not links.first.get_attribute('data-key')
+    assert page.evaluate(requests + '.length') == 9
+    links.first.click()
+    assert wait_request(10)['index'] == 0
+    picture(10)
+    expect(page.locator('#pictureViewer')).to_be_visible()
+    expect(page.locator('#pictureViewer span')).to_have_text('查看折叠效果')
+    page.keyboard.press('Escape')
+    links.last.press('Enter')
+    req = wait_request(11)
+    assert req['index'] == 1
+    send({'type': 'picture', 'requestId': req['requestId'], 'error': '文件不存在'})
+    expect(links.last).to_have_attribute('title', '文件不存在，点击重试')
+    links.last.click()
+    picture(12)
+    expect(page.locator('#pictureViewer span')).to_have_text('查看展开效果')
+    page.locator('#closePicture').click()
+    page.locator('#project').click()
+    send({'type': 'page', 'cwd': FOLDER, 'next': None, 'rows': [
+        {'title': '文字链接', 'updated': 1700000000000, 'id': 'preview-link'}]})
+    page.locator('#sessions button').click()
+    send({'type': 'preview', 'cwd': FOLDER, 'threadId': 'preview-link', 'tasks': [linked], 'next': None})
+    page.locator('#preview .picture-link').last.click()
+    picture(13, True)
+    expect(page.locator('#pictureViewer')).to_be_visible()
+    with page.expect_download() as downloaded:
+        page.locator('#downloadPicture').click()
+    assert downloaded.value.suggested_filename == '展开 效果.png'
+    page.locator('#closePicture').click()
+    expect(page.locator('#library')).to_be_visible()
+    page.locator('#close').click()
+    print('文字链接按点击加载，鼠标、键盘、失败重试、历史预览和中文文件名下载通过。')
+
+    snapshot = {**state, 'threadId': 'occupied', 'turnId': None, 'tasks': [task],
+                'supportsWriterConflict': True, 'historySnapshot': True}
+    stored = {**snapshot, 'writerConflict': True, 'notice': '当前显示只读历史。'}
+    send({**SNAPSHOT, 'state': snapshot, 'canEnableOfficial': True})
+    page.locator('#toggle').click()
+    expect(page.locator('#info')).to_contain_text('尚未占用写入权')
+    page.locator('#enableOfficial').click()
+    assert page.evaluate("packets.at(-1)") == "enableOfficial"
+    page.locator('#prompt').fill('另一端占用时保留的跟进内容')
+    page.locator('#send').click()
+    send({**SNAPSHOT, 'state': stored, 'canEnableOfficial': True})
+    send({'type': 'failure', 'message': stored['notice']})
     expect(page.locator('#timeline .turn')).to_have_count(1)
     expect(page.locator('#alert')).to_contain_text('只读历史')
+    page.locator('#shareThread').click()
+    assert page.evaluate("packets.at(-1)") == "enableOfficial"
     for control in ['prompt', 'send', 'mode', 'model']:
         expect(page.locator('#' + control)).to_be_disabled()
     expect(page.locator('#new')).to_be_enabled()
     expect(page.locator('#history')).to_be_enabled()
     retry = page.locator('#retryThread')
+    expect(retry).to_have_text('刷新记录')
     retry.click()
     expect(retry).to_be_disabled()
     assert page.evaluate("packets.at(-1)") == {'type': 'switch', 'threadId': 'occupied'}
     send({**SNAPSHOT, 'state': stored})
     send({'type': 'switched'})
+    expect(page.locator('#shareThread')).to_be_hidden()
     expect(retry).to_be_enabled()
     retry.click()
     send({**SNAPSHOT, 'state': {**stored, 'writerConflict': False, 'notice': ''}})
     send({'type': 'switched'})
     expect(retry).to_be_hidden()
     expect(page.locator('#prompt')).to_be_enabled()
+    expect(page.locator('#prompt')).to_have_value('另一端占用时保留的跟进内容')
+    page.locator('#prompt').fill('')
     print('其他后台写入时可查看只读历史，重新接续后恢复输入。')
 
     count = page.evaluate(requests + '.length')

@@ -144,6 +144,14 @@ async function main() {
     assert.ok(page?.type === 'page');
     assert.equal(page.rows.length, 2);
     assert.ok(page.rows.some(row => row.id === threadId));
+    const all = (await visit({ type: 'browse', cursor: null, all: true })).answer;
+    assert.ok(all?.type === 'page' && all.all && all.rows.length === 3);
+    const externalRow = all.rows.find(row => row.project === other);
+    assert.ok(externalRow);
+    const location = await visit({ type: 'locate', threadId: externalRow.id });
+    assert.ok(location.answer?.type === 'locate' && location.answer.cwd === other);
+    assert.equal(location.state.threadId, threadId);
+    console.log(mode, '全局历史跨目录列出会话并核对归属，原线程保持不变');
     const projects = (await visit({ type: 'projects', cursor: null })).answer;
     assert.ok(projects?.type === 'projects');
     assert.equal(projects.projects.find(p => p.cwd === f.cwd)?.count, 2);

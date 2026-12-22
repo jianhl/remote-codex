@@ -52,6 +52,7 @@ export type Action =
   | { type: 'answer'; token: string; answers: string[] | null }
   | { type: 'reply'; token: string; answers: string[] | null; ide?: IdeContext }
   | { type: 'questionInput'; token: string }
+  | { type: 'refreshHistory'; threadId: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
   | { type: 'decide'; token: string; decision: Decision }
@@ -70,7 +71,8 @@ export type Query =
   // 本地映射的工程文件由宿主根据变更记录定位，只向发起请求的编辑器返回正文。
   | { type: 'changeText'; path: string; root?: string }
   | { type: 'projects'; cursor: string | null }
-  | { type: 'browse'; cursor: string | null; project?: string; find?: string }
+  | { type: 'browse'; cursor: string | null; project?: string; find?: string; all?: boolean }
+  | { type: 'locate'; threadId: string }
   | { type: 'turnHistory'; threadId: string; cursor: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; before?: string; cursor: string | null }
   | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
@@ -86,6 +88,8 @@ export interface Summary extends Binding {
   title: string;
   source: string;
   status: string;
+  project?: string;
+  projectName?: string;
 }
 export interface ModelOption {
   name: string;
@@ -109,7 +113,8 @@ export type Answer =
   | { type: 'image'; mime: string; base64: string }
   | { type: 'changeText'; text: string | null }
   | { type: 'projects'; projects: Project[]; next: string | null }
-  | { type: 'page'; cwd: string; project?: string; rows: Summary[]; next: string | null }
+  | { type: 'page'; cwd: string; project?: string; all?: boolean; rows: Summary[]; next: string | null }
+  | { type: 'locate'; cwd: string; workspace?: WorkspaceScope; threadId: string }
   | { type: 'turnHistory'; threadId: string; tasks: Task[]; next: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
   | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
@@ -134,7 +139,10 @@ export function validQuery(value: unknown): value is Query {
       return false;
     return q.type === 'turnHistory' || validId(q.turnId) && (q.before === undefined || validId(q.before));
   }
+  if (q.type === 'locate') return typeof q.threadId === 'string' && !!q.threadId && q.threadId.length <= 256;
   if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
+  if (q.type === 'browse' && q.all !== undefined && (typeof q.all !== 'boolean' ||
+      q.all && (q.project !== undefined || q.find !== undefined))) return false;
   if (q.type === 'browse' && q.find !== undefined && typeof q.find !== 'string') return false;
   if (q.type === 'browse' || q.type === 'projects') return q.cursor === null || typeof q.cursor === 'string';
   return q.type === 'preview' && typeof q.threadId === 'string'
@@ -224,7 +232,7 @@ export interface State {
   // 这是实际处理消息的常驻进程版本，可能与刚安装的 VSIX 不一致。
   agentVersion?: string;
   // 同一工程的活动列表只有标题与待处理状态。每个窗口只接收自己选中线程的消息正文。
-  running?: { id: string; title: string; pending?: 'approval' | 'question'; deadline?: number }[];
+  running?: { id: string; title: string; updated?: number; pending?: 'approval' | 'question'; deadline?: number }[];
   serverTime?: number;
   supportsOfficialProtocol?: boolean;
   automaticApprovals?: boolean;
@@ -251,10 +259,14 @@ export interface State {
   supportsWriterConflict?: boolean;
   supportsEntryImages?: boolean;
   supportsHistoryPages?: boolean;
+  supportsAllChats?: boolean;
+  supportsPassiveHistory?: boolean;
   idleSeconds?: number;
   cachedThreads?: number;
   earlierTurns?: boolean;
   historyCursor?: string | null;
+  // 已核验的历史快照。独立后台尚未申请写入权，发送前须重新核验并恢复原会话。
+  historySnapshot?: true;
   // 会话已在其他 Codex 进程打开。当前连接只有磁盘上的历史快照。
   writerConflict?: true;
   connections?: number;
@@ -281,15 +293,15 @@ export interface State {
 export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
   return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
-    || !s.idleSeconds || (mapped && !s.supportsChangeText);
+    || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */
 export function idleForUpgrade(s: State) {
   return s.ready === true && Number.isSafeInteger(s.pid) && s.pid > 0 && s.turnId === null
     && Array.isArray(s.approvals) && !s.approvals.length && !s.running?.length
-    && Array.isArray(s.tasks) && (s.writerConflict === true || !s.tasks.some(t => t.status === 'inProgress'))
-    && s.goal?.status !== 'active';
+    && Array.isArray(s.tasks) && (s.historySnapshot === true || s.writerConflict === true || !s.tasks.some(t => t.status === 'inProgress'))
+    && (s.historySnapshot === true || s.goal?.status !== 'active');
 }
 export type Packet =
   | { type: 'state'; state: State }
@@ -359,6 +371,7 @@ export function validAction(value: unknown): value is Action {
     case 'answer': return typeof a.token === 'string' && (a.answers === null ||
       Array.isArray(a.answers) && a.answers.length <= 32 && a.answers.every(x => typeof x === 'string'
         && x.length <= 8000) && a.answers.join('').length <= 32000);
+    case 'refreshHistory': return typeof a.threadId === 'string' && !!a.threadId && a.threadId.length <= 256;
     case 'switch': return a.threadId === null || typeof a.threadId === 'string';
     case 'interrupt': return typeof a.turnId === 'string' && !!a.turnId &&
       (a.threadId === undefined || typeof a.threadId === 'string');

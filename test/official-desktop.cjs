@@ -25,6 +25,8 @@ async function main() {
   const { serverPid } = require('../src/maintenance.ts');
   const { Client } = require('../src/client.ts');
   const { projectPaths } = require('../src/paths.ts');
+  const { workspaceId } = require('../src/workspace.ts');
+  const independent = process.argv[2] === 'independent';
   assert.equal(officialDir, join(home, '.remote-codex', 'official'));
   const extensions = join(home, 'extensions');
   const profile = join(home, 'profile');
@@ -32,31 +34,35 @@ async function main() {
   process.env.RC_CODEX = join(official, 'bin', process.arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64', 'codex');
   let f, proc, page, browser, paths;
   try {
-    f = await createFixture();
+    const title = independent ? 'Standard Codex history' : 'Real official sidebar to shared backend';
+    f = await createFixture(title);
     const codexHome = process.env.CODEX_HOME = join(f.dir, 'codex-home');
-    paths = projectPaths(f.cwd, home, true);
+    const workspace = join(home, 'demo.code-workspace');
+    writeFileSync(workspace, JSON.stringify({ folders: [{ path: f.cwd }] }));
+    paths = projectPaths(f.cwd, home, !independent, true,
+      { id: workspaceId(workspace), name: 'demo', roots: [f.cwd], file: workspace });
     mkdirSync(join(profile, 'User'), { recursive: true });
     mkdirSync(extensions);
     cpSync(official, join(extensions, 'openai.chatgpt-' + plugin.version), { recursive: true });
     execFileSync('unzip', ['-q', pkg.name + '-' + pkg.version + '.vsix', '-d', home]);
     renameSync(join(home, 'extension'), install);
-    installBridge(f.executable, plugin.version, join(install, 'dist/bridge.cjs'));
+    if (!independent) installBridge(f.executable, plugin.version, join(install, 'dist/bridge.cjs'));
     writeFileSync(join(profile, 'User/settings.json'), JSON.stringify({
-      'chatgpt.cliExecutable': launcher, 'chatgpt.openOnStartup': true, 'remoteCodex.executable': f.executable,
+      'chatgpt.cliExecutable': independent ? f.executable : launcher, 'chatgpt.openOnStartup': true, 'remoteCodex.executable': f.executable,
       'remoteCodex.checkForUpdates': false, 'workbench.startupEditor': 'none', 'workbench.tips.enabled': false,
       'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'extensions.autoCheckUpdates': false,
-      'extensions.autoUpdate': false, 'chat.disableAIFeatures': true, 'window.restoreWindows': 'none',
+      'extensions.autoUpdate': false, 'chat.disableAIFeatures': true, 'window.restoreWindows': 'none', 'window.dialogStyle': 'custom',
     }));
     const portFile = join(profile, 'DevToolsActivePort');
     proc = spawn(code, ['--user-data-dir', profile, '--extensions-dir', extensions, '--new-window', '--locale=en',
       '--disable-telemetry', '--disable-updates', '--skip-welcome', '--skip-release-notes', '--disable-gpu',
-      '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', f.cwd], {
+      '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', workspace], {
       cwd: home, stdio: 'ignore', env: { USER, LANG: 'C.UTF-8', HOME: home, CODEX_HOME: codexHome, PATH,
         DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR },
     });
     const port = await until(() => existsSync(portFile) && readFileSync(portFile, 'utf8').split('\n')[0], 'VS Code 启动');
     browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
-    page = browser.contexts()[0].pages()[0];
+    page = await until(() => browser.contexts().flatMap(context => context.pages())[0], 'VS Code 工作台窗口');
     page.setDefaultTimeout(15000);
     await page.locator('.monaco-workbench').waitFor();
     // 只信任本次生成的临时目录，兼容启动对话框和工作区信任编辑器两种呈现方式。
@@ -79,18 +85,58 @@ async function main() {
     };
     const sidebar = await frame('.ProseMirror[contenteditable=true]');
     const editor = sidebar.locator('.ProseMirror[contenteditable=true]').first();
-    f.setNext('answer');
-    const title = 'Real official sidebar to shared backend';
+    f.setNext(independent ? 'wait' : 'answer');
     await editor.fill(title);
     await editor.press('Enter');
+    if (independent) {
+      await f.waitRequest();
+      const image = join(f.cwd, '命令与历史折叠示例.png');
+      cpSync(join(__dirname, 'fixtures/示例.png'), image);
+      f.release(false, undefined, '离线执行完成\n\n[查看折叠效果](' + image + ')');
+    }
     await sidebar.getByText(/离线执行完成/).first().waitFor();
     const pid = serverPid();
-    assert.ok(pid, '官方侧栏必须通过隔离的常驻后台执行');
+    if (!independent) assert.ok(pid, '官方侧栏必须通过隔离的常驻后台执行');
     await page.keyboard.press('F1');
     await page.locator('.quick-input-widget input').first().fill('>Remote Codex: 在编辑器中打开聊天');
     await page.locator('.quick-input-list .monaco-list-row').filter({ hasText: '在编辑器中打开聊天' }).first().click();
     const workbench = await frame('#effortTrack');
-    await workbench.locator('button:visible').filter({ hasText: title }).first().click();
+    const open = async () => {
+      await workbench.locator('#history').click();
+      assert.equal(await workbench.locator('#quickCurrent').getAttribute('aria-selected'), 'true');
+      await workbench.locator('#quickList .recent').filter({ hasText: title }).click();
+    };
+    await open();
+    if (independent) {
+      const preview = async () => {
+        await workbench.getByRole('button', { name: '查看折叠效果' }).click();
+        await workbench.locator('#pictureViewer img').waitFor();
+        await workbench.locator('#closePicture').click();
+      };
+      await preview();
+      assert.ok(await workbench.locator('#prompt').isEnabled());
+      f.setNext('wait');
+      await editor.fill('Continue in the official sidebar');
+      await editor.press('Enter');
+      await f.waitRequest();
+      const answer = f.release();
+      await sidebar.getByText(answer).first().waitFor();
+      await open();
+      await workbench.locator('#timeline').getByText(answer).first().waitFor();
+      await workbench.locator('#timeline .history-turn > summary').click();
+      await preview();
+      const prompt = workbench.locator('#prompt');
+      const draft = '独立服务占用时不重复提交';
+      await prompt.fill(draft);
+      await prompt.press('Enter');
+      await workbench.locator('#shareThread').click();
+      await page.getByText('让官方 Codex 界面使用远端常驻服务？', { exact: true }).first().waitFor();
+      await page.keyboard.press('Escape');
+      assert.equal(await prompt.inputValue(), draft);
+      assert.equal(f.count, 2);
+      console.log('官方扩展', plugin.version, '独立模式下当前工作区可打开原会话和图片，标准侧栏仍可继续，刷新后两轮内容同步，写入冲突保留草稿');
+      return;
+    }
     await workbench.locator('#timeline .assistant').filter({ hasText: '离线执行完成' }).first().waitFor();
     const file = join(f.cwd, 'approved.txt');
     const cases = [[editor, workbench, '允许本次'], [workbench.locator('#prompt'), sidebar, 'Deny'],
@@ -109,7 +155,10 @@ async function main() {
       await Promise.all([officialButton.waitFor({ state: 'hidden' }), remoteButton.waitFor({ state: 'hidden' })]);
       // 仅拒绝命令时，后续模型请求必须继续。中断整轮或重复提交都会使请求次数不符。
       await until(() => f.count >= prior + 2, '审批后继续原轮');
-      await workbench.locator('#timeline .assistant').nth(index + 1).waitFor();
+      // 之前的轮次默认折叠，只在展开后才渲染正文。等待新一轮自己的回答。
+      const latest = workbench.locator('#timeline > section.turn').filter({ hasText: '审批测试 ' + label });
+      await latest.locator('.assistant').filter({ hasText: '离线执行完成' }).waitFor();
+      assert.equal(await workbench.locator('#timeline .history-turn').count(), index + 1);
       assert.equal(f.count, prior + 2);
       assert.equal(serverPid(), pid);
       assert.equal(existsSync(file), label === '允许本次');

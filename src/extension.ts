@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { visitChat, type Visit } from './chatVisit';
 import { officialEnabled, registerOfficial } from './official';
 import { launcher } from './runtime';
 import { legacyPage } from './history';
@@ -17,7 +18,7 @@ import { readLegacyUsage, type Usage } from './usage';
 import { findCodex, runnable } from './executable';
 import { connectTarget, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
 import { idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
-import { fileUri, windowProject } from './workspace';
+import { fileUri, sameProject, windowProject } from './workspace';
 
 type Preview = Extract<Answer, { type: 'preview' }>;
 type HistoryQuery = Extract<Query, { type: 'turnHistory' | 'entryHistory' }>;
@@ -58,15 +59,26 @@ class Workbench {
   private catalog = false;
   private panel?: vscode.WebviewPanel;
   private view?: vscode.WebviewView;
-  private client?: Client;
-  private target?: Target;
+  private homeClient?: Client;
+  private homeTarget?: Target;
+  private homeState?: State;
+  private visit?: Visit;
+  private navigating = false;
+  private get client() { return this.visit?.client ?? this.homeClient; }
+  private get target() { return this.visit?.target ?? this.homeTarget; }
+  private get state() { return this.visit?.state ?? this.homeState; }
+
+  private get canEnableOfficial() {
+    return process.platform === 'linux' && this.target?.kind === 'native' && !this.state?.shared &&
+      !!this.target.settings.bundled && !this.target.settings.shared;
+  }
   private scopeId?: string;
   private scopeKey?: string;
   private file?: vscode.Uri;
   private binding = 0;
-  private state?: State;
   private error = '';
   private upgrading = false;
+  private connection = 0;
   private generation = 0;
   private usageRequest?: Promise<Usage>;
   private incoming?: string;
@@ -155,21 +167,31 @@ class Workbench {
 
   private visibility(view: vscode.WebviewView | vscode.WebviewPanel) {
     this.reportPresence();
-    if (view.visible) this.update();
-    else this.snapshots.get(view.webview)?.clear();
+    if (!view.visible) return this.snapshots.get(view.webview)?.clear();
+    this.update();
+    this.refreshHistory();
+  }
+
+  /** 从标准侧栏切回来时重新读取已落盘的轮次。绑定原线程，避免迟到的刷新切换正在看的会话。 */
+  private refreshHistory() {
+    const state = this.state;
+    if (!state?.ready || state.shared || !state.historySnapshot || !state.threadId) return;
+    void this.client?.send({ type: 'refreshHistory', threadId: state.threadId }).catch(() => {
+      // 临时读取失败仍保留上次快照，用户可从历史列表重新打开。
+    });
   }
 
   /** 宿主的连接可在收起侧栏后继续存在。只有已初始化并且在屏幕上可见的聊天视图才算在线。
    *  同一窗口中的侧栏和编辑器共用连接，关闭其中一个时不能提前结算另一个面板里的审批。
    */
-  private reportPresence() {
+  private reportPresence(away = false) {
     const client = this.client;
     if (!client || !this.state?.supportsSettings) return;
-    const visible = [this.view, this.panel].some(v => v?.visible && this.snapshots.has(v.webview));
+    const visible = !away && [this.view, this.panel].some(v => v?.visible && this.snapshots.has(v.webview));
     const config = vscode.workspace.getConfiguration('remoteCodex');
     const seconds = config.get<number>('approvalTimeoutSeconds');
     const timeoutSeconds = Number.isInteger(seconds) && seconds! >= 1 && seconds! <= 3600 ? seconds! : 10;
-    const approvalMode = config.get('approvalMode') === 'automatic' && !this.state.shared ? 'automatic' : 'official';
+    const approvalMode = !this.visit && config.get('approvalMode') === 'automatic' && !this.state.shared ? 'automatic' : 'official';
     // 旧服务无法等待人工批准。升级前宁可拒绝一次，也不能在用户启用官方规则后自动授权。
     const decision = approvalMode === 'automatic' && config.get('defaultApproval') === 'accept' ? 'accept' : 'decline';
     const autoSelectMode = config.get('approvalAutoSelectMode') === 'model' ? 'model' : 'first';
@@ -185,7 +207,7 @@ class Workbench {
 
   private autoContext() {
     const setting = vscode.workspace.getConfiguration('remoteCodex').get<string>('ideContext', 'project');
-    return this.state?.supportsOfficialProtocol && vscode.workspace.isTrusted
+    return !this.visit && this.state?.supportsOfficialProtocol && vscode.workspace.isTrusted
       && (setting === 'includeMapped' || setting === 'project' && !this.mapped);
   }
 
@@ -195,7 +217,7 @@ class Workbench {
 
   private editorRoots(state = this.state) {
     const target = this.target;
-    if (!target) return [];
+    if (!target || this.visit) return [];
     return target.localRoots?.map((local, index) => ({
       local, execution: state?.workspace?.roots[index] ?? target.workspace!.roots[index],
     })) ?? [{ local: target.local, execution: state?.cwd ?? target.folder }];
@@ -222,9 +244,14 @@ class Workbench {
       folder: state?.cwd ?? this.target?.folder, hostPid: process.pid,
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution,
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
-      projectName: this.target?.workspace?.name ?? (vscode.workspace.workspaceFile ? vscode.workspace.name : undefined),
+      visiting: !!this.visit,
+      windowKey: JSON.stringify([this.homeTarget?.kind, this.homeTarget?.host, this.homeTarget?.distribution,
+        this.homeTarget?.workspace?.id ?? this.homeTarget?.local, this.homeTarget?.folder]),
+      homeRunning: this.visit ? this.homeState?.running : undefined,
+      projectName: this.target?.workspace?.name ?? (this.visit ? basename(this.visit.state.cwd) : vscode.workspace.workspaceFile ? vscode.workspace.name : undefined),
       targetHost: this.target?.host || state?.executionHost || this.target?.distribution || hostname(),
       shared: state?.shared ?? this.target?.settings.shared,
+      canEnableOfficial: this.canEnableOfficial,
       interaction: !state?.supportsOfficialProtocol ? '旧版服务' : state.automaticApprovals
         ? '工作台自动处理' : '官方规则',
       ideContext: this.autoContext() ? this.target?.workspace ? '当前工作区' : '当前目录' : '关闭',
@@ -285,7 +312,7 @@ class Workbench {
     const key = JSON.stringify(project?.workspace ?? project?.folder);
     if (key !== this.scopeKey) {
       this.scopeKey = key;
-      if (id !== this.scopeId) { this.scopeId = id; this.target = undefined; }
+      if (id !== this.scopeId) { this.scopeId = id; this.homeTarget = undefined; }
       // 等待新目标解析期间，旧目录的会话不得再接收消息。
       this.disconnect();
     } else if (!force && this.target && this.client) return this.update();
@@ -294,7 +321,7 @@ class Workbench {
       target = await this.resolveProject(project);
     } catch (e) {
       if (binding !== this.binding) return;
-      this.target = undefined;
+      this.homeTarget = undefined;
       this.disconnect();
       this.error = message(e);
       this.update();
@@ -303,7 +330,7 @@ class Workbench {
     if (binding !== this.binding) return;
     await this.context.workspaceState.update('folder', project?.workspace?.id ?? project?.folder);
     if (binding !== this.binding) return;
-    this.target = target;
+    this.homeTarget = target;
     await this.attach();
   }
 
@@ -315,38 +342,55 @@ class Workbench {
     return project.workspace ? resolveWorkspaceTarget(project.workspace, settings) : resolveTarget(project.folder, settings);
   }
 
-  private disconnect(upgrading = false) {
-    // 老连接的 close 事件可能在新连接建立后才到。代号防止它覆盖新视图。
+  private clearView() {
     this.generation++;
     this.lastPresence = '';
     this.usageRequest = undefined;
     this.previews.clear();
     this.previewPages = new WeakMap();
     this.historyPages = new WeakMap();
-    this.client?.dispose();
-    this.client = undefined;
-    this.state = undefined;
     this.error = '';
+  }
+
+  private disconnect(upgrading = false) {
+    this.connection++;
+    this.clearView();
+    this.visit?.client.dispose();
+    this.visit = undefined;
+    this.homeClient?.dispose();
+    this.homeClient = undefined;
+    this.homeState = undefined;
     this.upgrading = upgrading;
     this.update();
   }
 
+  private advanceHistory(previous: State | undefined, state: State) {
+    if (!state.ready || !previous || previous.threadId !== state.threadId) {
+      this.historyPages = new WeakMap();
+      return;
+    }
+    for (const view of [this.view, this.panel]) {
+      if (view) this.historyPages.get(view.webview)?.advance(previous.tasks, state.tasks);
+    }
+  }
+
   private async attach(upgradePid?: number, failed?: string): Promise<void> {
     this.disconnect(!!upgradePid && !failed);
-    const generation = this.generation;
+    const connection = this.connection;
     const target = this.target!;
     // 没有能力标志的老服务仍然可能在运行。让它完成任务和审批，收到空闲快照后再切换。
     // 每次连接只尝试一次，避免旧 SSH 中转不认识升级参数时循环重连。
     let attempted = upgradePid;
     const accept = (state: State) => {
-      if (generation !== this.generation) return;
-      if (!state.ready || this.state?.threadId !== state.threadId) this.historyPages = new WeakMap();
-      else if (this.state) {
-        for (const view of [this.view, this.panel]) {
-          if (view) this.historyPages.get(view.webview)?.advance(this.state.tasks, state.tasks);
-        }
+      if (connection !== this.connection) return;
+      if (this.visit) {
+        const previous = this.homeState?.running;
+        this.homeState = state;
+        if (JSON.stringify(previous) !== JSON.stringify(state.running)) this.update();
+        return;
       }
-      this.state = state;
+      this.advanceHistory(this.homeState, state);
+      this.homeState = state;
       if (state.ready) {
         this.upgrading = false;
         if (needsServiceUpgrade(state, this.mapped, target.settings.shared) && idleForUpgrade(state)) {
@@ -367,20 +411,22 @@ class Workbench {
     };
     try {
       const client = await connectTarget(target, accept, () => {
-        if (generation !== this.generation) return;
-        this.client = undefined;
+        if (connection !== this.connection) return;
+        const notice = this.homeState?.notice;
+        this.homeClient = undefined;
+        this.homeState = undefined;
+        if (this.visit) return;
         this.upgrading = false;
-        this.error = this.state?.notice || '连接已断开。请重新连接以核对任务状态。';
-        this.state = undefined;
+        this.error = notice || '连接已断开。请重新连接以核对任务状态。';
         this.update();
       }, false, __dirname, failed ? undefined : upgradePid);
-      if (generation !== this.generation) client.dispose();
+      if (connection !== this.connection) client.dispose();
       else {
-        this.client = client;
+        this.homeClient = client;
         if (this.state) accept(this.state);
       }
     } catch (e) {
-      if (generation !== this.generation) return;
+      if (connection !== this.connection) return;
       // 例如用户指定的 CLI 已经被移走。重新加入仍可用的旧服务，保留原来的设置和对话。
       if (upgradePid && !failed) return this.attach(upgradePid, '常驻服务升级未完成，' + message(e));
       this.upgrading = false;
@@ -392,6 +438,73 @@ class Workbench {
   private selectionKey(path: string) {
     const actual = realpathSync(path);
     return ['load', vscode.env.remoteName, hostname(), process.platform === 'win32' ? actual.toLowerCase() : actual].join('|');
+  }
+
+  /** 窗口工程始终是“当前工作区”。查看其他工程时只切换对话连接，不重载 VS Code。 */
+  private showVisit(next?: Visit, error = '') {
+    if (!this.visit && next) this.reportPresence(true);
+    const previous = this.visit;
+    this.visit = next;
+    previous?.client.dispose();
+    this.clearView();
+    this.error = error;
+    this.reportPresence();
+    this.update();
+  }
+
+  private async openChat(threadId: string | null) {
+    const home = this.homeClient;
+    const target = this.homeTarget;
+    if (!home || !target || !this.homeState?.ready) throw new Error('当前工作区已断开，请重新连接。');
+    if (this.navigating) throw new Error('正在打开会话，请稍候。');
+    this.navigating = true;
+    const current = () => this.homeClient === home && this.homeState?.ready;
+    try {
+      if (!threadId) {
+        await home.send({ type: 'switch', threadId: null });
+        if (current()) this.showVisit();
+        return;
+      }
+      const location = await home.send({ type: 'locate', threadId });
+      if (!current() || location?.type !== 'locate' || location.threadId !== threadId) throw new Error('历史记录已失效。');
+      if (sameProject(this.homeState, location)) {
+        await home.send({ type: 'switch', threadId });
+        if (current() && this.visit) this.showVisit();
+        return;
+      }
+      if (this.visit && sameProject(this.visit.state, location)) {
+        const client = this.visit.client;
+        await client.send({ type: 'browse', cursor: null, find: threadId });
+        if (current() && client === this.client) await client.send({ type: 'switch', threadId });
+        return;
+      }
+      const next = await visitChat(target, location, (visit, previous) => {
+        if (this.visit !== visit) return;
+        this.advanceHistory(previous, visit.state);
+        this.reportPresence();
+        this.update();
+      }, visit => {
+        if (this.visit === visit) this.showVisit(undefined, '会话连接已断开，已返回当前工作区。');
+      });
+      if (!current()) next.client.dispose();
+      else this.showVisit(next);
+    } finally { this.navigating = false; }
+  }
+
+  private async quickPage(webview: vscode.Webview, requestId: number, cursor: string | null, all: boolean) {
+    const client = this.homeClient;
+    const generation = this.generation;
+    const reply = (result: object) => {
+      if (generation === this.generation)
+        void webview.postMessage({ type: 'chatHistory', requestId, all, ...result });
+    };
+    try {
+      if (!client || !this.homeState?.ready) throw new Error('当前工作区已断开，请重新连接。');
+      if (all && !this.homeState.supportsAllChats) throw new Error('当前服务升级后可查看全部工作区。');
+      const page = await client.send({ type: 'browse', cursor, all });
+      if (page?.type !== 'page' || !!page.all !== all) throw new Error('无法读取会话列表。');
+      reply({ rows: page.rows, next: page.next });
+    } catch (e) { reply({ error: message(e) }); }
   }
 
   /** 全局浏览可以跨项目，写入操作必须在原项目的受信任工作区里发生。
@@ -461,7 +574,7 @@ class Workbench {
     const client = this.client;
     if (!threadId || !client || !this.state?.ready) return;
     this.incoming = undefined;
-    if (this.state.threadId === threadId && this.state.model) return;
+    if (this.state.threadId === threadId && this.state.model && !this.state.historySnapshot) return;
     // 由目标工程重新从自己的 Codex 存储核对该线程，不会中断原会话。
     void client.send({ type: 'browse', cursor: null, find: threadId }).then(answer => {
       if (answer?.type !== 'page' || !answer.rows.some(row => row.id === threadId))
@@ -567,7 +680,7 @@ class Workbench {
       }
       if (data.type === 'picture') return this.picture(data as Record<string, unknown>, webview);
       // 网页只能引用已有的图片或文件变更，不能绕过记录核对，直接让执行端读取任意路径。
-      if (data.type === 'image' || data.type === 'entryImage' || data.type === 'changeText') return;
+      if (data.type === 'image' || data.type === 'entryImage' || data.type === 'changeText' || data.type === 'locate') return;
     }
     if (validQuery(data) && data.type === 'usage') {
       if (!('requestId' in data) || !Number.isSafeInteger(data.requestId)) return;
@@ -581,6 +694,8 @@ class Workbench {
       return;
     }
     if (data === 'editor') return this.openEditor();
+    if (data === 'enableOfficial' && this.canEnableOfficial)
+      return vscode.commands.executeCommand('remoteCodex.enableOfficial');
     if (data === 'permissionsHelp')
       return vscode.env.openExternal(vscode.Uri.parse('https://learn.chatgpt.com/docs/permission-modes'));
     if (data === 'settings' || data === 'approvalSettings') {
@@ -620,10 +735,17 @@ class Workbench {
       this.snapshots.get(webview)?.clear();
       this.snapshots.set(webview, new Snapshots(snapshot => webview.postMessage(snapshot)));
       this.reportPresence();
+      this.refreshHistory();
       return this.update();
     }
     if (data === 'reconnect') return this.bindProject(true);
     if (!this.client || !this.state?.ready) throw new Error('常驻服务尚未就绪');
+    if (typeof data === 'object' && data && 'type' in data && data.type === 'openHistory' &&
+        'threadId' in data && typeof data.threadId === 'string' && data.threadId && data.threadId.length <= 256) {
+      await this.openChat(data.threadId);
+      void webview.postMessage({ type: 'switched' });
+      return;
+    }
     if (typeof data === 'object' && data && 'type' in data && data.type === 'openOwner'
       && 'threadId' in data && typeof data.threadId === 'string') {
       await this.openOwner(data.threadId);
@@ -634,6 +756,9 @@ class Workbench {
       return this.diff.open(this.previewPages.get(webview), this.historyState(this.state, webview), data, this.target, this.client);
     }
     if (validQuery(data)) {
+      if (data.type === 'browse' && 'requestId' in data && typeof data.requestId === 'number' && Number.isSafeInteger(data.requestId))
+        return this.quickPage(webview, data.requestId, data.cursor, !!data.all);
+      if (data.type === 'browse' && data.all) return;
       const generation = this.generation;
       const client = this.client;
       const state = this.state;
@@ -697,6 +822,12 @@ class Workbench {
     }
     // 停止常驻进程只能走 VS Code 原生命令和确认框，不接受网页指令。
     if (!validAction(data) || data.type === 'stop') throw new Error('无效的工作台操作');
+    if (this.navigating) throw new Error('正在打开会话，请稍候。');
+    if (data.type === 'switch' && data.threadId === null && this.visit) {
+      await this.openChat(null);
+      void webview.postMessage({ type: 'switched' });
+      return;
+    }
     const client = this.client;
     if (!this.state.supportsAdd && (data.type === 'goal' || 'plan' in data || 'attachments' in data))
       throw new Error('请在任务完成后重启工程的常驻服务，再使用添加功能。');

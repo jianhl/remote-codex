@@ -89,6 +89,57 @@ async function run() {
     const frame = await wait(async () => {
       for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0)) return f;
     }, 'Remote Codex Webview');
+    if (legacy === 'history') {
+      const history = frame.getByRole('button', { name: '查看历史记录' });
+      const tabs = frame.locator('#quickTabs');
+      const rows = frame.locator('#quickList .recent');
+      const prompt = frame.locator('#prompt');
+      const count = () => browser.contexts().flatMap(c => c.pages()).length;
+      const original = count();
+      await frame.locator('#timeline').getByText('当前工作区任务已完成').waitFor();
+      await prompt.fill('留在原聊天的草稿');
+      await history.click();
+      await rows.filter({ hasText: '当前工作区任务' }).waitFor();
+      assert.equal(await rows.count(), 1);
+      await tabs.getByText('全部工作区').click();
+      await rows.filter({ hasText: '其他工作区任务' }).waitFor();
+      assert.equal(await rows.count(), 2);
+      await rows.filter({ hasText: '其他工作区任务' }).click();
+      await frame.locator('#timeline').getByText('其他工作区任务已完成').waitFor();
+      assert.equal(await frame.locator('#library').isVisible(), false);
+      assert.equal(count(), original);
+      assert.equal(await prompt.inputValue(), '');
+      for (const name of ['查看折叠效果', '查看展开效果']) {
+        await frame.getByRole('button', { name, exact: true }).click();
+        const viewer = frame.locator('#pictureViewer');
+        await viewer.waitFor();
+        assert.equal(await viewer.locator('span').innerText(), name);
+        await wait(() => viewer.locator('img').evaluate(img => img.complete && img.naturalWidth === 960), name);
+        await frame.locator('#closePicture').click();
+      }
+      console.log(mode, '跨工作区历史的两条中文图片链接均可打开原图');
+      await prompt.fill('继续原会话');
+      await prompt.press('Enter');
+      await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor();
+      await history.click();
+      assert.equal(await tabs.getByText('当前工作区').getAttribute('aria-selected'), 'true');
+      await rows.filter({ hasText: '当前工作区任务' }).waitFor();
+      assert.equal(await rows.count(), 1);
+      await rows.first().click();
+      await frame.locator('#timeline').getByText('当前工作区任务已完成').waitFor();
+      assert.equal(await prompt.inputValue(), '留在原聊天的草稿');
+      await history.click();
+      await tabs.getByText('全部工作区').click();
+      await rows.filter({ hasText: '其他工作区任务' }).click();
+      await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor();
+      await frame.locator('#new').click();
+      await frame.locator('#recent').getByText('当前工作区任务', { exact: true }).waitFor();
+      assert.equal(await prompt.inputValue(), '');
+      assert.equal(await frame.locator('#recent').getByText('其他工作区任务').count(), 0);
+      assert.equal(count(), original);
+      console.log(mode, '真实 VS Code 原面板直接打开跨工作区会话、继续执行、切回和草稿隔离通过');
+      return;
+    }
     if (legacy === 'context') {
       // 从真实文本编辑器转到侧栏，确保 VS Code 的选区、焦点和标签事件均到达扩展宿主。
       for (const [name, marker] of [['two.ts', 'second-tab-marker'], ['one.ts', 'ide-selection-marker']]) {

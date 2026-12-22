@@ -31,9 +31,29 @@ test('禁止 HTML 注入、危险链接、代码块加载和外部图片下载',
   const doc = parse('<script>alert(1)</script>\n\n<img src=x onerror=x>\n\n[文本](command:run)\n\n' +
     '~~~md\n![代码](x.png)\n~~~\n\n![跟踪](https://example.org/test.png)\n\n[文件](file:///tmp/a.png)');
   assert.doesNotMatch(doc.html, /<script|<img|href="(?:command|file):|https:\/\/example/);
-  assert.equal(doc.pictures.length, 1);
+  assert.equal(doc.pictures.length, 2);
+  assert.equal(doc.pictures[1].source, 'file:///tmp/a.png');
   await assert.rejects(readProjectImage(__dirname, doc.pictures[0].source), /当前工程/);
   assert.match(parse('[正常网页](https://example.org)').html, /href="https:\/\/example.org/);
+});
+
+test('本地图片文字链接和内嵌图片统一编号，保留链接文字，外部网页仍按普通链接处理', async () => {
+  const text = '[查看**折叠**效果](<test/fixtures/示例.png>) · ![缩略图](test/fixtures/示例.png) · ' +
+    '[查看展开效果](<./截图/带 空格.JPG?x=1#p>) [网页](https://example.org/test.png) ' +
+    '[文档](README.md) [外部](//example.org/test.png) [图片](command:open.png) ' +
+    '[![内部图片](test/fixtures/示例.png)](full.png)';
+  const result = parse(text);
+  assert.deepEqual(result.pictures.map(item => item.alt), ['查看折叠效果', '缩略图', '查看展开效果', '内部图片']);
+  assert.match(result.html, /data-index="0">查看<strong>折叠<\/strong>效果<\/button>/);
+  assert.match(result.html, /data-index="2">查看展开效果<\/button>/);
+  assert.match(result.html, /href="https:\/\/example.org\/test.png"/);
+  assert.doesNotMatch(result.html, /fixtures|href="(?:command|\/\/)|href="README/);
+  const state = { cwd: join(__dirname, '..'), threadId: 'thread', tasks: [{ id: 'turn', status: 'completed',
+    entries: [{ id: 'reply', kind: 'assistant', text }] }] } as State;
+  const request = { threadId: 'thread', turnId: 'turn', entryId: 'reply', index: 0, source: '/fake.png' };
+  const src = pictureSource(state, state, { ...request, preview: true });
+  assert.equal((await readProjectImage(state.cwd, src)).base64, source.toString('base64'));
+  assert.equal(decodeURIComponent(pictureSource(state, undefined, { ...request, index: 2 })), './截图/带 空格.JPG?x=1#p');
 });
 
 test('网页只能取真实回复中的图片，拒绝手填路径、其他会话和异工程预览', () => {

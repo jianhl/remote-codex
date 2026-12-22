@@ -61,7 +61,7 @@ function finish(res: ServerResponse, approval: boolean, patch?: string, ask = fa
   return text;
 }
 
-export async function createFixture() {
+export async function createFixture(officialTitle?: string) {
   const windows = process.platform === 'win32';
   const cli = findCodex({ setting: process.env.RC_CODEX });
   const dir = mkdtempSync(join(homedir(), '.remote-codex-test-'));
@@ -86,6 +86,13 @@ export async function createFixture() {
     for await (const chunk of req) chunks.push(chunk);
     if (!req.headers['content-encoding']) {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      // 官方侧栏会并行请求会话标题。单独答复，避免它消耗为用户消息准备的响应或审批。
+      if (officialTitle && body.text?.format?.schema?.properties?.title) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        sse(res, { type: 'response.created', response: { id: 'resp_' + randomUUID(), status: 'in_progress' } });
+        finish(res, false, undefined, false, JSON.stringify({ title: officialTitle, description: officialTitle }));
+        return;
+      }
       lastModel = { model: body.model, effort: body.reasoning?.effort, tier: body.service_tier };
       // 只检查内置模式和测试文件是否真的抵达模型端，避免把请求内容写入日志。
       const input = JSON.stringify(body.input);

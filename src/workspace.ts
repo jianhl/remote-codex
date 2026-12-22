@@ -42,6 +42,13 @@ export function sameProject(a: ProjectLocation, b: ProjectLocation) {
   return a.workspace || b.workspace ? a.workspace?.id === b.workspace?.id : a.cwd === b.cwd;
 }
 
+/** 标准插件没有 Remote Codex 的工作区索引。按当前窗口的实际根目录发现 VS Code 会话，
+ * 不覆盖已有的工作区绑定，也不把同名前缀目录、子目录或其他工作区的根作为授权依据。 */
+export function threadWorkspace(thread: { id: string; cwd: string; source?: string },
+  owners: ReadonlyMap<string, WorkspaceScope>, current?: WorkspaceScope) {
+  return owners.get(thread.id) ?? (thread.source === 'vscode' && current?.roots.includes(thread.cwd) ? current : undefined);
+}
+
 export function fileUri(uri?: Uri): uri is Uri {
   return uri?.scheme === 'file' || uri?.scheme === 'vscode-remote';
 }
