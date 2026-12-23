@@ -1,8 +1,15 @@
-import { AppServer, type Rpc, type WireTurn } from './rpc';
+import { AppServer, clientName, type Rpc, type WireTurn } from './rpc';
 import type { Answer, Query } from './protocol';
-import { threadWorkspace, type WorkspaceScope } from './workspace';
+import type { WorkspaceScope } from './workspace';
+
+// 两种客户端的 source 都可能是 vscode。按实际初始化标识核验，未报告标识的旧版
+// 只能在独立目录里读非 vscode 记录，不能按工程路径推断为本扩展的会话。
+export function isRemoteThread(thread: { source?: string; originator?: string | null }) {
+  return thread.originator === clientName || (thread.source !== 'vscode' && !/vscode/i.test(thread.originator ?? ''));
+}
 
 interface ListedThread {
+  originator?: string | null;
   id: string; cwd: string; recencyAt?: number | null; updatedAt: number; name?: string; preview: string;
   source: string; status: { type: string };
 }
@@ -10,7 +17,6 @@ type Page = { data: ListedThread[]; nextCursor: string | null };
 interface WorkspaceFilter {
   id?: string;
   owners: ReadonlyMap<string, WorkspaceScope>;
-  current?: WorkspaceScope;
 }
 
 /** 时间统一用毫秒返回给前端。0 表示没有可核对的提交，不能把访问时间显示为“刚刚”。 */
@@ -77,20 +83,17 @@ export class History {
   async list(cursor: string | null, cwd?: string, find?: string, scope?: WorkspaceFilter): Promise<Page> {
     const limit = cwd || scope ? 30 : 100;
     const ids = scope?.id ? [...scope.owners].flatMap(([id, owner]) => owner.id === scope.id ? [id] : []) : undefined;
-    const roots = scope?.id && scope.id === scope.current?.id ? scope.current.roots : undefined;
-    if (!roots && ids && (!ids.length || find && !ids.includes(find))) return { data: [], nextCursor: null };
-    // 当前工作区可能同时包含有索引的线程和标准插件刚创建的线程。不能用索引白名单限制查询。
-    // 有旧绑定时仍须能找到已移除根目录下的历史，使用同一条全局时间游标过滤。
-    const included = find ? [find] : !roots && ids && ids.length <= 100 ? ids : undefined;
-    const filter = cwd ?? (!ids?.length && roots?.length === 1 ? roots[0] : undefined);
+    if (ids && (!ids.length || find && !ids.includes(find))) return { data: [], nextCursor: null };
+    // 工作区仅列出本工作台登记的线程，移除根目录后仍可按原绑定查询。
+    const included = find ? [find] : ids && ids.length <= 100 ? ids : undefined;
     const fetch = (token: string | null, native: boolean) => this.rpc.request<Page>('thread/list', {
-      ...(filter ? { cwd: filter } : {}), ...(included ? { includedThreadIds: included } : {}), archived: false,
+      ...(cwd ? { cwd } : {}), ...(included ? { includedThreadIds: included } : {}), archived: false,
       sortKey: native ? 'recency_at' : 'created_at', sortDirection: 'desc',
       sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
       modelProviders: [], limit: native ? limit : 100, cursor: token,
     });
-    const allowed = (t: ListedThread) => (!cwd || t.cwd === cwd) && (!find || t.id === find)
-      && (!scope || threadWorkspace(t, scope.owners, scope.current)?.id === scope.id);
+    const allowed = (t: ListedThread) => isRemoteThread(t) && (!cwd || t.cwd === cwd) && (!find || t.id === find)
+      && (!scope || scope.owners.get(t.id)?.id === scope.id);
     if (!this.legacy) {
       // 新版 App Server 在用户提交时更新 recencyAt。用同一字段在服务端排序和分页，
       // 避免打开旧记录、长任务结束后把上一页的最后一条挤到下一页。

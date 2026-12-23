@@ -1,4 +1,5 @@
 import { inlineImage, readProjectImage, readRecordedImage } from './images';
+import { isRemoteThread } from './history';
 import { createMarkdown } from './markdown';
 import { savedView } from './savedView';
 import type { Entry, Query } from './protocol';
@@ -76,9 +77,10 @@ export async function readLegacyItem(executable: string, cwd: string, query: Ima
   const rpc = new AppServer(executable, cwd, () => {}, () => {});
   try {
     await rpc.initialize(8000);
-    const { thread } = await rpc.request<{ thread: { id: string; cwd: string } }>(
+    const { thread } = await rpc.request<{ thread: { id: string; cwd: string; source?: string; originator?: string } }>(
       'thread/read', { threadId: query.threadId, includeTurns: false }, 8000);
-    if (thread.id !== query.threadId || !roots.includes(thread.cwd)) throw new Error('图片不属于该会话的工程');
+    if (!isRemoteThread(thread) || thread.id !== query.threadId || !roots.includes(thread.cwd))
+      throw new Error('图片不属于该会话的工程');
     return await readEntryImage(rpc, query, thread.cwd, roots);
   } finally { rpc.close(); }
 }

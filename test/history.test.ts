@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { History } from '../src/history';
 import { resolveLastTurn } from '../src/historySync';
 import type { Task } from '../src/protocol';
-import type { Rpc } from '../src/rpc';
+import { clientName, type Rpc } from '../src/rpc';
 
 const thread = (id: string, updatedAt: number, recencyAt?: number) => ({
   id, cwd: '/demo', status: { type: 'idle' }, source: 'cli', preview: id, updatedAt, recencyAt,
@@ -12,6 +12,20 @@ function mock(request: (name: string, params: Record<string, unknown>) => object
   return { request: async <T>(method: string, params: object) =>
     request(method, params as Record<string, unknown>) as T, reply() {}, unsupported() {} };
 }
+
+test('相同工程的 VS Code 会话只接受 Remote Codex 客户端标识，不探查其他会话的轮次', async () => {
+  const history = new History(mock(method => {
+    equal(method, 'thread/list');
+    return { data: [
+      { ...thread('ours', 1, 1), source: 'vscode', originator: clientName },
+      { ...thread('other', 3), source: 'vscode', originator: 'codex_vscode' },
+      { ...thread('unmarked', 4), source: 'appServer', originator: 'codex_vscode' },
+      { ...thread('unknown', 2), source: 'vscode' },
+    ], nextCursor: null };
+  }));
+  deepEqual((await history.browse('/demo', null)).rows.map(row => row.id), ['ours']);
+  deepEqual((await history.list(null, undefined, 'other')).data, []);
+});
 
 test('只推断没有结束信息的最后一轮，证据不足时保留未知状态', async () => {
   const last: Task = { id: 'turn', status: 'interrupted', entries: [] };

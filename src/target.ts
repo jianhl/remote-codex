@@ -4,11 +4,10 @@ import { isAbsolute, join, posix, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { name, publisher } from '../package.json';
 import { Client } from './client';
-import { findCodex } from './executable';
+import { findCodex, selectCodex } from './executable';
 import { inlineImage, type ImageReply } from './images';
 import { readLegacyItem, type ImageQuery } from './itemImages';
 import { projectPaths } from './paths';
-import { bridgeForProject, launcher } from './runtime';
 import type { State } from './protocol';
 import { directory, workspaceId, type WorkspaceScope } from './workspace';
 
@@ -24,9 +23,8 @@ export interface Preferences {
   distribution?: string;
   mappings?: Mapping[];
   executable?: string;
-  bundled?: string;
+  bundled?: string; // 当前 VS Code 宿主的安装位置，不传给其他执行主机。
   sshConfig?: string;
-  shared?: boolean;
   analytics?: boolean;
 }
 
@@ -155,15 +153,19 @@ elif [ -n "$3" ]; then
 else
   relay=$(ls -1v "$HOME"/.vscode-server/extensions/${publisher}.${name}-*/dist/relay.cjs 2>/dev/null | tail -n 1)
 fi
-if [ ! -f "$relay" ]; then echo '目标缺少 relay.cjs，请在 SSH 主机安装 Remote Codex 0.1.8 或更高版本，或配置 relayPath。' >&2; exit 12; fi
+if [ ! -f "$relay" ]; then echo '目标缺少 relay.cjs，请在执行主机安装新版 Remote Codex，或配置 relayPath。' >&2; exit 12; fi
+if [ "$2" = ssh ] && [ -z "$3" ] && [ ! -f "$(dirname "$relay")/terminalStart.cjs" ]; then
+  echo '执行端版本过旧，请将该主机的 Remote Codex 更新到 0.1.26 或以上版本。' >&2; exit 13
+fi
 exec "$node_bin" "$relay" "$1"`;
 const encode = (text: string) => Buffer.from(text).toString('base64');
 
 export function relayCommand(target: Target, stop: boolean, bundle: string, upgradePid?: number, picture?: ImageQuery) {
   const { kind, folder, settings } = target;
-  // 旧中转不认识单次查询。不给它正常连接所需的 folder，避免误启动常驻服务。
-  const payload = encode(JSON.stringify({ ...(picture ? { picture, pictureFolder: folder } : { folder }),
+  // 新旧中转不能互用。不给旧中转传入它识别的目录字段，避免它启动或连接旧版后台。
+  const payload = encode(JSON.stringify({ remoteCodexFolder: folder, picture,
     convert: target.convert, stop, upgradePid, analytics: settings.analytics,
+    terminalStart: !stop && !picture && process.env.REMOTE_CODEX_TERMINAL_START === '1' || undefined,
     workspace: target.workspace,
     executable: settings.executable?.startsWith('/') ? settings.executable : undefined }));
   if (kind === 'wsl') return wslCommand(target, bootstrap, payload, 'wsl', encode(bundle));
@@ -183,8 +185,7 @@ export async function loadItemPicture(target: Target, client: Client, state: Sta
         !/^(只显示当前工程内的图片$|ENOENT:|ENOTDIR:)/.test(error.message)) throw error;
   }
   if (target.kind === 'native') {
-    const { executable, bundled } = target.settings;
-    const cli = findCodex({ setting: executable, bundled, preferBundled: true });
+    const cli = findCodex({ setting: target.settings.executable, bundled: target.settings.bundled, bundleDir: bundle });
     return readLegacyItem(cli, state.cwd, query, state.workspace?.roots ?? [state.cwd]);
   }
   const command = relayCommand(target, false, join(bundle, 'relay.cjs'), undefined, query);
@@ -227,7 +228,6 @@ export function portCommand(target: Target, host: string, port: number) {
 /** 中转仅在首份真实快照抵达时算连接成功。失败不会自动改投另一台主机或重发操作。 */
 export async function connectTarget(target: Target, onState: (state: State) => void, onClose: () => void,
   stop = false, bundleDir = __dirname, upgradePid?: number): Promise<Client> {
-  if (!target.workspace) return openTarget(target, onState, onClose, stop, bundleDir, upgradePid);
   let latest: State | undefined;
   let accepted = false;
   const connection = await openTarget(target, state => {
@@ -235,11 +235,13 @@ export async function connectTarget(target: Target, onState: (state: State) => v
     else latest = state;
   }, () => { if (accepted) onClose(); }, stop, bundleDir, upgradePid);
   try {
-    if (latest && latest.workspace?.id !== target.workspace.id)
+    if (!latest?.isolated)
+      throw new Error('执行端尚未隔离会话，请先更新执行端的 Remote Codex 后重连。');
+    if (target.workspace && latest.workspace?.id !== target.workspace.id)
       throw new Error('执行端尚未支持 VS Code 工作区，请更新该主机上的 Remote Codex。');
-    if (!stop) await connection.send({ type: 'workspace', workspace: target.workspace });
+    if (!stop && target.workspace) await connection.send({ type: 'workspace', workspace: target.workspace });
     accepted = true;
-    if (latest) onState(latest);
+    onState(latest);
     return connection;
   } catch (error) {
     connection.dispose();
@@ -251,10 +253,9 @@ async function openTarget(target: Target, onState: (state: State) => void, onClo
   stop: boolean, bundleDir: string, upgradePid?: number): Promise<Client> {
   const { settings, local } = target;
   if (target.kind === 'native') {
-    const bridge = settings.shared ? launcher : bridgeForProject(settings.executable);
-    const paths = projectPaths(local, undefined, !!bridge, true, target.workspace);
+    const paths = projectPaths(local, undefined, true, target.workspace);
     return Client.connect(paths, onState, onClose, stop ? undefined : () => ({
-      executable: bridge ?? findCodex({ setting: settings.executable, bundled: settings.bundled, preferBundled: true }),
+      ...selectCodex({ setting: settings.executable, bundled: settings.bundled, bundleDir }),
       analytics: settings.analytics,
       agentFile: join(bundleDir, 'agent.cjs'),
     }), upgradePid);

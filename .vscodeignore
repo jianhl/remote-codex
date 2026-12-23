@@ -5,8 +5,8 @@
 !LICENSE
 !dist/extension.cjs
 !dist/agent.cjs
-!dist/bridge.cjs
 !dist/relay.cjs
+!dist/terminalStart.cjs
 !dist/THIRD_PARTY.txt
 !media/index.html
 !media/icon.png

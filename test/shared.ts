@@ -1,7 +1,7 @@
 /** 三个独立入口保持同时在线。真实 CLI 的回答、审批和追加事件必须到达同一个任务。 */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { projectPaths } from '../src/paths';
@@ -19,6 +19,12 @@ async function main() {
   const paths = projectPaths(f.cwd);
   const ssh = await sshTransport(f.dir);
   const dist = join(__dirname, '../dist');
+  // 两个非登录入口只通过精简 PATH 查找测试 CLI，使用同一存储，SSH 通过目录别名进入。
+  writeFileSync(join(f.dir, 'relay.cjs'), 'process.env.REMOTE_CODEX_HOME = ' + JSON.stringify(process.env.REMOTE_CODEX_HOME)
+    + '; process.env.PATH = ' + JSON.stringify(f.dir + ':/usr/bin:/bin')
+    + '; require(' + JSON.stringify(join(dist, 'relay.cjs')) + ');');
+  const alias = join(f.dir, 'ssh-project');
+  symlinkSync(f.cwd, alias);
   const windows = (file: string) => execFileSync('wslpath', ['-w', file], { encoding: 'utf8' }).trim();
   const clients: Client[] = [];
   const states: State[] = [];
@@ -35,9 +41,19 @@ async function main() {
     }
   };
   const native = selectTarget(f.cwd, { executable: f.executable }, false, false);
-  const mapped = selectTarget(f.dir, { sshConfig: ssh.clientConfig, executable: f.executable,
-    mappings: [{ localFolder: f.dir, remoteFolder: f.cwd, sshHost: 'test-shared',
-      relayPath: join(dist, 'relay.cjs') }] }, false, false);
+  const mapped = selectTarget(f.dir, { sshConfig: ssh.clientConfig,
+    mappings: [{ localFolder: f.dir, remoteFolder: alias, sshHost: 'test-shared',
+      relayPath: join(f.dir, 'relay.cjs') }] }, false, false);
+  const viaSSH = (n: number) => connect(n, mapped);
+  const viaWSL = (n: number) => connect(n, selectTarget(windows(f.cwd),
+    { distribution: process.env.WSL_DISTRO_NAME }, true, true), windows(f.dir));
+  const stop = async () => {
+    const pid = states[0].pid;
+    await clients[0].send({ type: 'stop' });
+    await until(() => !existsSync('/proc/' + pid), '停止试验服务');
+    for (const client of clients) client.dispose();
+    states.length = clients.length = 0;
+  };
   try {
     await connect(0, native);
     const catalog = await clients[0].send({ type: 'models' });
@@ -49,9 +65,8 @@ async function main() {
     await f.waitRequest();
     const { pid, threadId, turnId } = states[0];
     assert.ok(threadId && turnId);
-    await connect(1, mapped);
-    await connect(2, selectTarget(windows(f.cwd), { distribution: process.env.WSL_DISTRO_NAME,
-      executable: f.executable }, true, true), windows(dist));
+    await viaSSH(1);
+    await viaWSL(2);
     await until(() => all(s => s.connections === 3 && s.turnId === turnId), '三条连接收到同一轮次');
     agree();
     assert.ok(all(s => s.model === model.id && s.effort === 'max' && s.serviceTier === 'priority'));
@@ -107,8 +122,22 @@ async function main() {
     assert.equal(states[2].pid, pid);
     assert.equal(states[2].threadId, threadId);
     console.log('发起端关闭后其他两端并发审批，仅一次生效；重新接入同一个后台和会话');
-    await clients[0].send({ type: 'stop' });
-    await until(() => !existsSync('/proc/' + pid), '停止试验服务');
+    await stop();
+
+    // 模拟主机重启后套接字和进程都不存在。任一入口都能先启动，后加入的窗口无需自己的 CLI。
+    const count = f.count;
+    for (const [first, second] of [[viaSSH, viaWSL], [viaWSL, viaSSH]]) {
+      await first(0);
+      await Promise.all([second(1), connect(2, { ...native, settings: { executable: join(f.dir, 'missing-cli') } })]);
+      await until(() => all(s => s.connections === 3 && s.ready), '冷启动后三端就绪');
+      agree();
+      assert.equal(states[0].cwd, paths.cwd);
+      assert.equal(states[0].threadId, threadId);
+      assert.ok(states[0].codexPid);
+      assert.equal(f.count, count);
+      console.log(first === viaSSH ? 'SSH' : 'WSL', '先启动，三端共用服务', states[0].pid, '和 Codex', states[0].codexPid, '，原会话未重发');
+      await stop();
+    }
   } finally {
     for (const client of clients) client?.dispose();
     if (states[0] && existsSync(paths.socket)) {

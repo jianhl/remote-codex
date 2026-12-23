@@ -61,7 +61,7 @@ function finish(res: ServerResponse, approval: boolean, patch?: string, ask = fa
   return text;
 }
 
-export async function createFixture(officialTitle?: string) {
+export async function createFixture() {
   const windows = process.platform === 'win32';
   const cli = findCodex({ setting: process.env.RC_CODEX });
   const dir = mkdtempSync(join(homedir(), '.remote-codex-test-'));
@@ -86,13 +86,6 @@ export async function createFixture(officialTitle?: string) {
     for await (const chunk of req) chunks.push(chunk);
     if (!req.headers['content-encoding']) {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      // 官方侧栏会并行请求会话标题。单独答复，避免它消耗为用户消息准备的响应或审批。
-      if (officialTitle && body.text?.format?.schema?.properties?.title) {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        sse(res, { type: 'response.created', response: { id: 'resp_' + randomUUID(), status: 'in_progress' } });
-        finish(res, false, undefined, false, JSON.stringify({ title: officialTitle, description: officialTitle }));
-        return;
-      }
       lastModel = { model: body.model, effort: body.reasoning?.effort, tier: body.service_tier };
       // 只检查内置模式和测试文件是否真的抵达模型端，避免把请求内容写入日志。
       const input = JSON.stringify(body.input);
@@ -122,12 +115,16 @@ export async function createFixture(officialTitle?: string) {
   if (!address || typeof address === 'string') throw new Error('测试端口不可用');
   const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
   // 使用独立 CODEX_HOME 和本地提供商，不读取现有登录信息，CLI 路径可以包含空格。
+  process.env.REMOTE_CODEX_HOME = home;
+  // 测试提供商只监听本机。WSL 重新进入发行版时可能重新注入系统代理。
+  const loopback = '127.0.0.1,localhost';
   if (windows) {
+    process.env.NO_PROXY = loopback;
     // Windows 测试运行在独立进程中。用原生 exe 和隔离的 CODEX_HOME，不加载日常账号。
-    process.env.CODEX_HOME = home;
     for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID']) delete process.env[key];
   } else writeFileSync(executable, `#!/bin/sh
 unset OPENAI_API_KEY CODEX_API_KEY CODEX_THREAD_ID CODEX_SESSION_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE
+export NO_PROXY=${loopback} no_proxy=${loopback}
 export CODEX_HOME=${quote(home)}
 exec ${quote(cli)} "$@"
 `, { mode: 0o700 });

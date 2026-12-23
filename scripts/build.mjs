@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 
 // 各个入口必须独立打包。常驻进程离开扩展宿主后，无法再导入 vscode 模块。
 await build({
-  entryPoints: ['src/extension.ts', 'src/agent.ts', 'src/bridge.ts', 'src/relay.ts'],
+  entryPoints: ['src/extension.ts', 'src/agent.ts', 'src/relay.ts', 'src/terminalStart.ts'],
   external: ['vscode'],
   bundle: true, platform: 'node', target: 'node20',
   outdir: 'dist', outExtension: { '.js': '.cjs' },
@@ -16,7 +16,6 @@ const web = await build({
 const { readFile, writeFile, readdir } = await import('node:fs/promises');
 const vendors = new Set(Object.keys(web.metafile.inputs)
   .filter(path => path.startsWith('node_modules/')).map(path => path.split('/')[1]));
-vendors.add('ws');
 const notices = [];
 for (const name of vendors) {
   const root = 'node_modules/' + name;

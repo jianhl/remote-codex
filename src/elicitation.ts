@@ -18,7 +18,7 @@ export interface Elicitation {
   fields?: Field[];
   url?: string;
   // 不能用普通表单替代原生身份验证、浏览器授权或未知的专用控件。
-  officialOnly?: boolean;
+  unsupported?: boolean;
 }
 export type FormAction = {
   type: 'elicit'; token: string; action: 'accept' | 'decline' | 'cancel'; values?: FieldValue[];
@@ -43,7 +43,7 @@ function choices(schema: Record<string, unknown>) {
 }
 
 /** 只将支持的 MCP 字段投递给网页。网页按序号回送值，字段名和原始请求 ID 始终由服务掌握。
- * 未知结构整体交给官方客户端，防止跳过用户本应看到的授权条件或必填字段。 */
+ * 未知结构只允许拒绝或取消，防止跳过用户本应看到的授权条件或必填字段。 */
 function form(schema: unknown): Field[] | undefined {
   if (!record(schema) || schema.type !== 'object' || !record(schema.properties)) return;
   const required = schema.required ?? [];
@@ -97,7 +97,7 @@ export function elicitation(params: Params): Elicitation {
     const fields = form(params.requestedSchema);
     if (fields) return { fields };
   }
-  return { officialOnly: true };
+  return { unsupported: true };
 }
 
 function validValue(f: Field, value: unknown): value is FieldValue {
@@ -123,7 +123,7 @@ function validValue(f: Field, value: unknown): value is FieldValue {
 
 export function formResult(request: Elicitation, action: FormAction['action'], values?: FieldValue[]) {
   if (action !== 'accept') return { action, content: null, _meta: null };
-  if (request.officialOnly) throw new Error('请在官方 Codex 侧栏完成这项请求。');
+  if (request.unsupported) throw new Error('此请求不支持提交，请拒绝或取消。');
   if (request.url) return { action, content: null, _meta: null };
   const fields = request.fields;
   if (!fields || !values || values.length !== fields.length) throw new Error('表单字段数量不一致。');

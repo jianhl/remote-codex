@@ -1,16 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { dirname, delimiter, isAbsolute } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, delimiter, join } from 'node:path';
+import { homedir } from 'node:os';
+import { codexHome, codexEnvironment, checkCodexHome, linkCodexLogin } from './codexRuntime';
+import { ensurePrivate } from './paths';
 import { createInterface } from 'node:readline';
 import { version, type Entry, type FileChange, type Goal, type Id, type Question } from './protocol';
 
-/** 对齐 VS Code 扩展 26.51215。官方桥接尊重来访客户端的原始参数。
- * 工作台只有在宿主开启遥测时才沿用该启动选项，CLI 的显式配置仍然优先。 */
+/** 工作台只有在宿主开启遥测时才沿用该启动选项，CLI 的显式配置仍然优先。 */
 export function appServerArgs(analytics = false) {
   return ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true', 'app-server',
     ...(analytics ? ['--analytics-default-enabled'] : [])];
 }
 
 // 保留真实客户端标识，让服务端能够区分独立连接。声明支持必须本人确认的审批。
+export const clientName = 'remote_codex_vscode';
 export const clientCapabilities = {
   experimentalApi: true, requiredHumanApproval: true, requestAttestation: false,
   extensions: { 'openai/elicitation': { form: {} } }, mcpServerOpenaiFormElicitation: true,
@@ -63,6 +67,7 @@ export interface Params {
 }
 export interface Rpc {
   readonly codexHome?: string;
+  readonly loginRemoved?: boolean;
   request<T>(method: string, params: object, timeoutMs?: number): Promise<T>;
   reply(id: Id, result: object): void;
   unsupported(id: Id, method: string): void;
@@ -79,7 +84,9 @@ interface Pending {
  * Codex 省略 jsonrpc 字段。服务端请求也有 id，因此必须先看 method 再查等待表。
  */
 export class AppServer implements Rpc {
-  codexHome?: string;
+  readonly codexHome = codexHome();
+  private readonly sharedLogin?: string;
+  private hadLogin: boolean;
   private readonly proc: ChildProcessWithoutNullStreams;
   private readonly requests = new Map<Id, Pending>();
   private sequence = 0;
@@ -88,12 +95,22 @@ export class AppServer implements Rpc {
   constructor(executable: string, cwd: string,
     onEvent: (method: string, params: Params, id?: Id) => void,
     private readonly onExit: (reason: string) => void, analytics = false) {
+    ensurePrivate(join(homedir(), '.remote-codex'), this.codexHome);
+    this.sharedLogin = linkCodexLogin(this.codexHome);
+    this.hadLogin = !!this.sharedLogin && existsSync(this.sharedLogin);
+    const env = codexEnvironment(this.codexHome);
     // npm 的 codex 可能通过 /usr/bin/env node 启动，确保能够找到同一安装目录的解释器。
-    const env = { ...process.env };
     const bin = dirname(executable);
     if ((process.platform !== 'win32' && bin.includes('/.nvm/versions/node/')) ||
         (process.platform === 'darwin' && ['/opt/homebrew/bin', '/usr/local/bin'].includes(bin)))
       env.PATH = [bin, env.PATH].filter(Boolean).join(delimiter);
+    // 非登录的 WSL / SSH 可能只通过绝对路径启动了 Node。为 npm 启动器和包装脚本
+    // 补上当前宿主的解释器，优先保留执行端原有的选择。
+    if (process.platform === 'linux' && basename(process.execPath) === 'node') {
+      const hostBin = dirname(process.execPath);
+      const path = env.PATH || '/usr/bin:/bin';
+      if (!path.split(delimiter).includes(hostBin)) env.PATH = path + delimiter + hostBin;
+    }
     this.proc = spawn(executable, appServerArgs(analytics), { cwd, env, stdio: 'pipe', shell: false, windowsHide: true });
     // 始终消费 stderr，避免管道写满阻塞 Codex。仅保留末尾的诊断，不写入聊天记录。
     let diagnostic = '';
@@ -130,17 +147,29 @@ export class AppServer implements Rpc {
 
   get pid() { return this.proc.pid; }
 
+  // CLI 在外部执行 logout 后仍可能缓存旧凭据。仅检查曾存在的共享文件，
+  // 从未使用文件登录的提供商和自定义环境由 CLI 自行处理。
+  get loginRemoved() {
+    if (!this.sharedLogin) return false;
+    if (!existsSync(this.sharedLogin)) return this.hadLogin;
+    this.hadLogin = true;
+    return false;
+  }
+
   async initialize(timeoutMs?: number) {
-    const info = await this.request<{ codexHome?: string }>('initialize', {
-      clientInfo: { name: 'remote_codex_vscode', title: 'Remote Codex', version },
+    const info = await this.request<{ codexHome?: string; userAgent?: string }>('initialize', {
+      clientInfo: { name: clientName, title: 'Remote Codex', version },
       capabilities: clientCapabilities,
     }, timeoutMs);
-    if (info?.codexHome && isAbsolute(info.codexHome)) this.codexHome = info.codexHome;
+    checkCodexHome(this.codexHome, info?.codexHome);
     this.write({ method: 'initialized', params: {} });
+    return info?.userAgent?.match(/^[^\s/]+\/(\d[\w.+-]{0,79})(?:\s|$)/)?.[1];
   }
 
   request<T>(method: string, params: object, timeoutMs = 45000): Promise<T> {
     if (this.closed) return Promise.reject(new Error('App Server 已断开'));
+    if (['thread/start', 'turn/start', 'turn/steer', 'thread/goal/set'].includes(method) && this.loginRemoved)
+      return Promise.reject(new Error('执行端 Codex 已退出登录。请运行 codex login 后重新提交。'));
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {

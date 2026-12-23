@@ -1,25 +1,23 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { codexHome } from './codexRuntime';
 import { directory, resolveWorkspace, type WorkspaceScope } from './workspace';
 
 /** 目录按真实路径共享。VS Code 工作区按工作区标识共享，添加或移除根目录不会改变服务地址。 */
-export function projectPaths(folder: string, home = homedir(), shared = false, create = true, scope?: WorkspaceScope) {
+export function projectPaths(folder: string, home = homedir(), create = true, scope?: WorkspaceScope) {
   const windows = process.platform === 'win32';
   const workspace = scope && (create ? resolveWorkspace(scope) : scope);
   const cwd = workspace?.roots[0] ?? directory(folder);
-  // 模式之间的套接字和锁按原位置查找，切换时从最近更新的索引恢复，运行中的服务优先。
-  const defaultHome = join(home, '.codex');
-  const store = resolve(process.env.CODEX_HOME || defaultHome);
-  // 默认目录沿用原来的路径摘要。显式切换账号存储时，即使仍在同一个仓库也必须隔离。
-  const identity = workspace ? JSON.stringify([workspace.id, shared, store])
-    : !shared && store === defaultHome ? cwd : JSON.stringify([cwd, shared, store]);
+  // 新命名空间隔离旧版两种模式，不能复用旧进程、索引或线程 ID。
+  const store = codexHome(home);
+  const identity = JSON.stringify(['remote-codex', store, workspace?.id ?? cwd]);
   const key = createHash('sha256').update(windows ? identity.toLowerCase() : identity).digest('hex').slice(0, 24);
   const root = join(home, '.remote-codex');
   const dir = join(root, key);
   if (create) ensurePrivate(root, dir);
-  const account = createHash('sha256').update(windows ? store.toLowerCase() : store).digest('hex').slice(0, 24);
+  const account = createHash('sha256').update('remote-codex:').update(windows ? store.toLowerCase() : store).digest('hex').slice(0, 24);
   const workspaceIndexes = join(root, 'workspaces-' + account);
   if (create && workspace) ensurePrivate(workspaceIndexes);
   // Windows 使用本机命名管道。管道名包含用户目录摘要，不把所在工程的明文路径放进名字。
@@ -32,9 +30,8 @@ export function projectPaths(folder: string, home = homedir(), shared = false, c
     socket = join(short, key + '.sock');
   }
   if (!windows && Buffer.byteLength(socket) > 107) throw new Error('用户目录过长，超出 Linux 套接字路径上限');
-  // 两种模式使用同一份工作区会话归属索引，写入由同一个服务锁串行化。
   const index = workspace ? join(workspaceIndexes, workspace.id.slice('workspace:'.length) + '.json') : join(dir, 'threads.json');
-  return { key, cwd, dir, socket, shared, workspace, workspaceIndexes, index, lock: join(dir, 'lock'),
+  return { key, cwd, dir, socket, workspace, workspaceIndexes, index, lock: join(dir, 'lock'),
     log: join(dir, 'startup.log') };
 }
 export type Paths = ReturnType<typeof projectPaths>;

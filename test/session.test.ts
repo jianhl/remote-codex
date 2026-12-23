@@ -165,7 +165,7 @@ test('只同步可见历史，多个面板共用一次读取，接手续写后�
       await pending?.();
       return { data } as T;
     },
-  }, dir, index, undefined, false, thread => changed.push(thread));
+  }, dir, index, undefined, thread => changed.push(thread));
   await session.restore();
   const clients = [{}, {}];
   const presence = { type: 'presence', visible: false, decision: 'decline', timeoutSeconds: 10 } as const;
@@ -196,45 +196,24 @@ test('只同步可见历史，多个面板共用一次读取，接手续写后�
   deepEqual(changed, ['t1']);
 });
 
-test('共享后台无法核实锁时只重试可见的会话，排队期间切换不会抢回焦点或重复提交', async t => {
+test('独立后台只在写入时申请锁，查看历史和定期刷新不会接管会话', async t => {
   const { dir, index, rpc, start, complete, calls } = setup(t);
   await start();
   complete();
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  let attempts = 0, locked = true;
-  const session = new Session({ ...rpc,
-    async request<T>(method: string, params: object) {
-      if (method === 'thread/resume') {
-        attempts++;
-        if (locked) throw new Error('thread t1 already has an active writer');
-      }
-      return rpc.request<T>(method, params);
-    },
-  }, dir, index, undefined, true);
+  const session = new Session(rpc, dir, index);
   await session.restore();
-  const a = {}, b = {};
-  const presence = { type: 'presence', visible: true, decision: 'decline', timeoutSeconds: 10 } as const;
-  for (const c of [a, b]) session.attach(c);
-  equal(session.snapshot(a).writerConflict, true);
+  const client = {};
+  session.attach(client);
+  session.presence(client, { type: 'presence', visible: true, decision: 'decline', timeoutSeconds: 10 });
   t.mock.timers.tick(15000);
   await session.pollHistory();
-  equal(attempts, 1);
-  for (const c of [a, b]) session.presence(c, presence);
-  locked = false;
-  await session.pollHistory(async run => {
-    await session.act({ type: 'switch', threadId: null }, a);
-    await run();
-  });
-  equal(attempts, 1);
-  equal(session.snapshot(b).writerConflict, true);
-  t.mock.timers.tick(15000);
-  await Promise.all([session.pollHistory(), session.pollHistory()]);
-  equal(attempts, 2);
-  equal(session.snapshot(a).threadId, null);
-  equal(session.snapshot(b).threadId, 't1');
-  equal(session.snapshot(b).historySnapshot, undefined);
-  equal(session.snapshot(b).writerConflict, undefined);
-  equal(calls.filter(([method]) => method === 'turn/start').length, 1);
+  equal(session.snapshot(client).historySnapshot, true);
+  equal(calls.some(([method]) => method === 'thread/resume'), false);
+  await session.act({ type: 'send', threadId: 't1', text: '独立继续' }, client);
+  deepEqual(calls.filter(([method]) => method === 'thread/resume'), [
+    ['thread/resume', { threadId: 't1', excludeTurns: true }],
+  ]);
 });
 
 test('其他 Codex 持有会话时只读打开，写入锁释放后重试接续原线程', async t => {
@@ -370,7 +349,7 @@ test('全部工作区按时间跨目录分页，打开前核验真实归属且�
   complete();
   const before = readFileSync(index, 'utf8');
   const remote = { id: 'foreign', cwd: dir + '-other', name: '另一条', preview: '摘要', updatedAt: 50,
-    recencyAt: 5, source: 'vscode', status: { type: 'notLoaded' } };
+    recencyAt: 5, source: 'appServer', status: { type: 'notLoaded' } };
   const older = { ...remote, id: 'old', cwd: dir, recencyAt: 2, updatedAt: 70 };
   const calls: string[] = [];
   rpc.request = async <T>(method: string, params: object) => {
@@ -422,7 +401,7 @@ test('全局目录允许跨工程预览，不能在本工程加载另一目录�
   writeFileSync(join(dir, 'frames.png'), '当前工程同名文件');
   const item = { type: 'imageView', id: 'view', path: 'frames.png' };
   const row = { id: 'cross', cwd: other, preview: '兄弟工程', updatedAt: 5,
-    source: 'vscode', status: { type: 'notLoaded' } };
+    source: 'appServer', status: { type: 'notLoaded' } };
   rpc.request = async <T>(method: string) => {
     if (method === 'project/list') throw new Error('旧版本不支持此方法');
     if (method === 'thread/list') return { data: [row], nextCursor: null } as T;
@@ -445,16 +424,17 @@ test('全局目录允许跨工程预览，不能在本工程加载另一目录�
   equal(s.threadId, 't1');
 });
 
-test('官方后台加载会话不覆盖其权限，不处理其他线程的请求', async t => {
-  const { start, rpc, index, dir, calls, replies } = setup(t);
+test('恢复时拒绝旧索引指向的标准会话，不读取正文或接管写入', async t => {
+  const { start, rpc, index, dir, calls } = setup(t);
   await start();
-  const shared = new Session(rpc, dir, index, 123, true);
-  await shared.restore();
-  deepEqual(calls.find(([method]) => method === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true });
-  shared.event('item/commandExecution/requestApproval', { threadId: 'foreign' }, 10);
-  equal(replies.length, 0);
-  equal(shared.state.approvals.length, 0);
-  ok(projectPaths(dir, dir, true).key !== projectPaths(dir, dir).key);
+  const session = new Session({ ...rpc, async request<T>(method: string, params: object) {
+    if (method === 'thread/read') return { thread: { id: 't1', cwd: dir, source: 'vscode' } } as T;
+    return rpc.request<T>(method, params);
+  } }, dir, index);
+  await session.restore();
+  match(session.state.notice, /恢复失败/);
+  await rejects(session.act({ type: 'send', threadId: 't1', text: '继续' }), /不一致|失败/);
+  ok(!calls.some(([method]) => ['thread/resume', 'thread/turns/list'].includes(method)));
 });
 
 test('打开历史和发送失败不改变提交索引，冷启动仍能恢复从外部打开的线程', async t => {
@@ -582,7 +562,7 @@ test('多个窗口审批设置冲突时优先等待人工决定，隐藏和断�
   const auto = { type: 'presence', approvalMode: 'automatic', visible: true, timeoutSeconds: 10, decision: 'accept' } as const;
   session.attach(a);
   session.attach(b);
-  session.presence(a, { ...auto, approvalMode: 'official', visible: false });
+  session.presence(a, { ...auto, approvalMode: 'manual', visible: false });
   session.presence(b, auto);
   equal(session.snapshot(b).automaticApprovals, false);
   session.event('item/commandExecution/requestApproval', cmd, 10);
@@ -894,7 +874,7 @@ test('无人查看的任务结束后，独立于轮次的 MCP 请求仍能阻止
   const { start, session, calls, complete, s } = setup(t);
   await start();
   await session.act({ type: 'switch', threadId: null });
-  session.approvals.presence({ type: 'presence', visible: false, approvalMode: 'official', timeoutSeconds: 1, decision: 'decline' });
+  session.approvals.presence({ type: 'presence', visible: false, approvalMode: 'manual', timeoutSeconds: 1, decision: 'decline' });
   session.event('mcpServer/elicitation/request', { threadId: 't1', mode: 'url', url: 'https://example.com' }, 99);
   complete();
   equal(s.approvals.length, 1);

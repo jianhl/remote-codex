@@ -2,18 +2,21 @@ import { createServer, type Socket } from 'node:net';
 import { closeSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { AppServer } from './rpc';
+import { bundledCodex, cliIdentity, type CodexSelection } from './executable';
 import { idleSeconds, verifyIdle } from './idle';
 import { validIde } from './ideContext';
 import { Session } from './session';
-import { message, validAction, validPresence, validQuery, type Packet } from './protocol';
+import { message, validAction, validPresence, validQuery, type Packet, type State } from './protocol';
 import { pipeToken, projectPaths, tryMacLock } from './paths';
 
 // Linux 启动器通过 flock 加锁，macOS 在本进程中加锁，Windows 由命名管道决定唯一启动者。
 const windows = process.platform === 'win32';
 if (!windows) process.umask(0o077);
 const [, , executable, folder] = process.argv;
-const paths = projectPaths(folder, undefined, process.argv[4] === 'official', true,
-  process.argv[6] ? JSON.parse(process.argv[6]) : undefined);
+const follow: CodexSelection['follow'] = process.argv[6] ? JSON.parse(process.argv[6]) : undefined;
+const cli: NonNullable<State['cli']> = { source: !follow ? 'custom' : follow.bundled ? 'extension' : 'standalone' };
+const initialCli = follow && cliIdentity(executable);
+const paths = projectPaths(folder, undefined, true, process.argv[5] ? JSON.parse(process.argv[5]) : undefined);
 if (process.platform === 'darwin') {
   const fd = tryMacLock(paths.lock);
   if (fd === undefined) process.exit(0);
@@ -39,6 +42,18 @@ const token = windows ? pipeToken(paths.dir) : undefined;
 let rpc: AppServer;
 let session: Session;
 
+// 中转和编辑器都可能断开，统一由执行端观察本机插件。检测只发状态，继续使用原有的
+// 空闲升级流程核对进程号、工程和权限。安装中暂时找不到新文件时不停止可用的后台。
+function checkCli() {
+  if (!follow || closing) return false;
+  const file = bundledCodex(follow.roots);
+  const current = file && cliIdentity(file);
+  const update = current !== initialCli ? current : undefined;
+  if (cli.update === update) return false;
+  cli.update = update;
+  return true;
+}
+
 // 只有最后一个连接离开且所有线程都空闲时才开始计时。检查期间有重连或新任务，
 // 即使很快又回到空闲也必须重新等待整个宽限期。
 function updateIdle() {
@@ -52,8 +67,7 @@ function updateIdle() {
     await queue;
     if (ticket !== idleTimer) return;
     try {
-      // 共享模式仅退出本工程的桥接客户端，官方后台有独立的生命周期。
-      if (!paths.shared) await verifyIdle(rpc.request.bind(rpc));
+      await verifyIdle(rpc.request.bind(rpc));
       if (ticket === idleTimer && !clients.size && session.idle) shutdown();
     } catch {
       // CLI 超时、仍在执行或状态不明，保留服务，下个周期再检查。
@@ -79,7 +93,7 @@ function broadcast(only?: Set<string>) {
     // 休眠的客户端不能让常驻进程无限缓冲，重连会得到更新的整份快照。
     // 留出一张 8 MiB 图片的 Base64 传输空间，防止流式快照误判正常下载为客户端休眠。
     if (client.writableLength > 16 * 1024 * 1024) client.destroy();
-    else send(client, { type: 'state', state: session.snapshot(client) });
+    else send(client, { type: 'state', state: { ...session.snapshot(client), cli } });
   }
   streaming.clear();
 }
@@ -103,6 +117,7 @@ const server = createServer(client => {
     client.setTimeout(0);
     clients.add(client);
     session.attach(client);
+    checkCli();
     broadcast();
   };
   if (windows) client.setTimeout(5000, () => client.destroy());
@@ -210,14 +225,18 @@ server.listen(paths.socket, () => {
     schedule(id === undefined && /\/(delta|outputDelta)$/.test(method) ? params.threadId : undefined);
   }, reason => {
     if (!closing) shutdown(reason);
-  }, process.argv[5] === '--analytics-default-enabled');
-  session = new Session(rpc, paths.cwd, paths.index, rpc.pid, paths.shared, schedule, paths.workspace, paths.workspaceIndexes);
+  }, process.argv[4] === '--analytics-default-enabled');
+  session = new Session(rpc, paths.cwd, paths.index, rpc.pid, schedule, paths.workspace, paths.workspaceIndexes);
   const historyTimer = setInterval(() => {
     if (!closing && clients.size && session.state.ready) void session.pollHistory(enqueueRecovery);
   }, 1200);
   historyTimer.unref();
-  server.once('close', () => clearInterval(historyTimer));
-  const alternate = process.platform === 'linux' && !paths.workspace
-    ? projectPaths(paths.cwd, undefined, !paths.shared, false).index : undefined;
-  queue = rpc.initialize().then(() => session.restore(alternate)).then(() => broadcast()).catch(e => shutdown(message(e)));
+  const cliTimer = follow && setInterval(() => {
+    if (clients.size && checkCli()) broadcast();
+  }, 5000).unref();
+  server.once('close', () => { clearInterval(historyTimer); if (cliTimer) clearInterval(cliTimer); });
+  queue = rpc.initialize().then(version => {
+    cli.version = version;
+    return session.restore();
+  }).then(() => broadcast()).catch(e => shutdown(message(e)));
 });

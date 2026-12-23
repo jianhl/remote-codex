@@ -44,12 +44,12 @@ test('常驻会话按工作区区分，工作区的所有根目录参与文件�
   const file = join(home, 'demo.code-workspace');
   const scope = { id: workspaceId(file), name: '演示', file, roots: [a, b] };
   const reordered = { ...scope, roots: [b, a] };
-  const workspace = projectPaths(a, home, false, true, scope);
+  const workspace = projectPaths(a, home, true, scope);
   const direct = projectPaths(a, home);
   assert.notEqual(workspace.socket, direct.socket);
-  assert.equal(workspace.socket, projectPaths(b, home, false, false, reordered).socket);
-  assert.equal(workspace.index, projectPaths(b, home, true, false, reordered).index);
-  assert.notEqual(workspace.index, projectPaths(a, home, false, false,
+  assert.equal(workspace.socket, projectPaths(b, home, false, reordered).socket);
+  assert.equal(workspace.index, projectPaths(b, home, false, reordered).index);
+  assert.notEqual(workspace.index, projectPaths(a, home, false,
     { ...scope, id: workspaceId(file + '.other') }).index);
   assert.equal(localFile(a, [{ local: a, execution: a }, { local: b, execution: b }], uri(entry)),
     entry.replace(/\\/g, '/'));
@@ -77,8 +77,8 @@ test('常驻会话按工作区区分，工作区的所有根目录参与文件�
     reply() {},
     unsupported() {},
   };
-  const scoped = new Session(rpc, workspace.cwd, workspace.index, undefined, false, undefined, scope, workspace.workspaceIndexes);
-  const directory = new Session(rpc, direct.cwd, direct.index, undefined, false, undefined, undefined, direct.workspaceIndexes);
+  const scoped = new Session(rpc, workspace.cwd, workspace.index, undefined, undefined, scope, workspace.workspaceIndexes);
+  const directory = new Session(rpc, direct.cwd, direct.index, undefined, undefined, undefined, direct.workspaceIndexes);
   await scoped.restore();
   await directory.restore();
   const first = {}, second = {};
@@ -122,12 +122,12 @@ test('常驻会话按工作区区分，工作区的所有根目录参与文件�
   const preview = await directory.query({ type: 'preview', project: scope.id, threadId: 'thread-2' });
   assert.ok(preview.type === 'preview' && preview.cwd === b && preview.workspace?.file === file);
   await assert.rejects(directory.act({ type: 'switch', threadId: 'thread-2' }), /不属于本项目/);
-  const reopened = new Session(rpc, b, workspace.index, undefined, false, undefined, reordered, workspace.workspaceIndexes);
+  const reopened = new Session(rpc, b, workspace.index, undefined, undefined, reordered, workspace.workspaceIndexes);
   await reopened.restore();
   assert.equal(reopened.state.threadId, 'thread-2');
 });
 
-test('当前工作区按每个根目录发现标准会话，重读、继续和切换不抢占其他工作区归属', async t => {
+test('历史按工作区绑定隔离，当前目录和全部工程均不能发现或接管标准会话', async t => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), 'rc-official-workspace-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const a = join(home, 'api'), b = join(home, 'web');
@@ -135,13 +135,14 @@ test('当前工作区按每个根目录发现标准会话，重读、继续和�
   mkdirSync(b);
   const scope = { id: workspaceId(join(home, 'multi.code-workspace')), name: '前后端', roots: [a, b] };
   const foreign = { ...scope, id: workspaceId(join(home, 'other.code-workspace')), name: '单独绑定' };
-  const paths = projectPaths(a, home, false, true, scope);
-  const external = projectPaths(b, home, false, true, foreign);
+  const paths = projectPaths(a, home, true, scope);
+  const external = projectPaths(b, home, true, foreign);
   writeFileSync(external.index, JSON.stringify({ workspace: foreign, history: [{ id: 'bound', updated: 0 }] }));
-  const row = (id: string, cwd: string, recencyAt: number) => ({ id, cwd, recencyAt, source: 'vscode',
+  const row = (id: string, cwd: string, recencyAt: number) => ({ id, cwd, recencyAt, source: 'appServer',
     model: 'gpt', preview: id, status: { type: 'notLoaded' } });
   const threads = [row('bound', b, 6), row('sibling', b + '-old', 5), row('child', join(a, 'test'), 4),
-    row('second', b, 3), row('first', a, 2), row('own', a, 1)];
+    row('second', b, 3), row('first', a, 2), row('own', a, 1),
+    { ...row('standard', b, 99), source: 'vscode' }];
   const calls: string[] = [];
   let latest = 'old';
   const rpc: Rpc = {
@@ -167,14 +168,14 @@ test('当前工作区按每个根目录发现标准会话，重读、继续和�
     reply() {}, unsupported() {},
   };
   const connect = async () => {
-    const s = new Session(rpc, a, paths.index, undefined, false, undefined, scope, paths.workspaceIndexes);
+    const s = new Session(rpc, a, paths.index, undefined, undefined, scope, paths.workspaceIndexes);
     await s.restore();
     return s;
   };
   const unbound = await connect();
   const found = await unbound.query({ type: 'browse', cursor: null, find: 'second' });
-  assert.ok(found.type === 'page' && found.rows[0].id === 'second');
-  writeFileSync(paths.index, JSON.stringify({ workspace: scope, history: [{ id: 'own', updated: 0 }] }));
+  assert.ok(found.type === 'page' && !found.rows.length);
+  writeFileSync(paths.index, JSON.stringify({ workspace: scope, history: ['own', 'first', 'second', 'standard'].map(id => ({ id, updated: 0 })) }));
   const session = await connect();
   const page = await session.query({ type: 'browse', cursor: null });
   assert.ok(page.type === 'page');
@@ -185,6 +186,9 @@ test('当前工作区按每个根目录发现标准会话，重读、继续和�
   assert.ok(global.type === 'page' && global.rows[0].project === foreign.id);
   const more = await session.query({ type: 'browse', cursor: 'page2', all: true });
   assert.ok(more.type === 'page' && more.rows[0].project === scope.id);
+  assert.ok(!more.rows.some(row => row.id === 'standard'));
+  await assert.rejects(session.act({ type: 'switch', threadId: 'standard' }), /不一致/);
+  await assert.rejects(session.query({ type: 'preview', threadId: 'standard' }), /不一致/);
   await assert.rejects(session.act({ type: 'switch', threadId: 'bound' }), /不属于/);
   await assert.rejects(session.act({ type: 'switch', threadId: 'sibling' }), /不属于/);
   const locate = await session.query({ type: 'locate', threadId: 'second' });
@@ -209,10 +213,12 @@ test('当前工作区按每个根目录发现标准会话，重读、继续和�
   assert.ok(!calls.includes('turn/start'));
   await restored.act(send);
   assert.equal(calls.filter(m => m === 'turn/start').length, 1);
-  assert.deepEqual(restored.state.history.map(t => t.id), ['own']);
+  assert.equal(restored.state.history[0].id, 'second');
   const direct = projectPaths(b, home);
-  const folder = new Session(rpc, b, direct.index, undefined, false, undefined, undefined, direct.workspaceIndexes);
+  const folder = new Session(rpc, b, direct.index, undefined, undefined, undefined, direct.workspaceIndexes);
   await folder.restore();
   const visible = await folder.query({ type: 'browse', cursor: null, find: 'second' });
-  assert.ok(visible.type === 'page' && visible.rows[0].id === 'second');
+  assert.ok(visible.type === 'page' && !visible.rows.length);
+  const excluded = await folder.query({ type: 'browse', cursor: null, find: 'standard' });
+  assert.ok(excluded.type === 'page' && !excluded.rows.length);
 });

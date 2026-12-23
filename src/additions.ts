@@ -1,5 +1,5 @@
 import { open, readdir, realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { codexHome } from './codexRuntime';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { readProjectImage } from './images';
 import { validPath, type Attachment, type CatalogItem, type FileRef, type Query } from './protocol';
@@ -41,7 +41,7 @@ async function composerIcon(plugin: Plugin) {
   const [name, market, extra] = plugin.id.split('@');
   const version = plugin.localVersion;
   if (!version || extra || ![market, name, version].every(x => x && /^[\w-][\w.-]*$/.test(x))) return;
-  const root = await realpath(resolve(process.env.CODEX_HOME || resolve(homedir(), '.codex'), 'plugins/cache'));
+  const root = await realpath(resolve(codexHome(), 'plugins/cache'));
   const folder = await checked(root, { type: 'folder', path: [market, name, version].join('/') });
   async function small(path: string) {
     const file = await open(await checked(folder, { type: 'file', path }), 'r');

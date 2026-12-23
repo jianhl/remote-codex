@@ -1,33 +1,42 @@
 # 发布 Remote Codex
 
-扩展标识为 `remote-codex-lab.remote-codex`。发布者、扩展名称和版本以 `package.json` 为准。构建使用 Node.js 24 和 npm。请先在 [Marketplace 管理页](https://marketplace.visualstudio.com/manage) 用 Microsoft 账号登录，创建或选择发布者 `remote-codex-lab`。如果已有其他发布者，请在首次发布前同步修改清单和 README 中的扩展标识，并重新打包。
+扩展标识为 `remote-codex-lab.remote-codex`，源码仓库为 `jianhl/remote-codex`。推送版本标签后，GitHub Actions 会测试和打包，在 GitHub Releases 提供 VSIX，再将同一份安装包提交到 Visual Studio Marketplace。
 
-## 手动上传
+## 准备版本
 
-在项目根目录执行以下命令。
+1. 核对现有发布版本。将 `package.json` 和 `package-lock.json` 更新到同一个版本号。如果当前版本尚未发布，可以直接使用。在准备下一个补丁版本时，可运行 `npm version patch --no-git-tag-version`。
+2. 在 `CHANGELOG.md` 顶部补充与该版本号一致的二级标题，如 `## 0.1.30`。GitHub Release 使用这一段更新记录。有安装步骤或兼容性变化时同步更新 `README.md`。
+3. 使用 `.nvmrc` 指定的 Node.js 24。在仓库根目录安装依赖、运行测试并校验 VSIX。
 
 ```bash
-npm ci
+npm ci --ignore-scripts
 npm test
 npm run package
+release_version=$(node -p "require('./package.json').version")
+unzip -tq "remote-codex-${release_version}.vsix"
 ```
 
-在发布者管理页选择 **New extension → Visual Studio Code**，上传根目录生成的 `remote-codex-<版本>.vsix`。更新已有扩展时，在对应扩展的菜单中选择 **Update**。上传后等待 Marketplace 校验完成，再在 VS Code 中搜索 `@id:remote-codex-lab.remote-codex`，核对版本。
+## 推送并发布
 
-手动发布时，用纯版本号标记对应的源码，例如 `0.1.11`。以 `v` 开头的版本标签会触发下面的自动发布工作流，同一版本请只发布一次。
-
-## 通过 GitHub Actions 发布
-
-在发布者的 **Trusted Publishing** 页面创建策略。填写实际 GitHub 仓库所有者、仓库名称和工作流文件名 `publish.yml`，Environment 留空。私有仓库请在策略创建后 48 小时内让工作流完成首次令牌交换。此流程使用 OIDC，无需保存个人访问令牌。详见[微软发布指南](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)。
-
-将源码推送到 GitHub 后，可在 **Actions → Publish to Visual Studio Marketplace → Run workflow** 选择 `main` 运行。也可推送与清单版本一致的标签触发同一流程。每个版本只需选一种方式发布。普通分支推送不会上架。
-
-后续修订版可在干净的 `main` 分支上运行以下命令。先确认要发布的代码均已提交。
+将代码、清单和文档提交到 `main`，然后从该提交创建并推送版本标签。
 
 ```bash
-npm version patch
-git push origin main
-git push origin "v$(node -p "require('./package.json').version")"
+release_version=$(node -p "require('./package.json').version")
+git tag -a "v${release_version}" -m "Remote Codex ${release_version}"
+git push --atomic origin main "refs/tags/v${release_version}"
 ```
 
-如果工作流失败，先查看 Actions 日志和发布者管理页中的版本，再决定是否重试。切勿提交令牌、登录配置或私有工作区截图。
+标签 `v<版本>` 触发 `publish.yml`。只推送 `main` 可以先同步源码。也可在工作流页面对 `main` 手动运行，仅提交 Marketplace。每个版本使用一个发布入口。 [GitHub Actions](https://github.com/jianhl/remote-codex/actions/workflows/publish.yml)
+
+## 验证
+
+1. 在 GitHub Releases 核对标签及 `remote-codex-<版本>.vsix` 附件。 [GitHub Releases](https://github.com/jianhl/remote-codex/releases)
+2. 等待 Marketplace 校验并展示该版本，可用 `npx vsce show remote-codex-lab.remote-codex` 查询。打开 WSL 或 SSH 工程时，在该执行端的扩展视图核对已安装版本。 [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=remote-codex-lab.remote-codex)
+
+## Marketplace 授权和手动上传
+
+自动上架使用 Marketplace 的 Trusted Publishing。管理员在发布者 `remote-codex-lab` 的 **Trusted Publishing** 中创建策略，Repository owner 填 `jianhl`，Repository 填 `remote-codex`，Workflow 填 `publish.yml`，Environment 留空。GitHub Actions 通过 OIDC 申请短期凭据。 [微软发布指南](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)
+
+如果 Actions 的 Marketplace 步骤返回 `401 Unauthorized`，先核对发布者和策略字段，再重跑同一标签对应的工作流。工作流会复用 GitHub Release 已上传的 VSIX。
+
+也可以用发布者账号登录管理页，在 **Remote Codex → Update** 上传 GitHub Release 的 VSIX。如果 Marketplace 已显示该版本，直接完成验证即可。 [Marketplace 管理页](https://marketplace.visualstudio.com/manage)

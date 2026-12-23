@@ -169,13 +169,8 @@ function controls(changedProject = false) {
   $('alert').hidden = !error;
   $('alert').querySelector('span').textContent = error ?? '';
   $('retryThread').hidden = !writerConflict;
-  $('retryThread').textContent = state?.historySnapshot && !state.shared ? '刷新记录' : '重试接续';
+  $('retryThread').textContent = state?.historySnapshot ? '刷新记录' : '重试接续';
   $('retryThread').disabled = blocked || switching;
-  $('shareThread').hidden = !writerConflict || $('enableOfficial').hidden;
-  $('shareThread').disabled = blocked;
-  $('syncOfficial').hidden = !(state?.historySnapshot || state?.shared) || writerConflict || $('enableOfficial').hidden;
-  $('syncOfficial').textContent = $('shareThread').textContent = state?.shared ? '接入标准端…' : '共用后台…';
-  $('syncOfficial').disabled = blocked;
   permissions.update(state, changedProject, sending || writerConflict || following);
   const live = state?.live;
   const notes = [];
@@ -247,7 +242,7 @@ $('retryThread').onclick = () => switchChat(state.threadId);
 $('new').onclick = () => switchChat(null);
 $('settings').onclick = () => send('settings');
 $('editor').onclick = () => send('editor');
-$('syncOfficial').onclick = $('shareThread').onclick = $('enableOfficial').onclick = () => send('enableOfficial');
+$('startInTerminal').onclick = () => send('startInTerminal');
 $('ide').onclick = () => send('context');
 $('reconnect').onclick = () => send('reconnect');
 $('toggle').onclick = () => { aside.hidden = !aside.hidden; };
@@ -282,6 +277,38 @@ function messageBody(text, context, plain) {
     link.after(forward);
   }
   if (plain) return el;
+  for (const link of el.querySelectorAll('button.file-link')) {
+    const index = Number(link.dataset.index);
+    const { location } = result.files[index];
+    const ref = { ...context, index };
+    const row = element('span', undefined, 'file-target');
+    const title = link.textContent.trim();
+    // 标题就是路径（包括反引号路径）时只显示一次。
+    let path = link;
+    if (title && title !== location) {
+      path = element('button', location);
+      link.after(' ', row);
+    } else {
+      if (!title) link.textContent = location;
+      link.replaceWith(row);
+    }
+    path.classList.add('file-path');
+    for (const button of new Set([link, path])) {
+      button.type = 'button';
+      button.disabled = mapped;
+      button.title = (mapped ? '手工映射的文件请复制路径到执行端打开' : '在 VS Code 中打开') + ' · ' + location;
+      button.onclick = event => {
+        event.stopPropagation();
+        if (event.detail < 2) send({ type: 'openMessageFile', ...ref });
+      };
+    }
+    const copyPath = tool('copy', '复制完整文件路径', event => {
+      event.stopPropagation();
+      send({ type: 'copyMessagePath', ...ref });
+    });
+    copyPath.className = 'copy-path';
+    row.append(path, copyPath);
+  }
   if (result.pictures.length) pictures.mount(el, result.pictures, context);
   for (const block of el.querySelectorAll('pre')) {
     const code = block.querySelector('code');
@@ -830,14 +857,15 @@ window.addEventListener('message', ({ data }) => {
     upgrading = !!data.upgrading;
     mapped = !!data.mapped;
     clockOffset = state?.serverTime ? state.serverTime - Date.now() : 0;
-    failure = data.error;
+    failure = data.terminalStarting ? '正在通过 VS Code 终端启动常驻服务，就绪后会自动重连。' : data.error;
     if (!state) sending = switching = false;
     const folder = data.folder ?? '';
     const projectKey = data.projectKey ?? folder;
     const windowKey = data.windowKey ?? projectKey;
     changedProject = projectKey !== lastProject;
     history.update(state, projectKey);
-    $('reconnect').hidden = !!state?.ready && !data.needsUpgrade;
+    $('reconnect').hidden = !!data.terminalStarting || !!state?.ready && !data.needsUpgrade;
+    $('startInTerminal').hidden = !!data.terminalStarting || !data.canStartInTerminal || !!state?.ready;
     if (changedProject || !state?.ready) pictures.collect(true);
     if (windowKey !== lastWindow) {
       // 真正更换窗口工程时清空。仅打开其他工作区的会话时由 followThread 按线程保存草稿。
@@ -865,28 +893,29 @@ window.addEventListener('message', ({ data }) => {
     if (!library.open) $('scope').textContent = $('scope').title = data.projectName || folder;
     const remote = { wsl: 'WSL', 'ssh-remote': 'SSH', windows: 'Windows', macos: 'macOS',
       'local-wsl': '本地 → WSL', 'local-ssh': '本地 → SSH' }[data.remote] ?? 'Linux';
-    const mode = state?.writerConflict ? '只读' : data.shared ? '共享' : followingTurn() ? '同步中' : '常驻';
-    $('connection').textContent = remote + ' · ' + (state?.ready ? mode : failure ? '已断开' : '连接中');
+    const mode = state?.writerConflict ? '只读' : followingTurn() ? '同步中' : '常驻';
+    $('connection').textContent = remote + ' · ' + (state?.ready ? mode : data.terminalStarting ? '终端启动中' : failure ? '已断开' : '连接中');
     $('connectionMenu').title = state?.ready ? '查看用量 · ' + (data.targetHost || remote) + ' · ' + state.cwd : '查看用量';
     $('connection').title = [remote, data.targetHost, state?.cwd, state?.connections && state.connections + ' 个连接'].filter(Boolean).join(' · ');
     $('connection').classList.toggle('online', !!state?.ready);
     usage.update($('connection').textContent, !!state?.ready, changedProject);
     const dl = document.querySelector('dl');
     dl.replaceChildren();
-    $('enableOfficial').hidden = !data.canEnableOfficial;
     const waiting = data.needsUpgrade && state?.ready && !idleForUpgrade(state);
     const grace = state?.idleSeconds;
     const duration = grace % 60 === 0 ? grace / 60 + ' 分钟' : grace + ' 秒';
     for (const [name, value] of [['服务更新', waiting && '等待整个工程空闲后自动更新'],
       ['执行主机', data.targetHost], ['执行目录', state?.cwd], ['已连接窗口', state?.connections],
-      ['后台模式', data.shared ? '共享官方常驻服务' : '独立常驻服务'], ['编辑器上下文', data.ideContext],
+      ['后台模式', '独立常驻服务'], ['编辑器上下文', data.ideContext],
       ['当前会话', state?.historySnapshot && (followingTurn() ? '另一端执行中，自动同步记录' :
         state.writerConflict ? '其他后台正在使用' : '查看历史，尚未占用写入权')],
       ['执行中会话', state?.running?.length], ['缓存会话', state?.cachedThreads],
-      ['自动回收', grace && '全部断开且空闲 ' + duration + '后' + (data.shared ? '关闭工程桥接' : '停止工程服务')],
+      ['自动回收', grace && '全部断开且空闲 ' + duration + '后停止工程服务'],
       ['审批方式', accessNames[state?.access]], ['提问与审批', data.interaction],
       ['常驻服务版本', state?.agentVersion || (state?.pid && '未报告版本')], ['宿主 PID', data.hostPid], ['服务 PID', state?.pid],
-      [data.shared ? '桥接 PID' : 'Codex PID', state?.codexPid], ['模型', state?.model && state.model + ' · ' + level(state.effort)], ['会话 ID', state?.threadId], ['执行轮次 ID', state?.turnId],
+      ['Codex CLI 版本', state?.cli?.version],
+      ['CLI 来源', { extension: '标准 Codex 插件 · 自动跟随', standalone: '独立安装', custom: '指定路径' }[state?.cli?.source]],
+      ['Codex PID', state?.codexPid], ['模型', state?.model && state.model + ' · ' + level(state.effort)], ['会话 ID', state?.threadId], ['执行轮次 ID', state?.turnId],
       ['上下文', state?.context && state.context.used + ' / ' + state.context.limit]]) {
       if (value || value === 0) dl.append(element('dt', name), element('dd', value));
     }

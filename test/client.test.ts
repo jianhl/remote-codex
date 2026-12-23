@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { createServer, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { setImmediate, setTimeout as wait } from 'node:timers/promises';
-import { Client } from '../src/client';
+import { Client, projectSocket } from '../src/client';
 import { connectTarget, resolveTarget } from '../src/target';
 import { projectPaths } from '../src/paths';
 import { idleForUpgrade, needsServiceUpgrade, type State } from '../src/protocol';
@@ -20,7 +20,7 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade({ ...idle, supportsSettings: true, supportsAdd: true, supportsChangeText: true }));
   const previous = { ...idle, supportsSettings: true, supportsAdd: true, supportsQuestionCards: true };
   assert.ok(needsServiceUpgrade(previous));
-  const directoryOnly = { ...previous, supportsFirstChoice: true, supportsOfficialProtocol: true };
+  const directoryOnly = { ...previous, supportsFirstChoice: true, supportsSessionSettings: true };
   assert.ok(needsServiceUpgrade(directoryOnly));
   const beforeWriterFix = { ...directoryOnly, supportsWorkspaceScope: true };
   assert.ok(needsServiceUpgrade(beforeWriterFix));
@@ -40,7 +40,12 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeWriterRecovery));
   const beforeRecordedImages = { ...beforeWriterRecovery, supportsWriterRecovery: true };
   assert.ok(needsServiceUpgrade(beforeRecordedImages));
-  const current = { ...beforeRecordedImages, supportsRecordedImages: true };
+  const beforeSharedLogin = { ...beforeRecordedImages, supportsRecordedImages: true };
+  assert.ok(needsServiceUpgrade(beforeSharedLogin));
+  const beforeCli = { ...beforeSharedLogin, supportsSharedLogin: true };
+  assert.ok(needsServiceUpgrade(beforeCli));
+  const current = { ...beforeCli, cli: { source: 'extension' as const } };
+  assert.ok(needsServiceUpgrade({ ...current, cli: { ...current.cli, update: 'next' } }));
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
   assert.ok(!needsServiceUpgrade({ ...current, supportsChangeText: true }, true));
@@ -64,6 +69,30 @@ test('无启动回调的连接不会在不存在服务时偷偷创建进程', as
   assert.equal(existsSync(paths.log), false);
 });
 
+test('两个入口同时冷启动，找不到 CLI 的入口仍能加入另一端刚启动的工程服务',
+  { skip: process.platform !== 'linux' }, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'client-race-'));
+    const paths = projectPaths(home, home);
+    const server = createServer(socket => socket.end());
+    t.after(() => {
+      server.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const socket = await projectSocket(paths, () => {
+      // 首次拨号和检查工程锁后，另一入口才开始监听。
+      server.listen(paths.socket);
+      throw new Error('本入口未找到 codex');
+    });
+    socket.destroy();
+    assert.ok(server.listening);
+    assert.equal(existsSync(paths.log), false);
+    // 不要误连同一主机的其他工程，也不要用以前的启动日志覆盖本次错误。
+    const other = projectPaths(tmpdir(), home);
+    writeFileSync(other.log, '上一次的错误');
+    const missing = new Error('本次未找到独立 CLI');
+    await assert.rejects(projectSocket(other, () => { throw missing; }), e => e === missing);
+  });
+
 test('已接通但没有返回快照的管道会超时，仅断开本连接', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'no-state-'));
   const paths = projectPaths(dir, dir);
@@ -86,9 +115,20 @@ test('已接通但没有返回快照的管道会超时，仅断开本连接', as
   assert.ok(server.listening);
 });
 
+// 协议替身不能接触执行测试的用户的日常 Codex 登录。
+function isolatedPaths(t: TestContext, folder: string) {
+  const previous = process.env.REMOTE_CODEX_HOME;
+  process.env.REMOTE_CODEX_HOME = join(folder, 'codex-home');
+  t.after(() => {
+    if (previous === undefined) delete process.env.REMOTE_CODEX_HOME;
+    else process.env.REMOTE_CODEX_HOME = previous;
+  });
+  return projectPaths(folder);
+}
+
 test('空闲检查期间重连又断开，过期的检查结果不能停止服务', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'idle-race-'));
-  const paths = projectPaths(dir);
+  const paths = isolatedPaths(t, dir);
   const executable = join(dir, 'fake');
   writeFileSync(executable, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -138,7 +178,7 @@ lines.on('line', raw => {
 
 test('同时冷启动只有一份常驻进程，两个窗口争用一个任务时只有一条提交成功', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'client-'));
-  const paths = projectPaths(folder);
+  const paths = isolatedPaths(t, folder);
   const fake = join(folder, 'test-codex');
   // 独立的协议替身让普通 npm test 离线运行。跨 WSL 和 SSH 的验收使用真实二进制。
   writeFileSync(fake, `#!/usr/bin/env node

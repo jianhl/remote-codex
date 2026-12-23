@@ -52,7 +52,7 @@
       <footer>
         <div id="alert" role="alert" hidden>
           <span></span><button id="retryThread" hidden>重试接续</button>
-          <button id="shareThread" title="与标准 Codex 共用后台" hidden>共用后台…</button>
+          <button id="startInTerminal" class="primary" title="在 VS Code 集成终端启动原工程的常驻服务，就绪后自动重连" hidden>终端启动</button>
           <button id="reconnect">重新连接</button>
         </div>
         <button id="otherRequest" hidden></button>
@@ -74,7 +74,6 @@
             <span id="computer" aria-hidden="true"></span><span id="connection">连接中</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
           </button>
-          <button id="syncOfficial" title="与标准 Codex 共用后台，在两边追加消息、处理审批。请等当前任务完成后再启用。" hidden>共用后台…</button>
           <div class="grow"></div>
           <button id="project" title="查看工程会话"></button>
         </div>
@@ -108,7 +107,6 @@
           <button data-access="readOnly" title="只读沙箱，禁止直接写入">只读</button>
           <button id="approvalSettings" title="设置审批方式和可选超时操作">审批设置</button>
         </div>
-        <button id="enableOfficial" title="启用官方界面常驻，让两个侧栏共用后台和进行中的任务" hidden>与标准 Codex 共用后台…</button>
         <button id="editor">在编辑器中打开聊天</button>
       </section>
     </aside>

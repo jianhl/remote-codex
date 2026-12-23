@@ -181,7 +181,7 @@ test('旧后台快照中的 calib.png 按原工具条目查询，不把临时路
   const ref = { threadId: 't', turnId: 'v', entryId: 'exec-view', index: 0 };
   const file = { name: 'calib.png', source: encodeURIComponent('/tmp/session-a/calib.png') };
   const state = { cwd: '/project', ready: true, pid: 3, model: 'test', threadId: 't', turnId: 'v',
-    agentVersion: '0.1.21', shared: true, supportsEntryImages: true, approvals: [], history: [], notice: '',
+    agentVersion: '0.1.21', supportsEntryImages: true, approvals: [], history: [], notice: '',
     tasks: [{ id: 'v', status: 'inProgress', entries: [
       { id: ref.entryId, kind: 'tool', text: '查看图片', pictures: [file] },
     ] }] } satisfies State;

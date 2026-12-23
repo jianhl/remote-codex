@@ -21,11 +21,11 @@ export function setupPermissions(send, change) {
   let state;
   let draft;
   let pending;
-  const selected = () => draft ?? state?.access ?? (state?.supportsOfficialProtocol ? 'inherit' : state?.supportsSettings ? 'full' : 'ask');
+  const selected = () => draft ?? state?.access ?? (state?.supportsSessionSettings ? 'inherit' : state?.supportsSettings ? 'full' : 'ask');
 
   function draw() {
     const access = selected();
-    inherit.hidden = !state?.supportsOfficialProtocol || !!state.threadId || !draft;
+    inherit.hidden = !state?.supportsSessionSettings || !!state.threadId || !draft;
     inherit.disabled = trigger.disabled;
     trigger.dataset.access = access;
     trigger.textContent = accessNames[access] || '自定义';
@@ -50,7 +50,7 @@ export function setupPermissions(send, change) {
     trigger.focus();
   };
   inherit.onclick = () => {
-    if (state.threadId || !state.supportsOfficialProtocol) return;
+    if (state.threadId || !state.supportsSessionSettings) return;
     menu.hidePopover();
     draft = undefined;
     draw();

@@ -83,10 +83,10 @@ textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 #send svg { stroke-width: 2.2; }
 #alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; }
 #alert span { max-height: 90px; overflow: auto; overflow-wrap: anywhere; }
-#reconnect, #retryThread, #shareThread { flex: none; color: var(--vscode-foreground); }
-#alert:has(#retryThread:not([hidden])) { flex-wrap: wrap; justify-content: flex-start; }
-#alert:has(#retryThread:not([hidden])) span { flex-basis: 100%; }
-#shareThread { color: var(--vscode-textLink-foreground); }
+#reconnect, #retryThread { flex: none; color: var(--vscode-foreground); }
+#alert:has(:is(#retryThread, #startInTerminal):not([hidden])) { flex-wrap: wrap; justify-content: flex-start; }
+#alert:has(:is(#retryThread, #startInTerminal):not([hidden])) span { flex-basis: 100%; }
+#startInTerminal { max-width: 100%; }
 #approvals { max-height: 38vh; overflow: auto; }
 .approval { border: 1px solid var(--amber); padding: 12px; border-radius: 9px; margin-bottom: 8px; }
 .approval b { color: var(--amber); }
@@ -128,10 +128,17 @@ article.user { padding: 0; align-items: flex-end; background: transparent; margi
 .markdown > :last-child { margin-bottom: 0; }
 .markdown p, .markdown ol, .markdown ul { margin: 9px 0; }
 .markdown ul, .markdown ol { padding-left: 1.6em; }
-.markdown .picture-link, button.address-link { display: inline; padding: 0; border: 0; border-radius: 0; text-align: inherit; overflow-wrap: anywhere; }
+.markdown :is(.picture-link, .file-link, .file-path), button.address-link { display: inline; padding: 0; border: 0; border-radius: 0; text-align: inherit; overflow-wrap: anywhere; }
 .markdown .picture-link::after { content: attr(data-status); color: var(--muted); }
-.markdown :is(a[href], .picture-link), button.address-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-.markdown :is(a[href], .picture-link):hover, button.address-link:hover { color: var(--vscode-textLink-activeForeground, var(--accent)); }
+.markdown :is(a[href], .picture-link, .file-link), button.address-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.markdown :is(a[href], .picture-link, .file-link, .file-path):hover, button.address-link:hover { color: var(--vscode-textLink-activeForeground, var(--accent)); }
+.file-target { display: inline-flex; align-items: start; vertical-align: top; gap: 2px; max-width: 100%; }
+.markdown .file-path { min-width: 0; text-align: start; white-space: pre-wrap; user-select: text; font: .93em/1.65 var(--mono); color: var(--muted); }
+.markdown .file-path:hover:enabled { text-decoration: underline; text-underline-offset: 2px; }
+.markdown :is(.file-link, .file-path):disabled { opacity: 1; color: var(--muted); text-decoration: none; }
+.copy-path { padding: 3px; border: none; color: var(--muted); }
+.copy-path svg { width: 14px; height: 14px; }
+.copy-path:hover:enabled { color: var(--accent); }
 button.address-forward {
   gap: 4px; margin-inline: 6px 2px; padding: 1px 6px; max-width: calc(100% - 8px);
   vertical-align: middle; font-size: .9em; line-height: 1.55; font-weight: normal;
@@ -219,7 +226,6 @@ footer { margin-inline: var(--gutter); padding-bottom: 10px; position: relative;
 body:has(#options:popover-open, #addMenu:popover-open) #environment { visibility: hidden; }
 #connection, #environment button { font-size: 12px; margin: 0; color: inherit; }
 #environment button { padding: 4px 6px; min-height: 27px; }
-#environment #syncOfficial { color: var(--accent); white-space: nowrap; flex: none; }
 #environment #project { min-width: 0; display: block; text-align: right; }
 #connectionMenu { flex: none; }
 #connectionMenu > svg { width: 13px; height: 13px; }
@@ -275,7 +281,7 @@ body:is(.vscode-high-contrast,.vscode-high-contrast-light) { --full-access: var(
 
 aside { position: absolute; top: 0; right: 8px; max-height: 95%; min-height: 240px; width: min(300px, 96%);
   box-shadow: var(--vscode-widget-shadow) 0 8px 25px; border-radius: 12px; border: 1px solid var(--line); z-index: 4; }
-#editor, #enableOfficial { margin: 0 10px 10px; }
+#editor { margin: 0 10px 10px; }
 .popup { position: absolute; z-index: 5; padding: 6px; border-radius: 16px; background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
   box-shadow: 0 6px 20px var(--vscode-widget-shadow); border: 1px solid var(--line); overflow: auto; max-height: 60vh; }
 /* Webview 即面板的可用区域。顶栏换行时菜单仍从顶栏下沿开始。 */

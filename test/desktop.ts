@@ -26,14 +26,13 @@ async function main() {
   const history = process.argv[3] === 'history';
   const picture = process.argv[3] === 'picture';
   const ports = process.argv[3] === 'ports';
-  const legacy = diff || questions || context || history || ports ? undefined : process.argv[3];
-  const previous = legacy ? process.argv[4] || (picture ? '0.1.21' : '0.1.1') : diff && process.argv[4] === 'upgrade' ? '0.1.7'
-    : diff && process.argv[4] === 'compat' ? '0.1.8' : undefined;
-  if (previous) assert.match(previous, /^\d+\.\d+\.\d+$/);
-  const busy = legacy === 'busy';
+  const terminalFailure = process.argv[3] === 'terminal-failure';
+  const terminal = terminalFailure || process.argv[3] === 'terminal';
+  const busy = process.argv[3] === 'busy';
   const prior = busy ? 1 : 0;
   const remote = mode === 'remote-wsl';
-  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (picture || (diff || questions || context || history || ports) && !previous));
+  assert.ok(['wsl', 'ssh', 'unc'].includes(mode) || remote && (picture || diff || questions || context || history || ports || terminal));
+  assert.ok(!process.argv[4], '请用 test:upgrade 验证独立版本与旧服务的隔离');
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const vsix = join(process.cwd(), pkg.name + '-' + pkg.version + '.vsix');
   assert.ok(existsSync(vsix), '请先运行 npm run package');
@@ -57,6 +56,10 @@ async function main() {
     const install = join(extensions, pkg.publisher + '.' + pkg.name + '-' + pkg.version);
     mkdirSync(extensions);
     renameSync(join(dir, 'extension'), install);
+    // 只修改测试扩展的临时副本。WSL / SSH 另起宿主时也要使用本次随机账号目录。
+    const entry = join(install, 'dist', remote ? 'extension.cjs' : 'relay.cjs');
+    writeFileSync(entry, 'process.env.REMOTE_CODEX_HOME = ' + JSON.stringify(process.env.REMOTE_CODEX_HOME)
+      + ';\n' + readFileSync(entry, 'utf8'));
     if (ports) {
       origin.listen(0, '127.0.0.1');
       await once(origin, 'listening');
@@ -73,7 +76,7 @@ async function main() {
     }
     if (remote) {
       // Remote-WSL 不继承 Windows 端的 machine 设置。仅给临时开发宿主指定测试 CLI，
-      // 避免该用户已启用的共享后台接管测试工程，或把测试消息发给日常账号。
+      // 避免把测试消息发给日常账号。
       const manifest = join(install, 'package.json');
       const config = JSON.parse(readFileSync(manifest, 'utf8'));
       config.contributes.configuration.properties['remoteCodex.executable'].default = f.executable;
@@ -103,7 +106,7 @@ async function main() {
         "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))",
         '$key=Join-Path $env:RC_TEST_DIR client',
         'New-Item -ItemType File -Path $key | Out-Null',
-        'Set-Acl -LiteralPath $key -AclObject $acl',
+        '[System.IO.File]::SetAccessControl($key,$acl)',
         '[System.IO.File]::WriteAllBytes($key,[System.IO.File]::ReadAllBytes($env:RC_TEST_KEY))',
       ].join('; ')], { env: { ...process.env, RC_TEST_DIR: win(dir), RC_TEST_KEY: win(join(f.dir, 'client')),
         WSLENV: 'RC_TEST_DIR:RC_TEST_KEY' } });
@@ -113,7 +116,10 @@ async function main() {
       sshConfig = win(path);
       mapping = { ...target, sshHost: 'test-shared', relayPath: join(install, 'dist/relay.cjs') };
     }
+    const legacy = '/home/demo/.remote-codex/official/codex';
+    const custom = '/custom/bin/codex';
     writeFileSync(join(data, 'settings.json'), JSON.stringify({
+      ...(terminal && { 'chatgpt.cliExecutable': mode === 'ssh' ? custom : legacy, 'chatgpt.openOnStartup': false }),
       ...(process.argv[3] === 'inline' && { 'diffEditor.renderSideBySide': false }),
       ...(process.argv[3] === 'narrow' && { 'diffEditor.renderSideBySideInlineBreakpoint': 5000 }),
       'remoteCodex.executable': f.executable, 'remoteCodex.localBackend': 'wsl',
@@ -122,7 +128,7 @@ async function main() {
       // 独立测试配置仅允许本机 WSL 的 UNC 主机，直接打开目录时不提供工程映射。
       'security.allowedUNCHosts': mode === 'unc' ? ['wsl.localhost'] : [],
       'remoteCodex.projectMappings': mode === 'unc' || remote ? [] : [mapping], 'remoteCodex.sshConfigFile': sshConfig,
-      'remoteCodex.checkForUpdates': false, 'workbench.startupEditor': 'none',
+      'workbench.startupEditor': 'none',
       'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'extensions.autoCheckUpdates': false,
       'extensions.autoUpdate': false, 'chat.disableAIFeatures': true, 'window.restoreWindows': 'none',
       'workbench.tips.enabled': false,
@@ -139,15 +145,11 @@ async function main() {
       copyFileSync(join(__dirname, 'fixtures/示例.png'), join(folder, file));
       return '![' + name + '](<' + join(i < 2 ? folder : '截图', file) + '>)';
     });
-    // 升级测试先用真实旧服务占住工程套接字。仅桌面端装新 VSIX，不提前替它停止服务。
-    const agentFile = previous ? join(f.dir, 'old-agent.cjs') : join(install, 'dist', 'agent.cjs');
-    if (previous) writeFileSync(agentFile, execFileSync('unzip',
-      ['-p', 'remote-codex-' + previous + '.vsix', 'extension/dist/agent.cjs']));
+    const agentFile = join(install, 'dist', 'agent.cjs');
     client = await Client.connect(paths, s => { state = s; }, () => {},
       () => ({ executable: f.executable, agentFile }));
     await until(() => state?.ready, '隔离测试服务就绪');
     const oldPid = state!.pid;
-    if (legacy) assert.ok(!state!.supportsRecordedImages);
     if (ports) {
       f.setNext('wait');
       await client.send({ type: 'send', threadId: null, text: '部署版本' });
@@ -195,13 +197,15 @@ async function main() {
       f.viewImage(file);
       await f.waitRequest();
       const view = await until(() => state?.tasks.at(-1)?.entries.find(e => e.pictures?.[0]?.name === 'calib.png'),
-        '旧后台已收到图片条目');
+        '后台已收到图片条目');
       const source = view.pictures![0].source!;
-      await assert.rejects(client.send({ type: 'image', source }), /只显示当前工程内的图片/);
+      const picture = await client.send({ type: 'image', source });
+      assert.ok(picture?.type === 'image');
+      assert.deepEqual(Buffer.from(picture.base64, 'base64'), readFileSync(file));
       if (mode === 'ssh') rmSync(file);
     }
     if (busy) {
-      await client.send({ type: 'send', threadId: null, text: '旧版服务正在工作' });
+      await client.send({ type: 'send', threadId: null, text: '常驻服务正在工作' });
       await f.waitRequest();
     }
     const oldThread = state!.threadId;
@@ -226,6 +230,23 @@ async function main() {
       writeFileSync(join(f.cwd, 'src/one.ts'), '// ide-selection-marker\n');
       writeFileSync(join(f.cwd, 'src/two.ts'), '// second-tab-marker\n');
     }
+    if (terminal) {
+      await client.send({ type: 'stop' });
+      client.dispose();
+      await until(() => !existsSync(paths.socket), '初始服务已退出');
+      renameSync(f.executable, f.executable + '.disabled');
+      // 远程窗口在首份未就绪快照之后退出。映射窗口则在常驻进程启动前报错。
+      if (remote && !terminalFailure) {
+        writeFileSync(f.executable, '#!/bin/sh\nmv "$0.disabled" "$0"\nsleep 1\nexit 1\n', { mode: 0o700 });
+      } else if (!terminalFailure) {
+        const restore = 'if (JSON.parse(Buffer.from(process.argv[2], "base64").toString()).terminalStart) ' +
+          'require("node:fs").renameSync(' + JSON.stringify(f.executable + '.disabled') + ', ' + JSON.stringify(f.executable) + ');\n';
+        writeFileSync(entry, restore + readFileSync(entry, 'utf8'));
+      }
+      const helper = join(install, 'dist/terminalStart.cjs');
+      writeFileSync(helper, 'require("node:fs").appendFileSync(require("node:path").join(__dirname, "../../../terminal-runs"), "start\\n");\n'
+        + readFileSync(helper, 'utf8'));
+    }
     const authority = 'vscode-remote://wsl+' + process.env.WSL_DISTRO_NAME;
     const project = remote ? authority + f.cwd : win(mode === 'unc' ? f.cwd : local);
     const child = spawn('node.exe', [win(join(__dirname, 'desktop.cjs')), win(driver), win(dir), project,
@@ -235,6 +256,26 @@ async function main() {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('桌面窗口退出码 ' + code)));
     });
+    if (terminal) {
+      if (!terminalFailure) {
+        await until(() => existsSync(join(dir, 'terminal-ready')) || child.exitCode !== null, '工作台自动重连', 80000);
+        if (child.exitCode !== null) await done;
+        client = await Client.connect(paths, s => { state = s; }, () => {});
+        assert.ok(state?.ready && state.pid !== oldPid);
+        assert.equal(state.threadId, null);
+        await client.send({ type: 'stop' });
+        client.dispose();
+        client = undefined;
+      }
+      await done;
+      assert.ok(!existsSync(paths.socket));
+      assert.equal(readFileSync(join(dir, 'terminal-runs'), 'utf8'), 'start\n');
+      const settings = JSON.parse(readFileSync(join(data, 'settings.json'), 'utf8'));
+      assert.equal(settings['chatgpt.cliExecutable'], mode === 'ssh' ? custom : undefined);
+      assert.equal(settings['chatgpt.openOnStartup'], false);
+      assert.equal(f.count, 0);
+      return;
+    }
     if (picture) {
       await done;
       assert.equal(state?.pid, oldPid);
@@ -305,17 +346,6 @@ async function main() {
     }
     if (diff) {
       await done;
-      if (previous) {
-        const threadId = state!.threadId;
-        client.dispose();
-        let restored: State | undefined;
-        client = await Client.connect(paths, s => { restored = state = s; }, () => {});
-        const current = await until(() => restored?.ready && restored, '查看文件后重新核对常驻服务');
-        assert.equal(current.threadId, threadId);
-        assert.notEqual(current.pid, oldPid);
-        assert.equal(current.agentVersion, pkg.version);
-        console.log('已核对', previous, '服务升级到支持问题卡片的版本，原线程保持不变');
-      }
       assert.match(readFileSync(price, 'utf8'), /return price \* quantity;/);
       assert.ok(!existsSync(gone), '查看缺失文件时不能重新创建文件');
       const settings = JSON.parse(readFileSync(join(data, 'settings.json'), 'utf8'));
@@ -327,16 +357,6 @@ async function main() {
     }
     const reply = async () => {
       await f.waitRequest();
-      if (legacy) {
-        let received: State | undefined;
-        client = await Client.connect(paths, s => { received = state = s; }, () => {});
-        const latest = await until(() => received?.ready && received, '升级后重新接入');
-        assert.equal(latest.agentVersion, pkg.version);
-        assert.ok(latest.supportsAdd && latest.supportsSettings);
-        assert.notEqual(latest.pid, oldPid);
-        if (busy) assert.equal(latest.threadId, oldThread);
-        console.log('桌面工作台从', previous, '自动升级，原服务状态', legacy);
-      }
       assert.equal(f.lastInput.projectFile, true);
       assert.equal(f.lastInput.image, true);
       assert.deepEqual(f.lastModel, { model: 'gpt-6.3-astra', effort: 'max', tier: mode === 'ssh' ? 'priority' : undefined });
@@ -370,11 +390,11 @@ async function main() {
     };
     const task = (async () => {
       if (busy) {
-        await until(() => existsSync(join(dir, 'old-menu-checked')) || child.exitCode !== null, '检查旧版任务', 60000);
+        await until(() => existsSync(join(dir, 'menu-checked')) || child.exitCode !== null, '检查运行中的任务', 60000);
         assert.equal(state!.pid, oldPid);
         assert.ok(state!.turnId);
         f.setNext('wait');
-        f.release(false, undefined, '旧版任务正常完成');
+        f.release(false, undefined, '原任务正常完成');
       }
       await until(() => f.count > prior || child.exitCode !== null, '桌面工作台提交消息', 90000);
       if (f.count > prior) await reply();
@@ -403,7 +423,7 @@ async function main() {
       }
     }
     f.close();
-    if (previous && existsSync(paths.socket)) {
+    if (terminal && existsSync(paths.socket)) {
       client?.dispose();
       client = await Client.connect(paths, s => { state = s; }, () => {}).catch(() => undefined);
       await delay(100);

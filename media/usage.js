@@ -8,9 +8,9 @@ const source = $('usageSource');
 
 const unavailable = {
   apiKey: '当前使用 API Key，无法查看 ChatGPT 用量。请在远端用 ChatGPT 账号登录 Codex。',
-  signedOut: '尚未登录 ChatGPT。请在远端执行 codex login，登录后刷新。',
+  signedOut: '尚未登录 ChatGPT。请在执行端运行 codex login，使用 ChatGPT 账号登录后刷新。',
   provider: '当前模型提供商未提供 ChatGPT 用量。请确认远端 Codex 的登录方式。',
-  cliMissing: '旧后台仍在运行。请启用远端官方 Codex 插件，或在远程设置中配置 remoteCodex.executable，再刷新用量。',
+  cliMissing: '旧后台仍在运行。请在执行端安装标准 Codex 插件或配置 remoteCodex.executable，再刷新用量。',
   error: '读取用量失败。请检查远端网络、登录状态和 Codex 版本，然后刷新。',
 };
 

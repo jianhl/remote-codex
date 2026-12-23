@@ -38,7 +38,7 @@ function approvalOptions(method: string, p: Params) {
     else continue;
     decisions.push(value);
   }
-  // 该版官方客户端即使只收到 cancel 也会提供 Deny。decline 仅拒绝这条命令，cancel 会中断整轮。
+  // decline 仅拒绝这条命令，cancel 会中断整轮。
   // 此处只补拒绝，绝不能据此新增服务端未给出的允许、会话授权或持久化选项。
   if (method === 'item/commandExecution/requestApproval' && decisions.includes('cancel') && !decisions.includes('decline')) {
     const index = decisions.indexOf('cancel');
@@ -84,7 +84,7 @@ export class Approvals {
 
   replyTimeout(s: State): { delay: number; mode: AutoSelectMode } | undefined {
     const settings = this.viewers?.get(s) ?? this.settings;
-    if (s.shared || settings.approvalMode !== 'automatic' || settings.autoSelect === false) return;
+    if (settings.approvalMode !== 'automatic' || settings.autoSelect === false) return;
     return this.visible(s) ? { delay: settings.timeoutSeconds * 1000, mode: settings.autoSelectMode ?? 'first' }
       : { delay: 0, mode: 'first' };
   }
@@ -209,7 +209,7 @@ export class Approvals {
     const item = task?.entries.find(e => e.id === p.itemId);
     const a: Approval = { token: randomUUID(), title: '', detail: '', reason: p.reason ?? '', turnId: p.turnId ?? '' };
     const settings = method === 'item/tool/requestUserInput' ? this.viewers?.get(s) ?? this.settings : this.settings;
-    const timed = !s.shared && settings.approvalMode === 'automatic' && method !== 'mcpServer/elicitation/request';
+    const timed = settings.approvalMode === 'automatic' && method !== 'mcpServer/elicitation/request';
     const mode = !timed || settings.autoSelect === false ? false : settings.autoSelectMode ?? 'first';
     let permissions: unknown;
     switch (method) {
@@ -217,13 +217,10 @@ export class Approvals {
         a.form = elicitation(p);
         a.title = 'MCP · ' + (p.serverName || '工具请求');
         a.reason = p.message ?? '';
-        if (a.form.officialOnly) a.detail = s.shared
-          ? '此请求需要官方界面的专用控件，请在官方 Codex 侧栏打开同一会话处理。'
-          : '独立工作台无法完成此专用请求。可拒绝或取消后，在官方 Codex 侧栏重新发起。';
+        if (a.form.unsupported) a.detail = '当前工作台不支持此请求的格式，请拒绝或取消。';
         break;
       case 'item/tool/requestUserInput': {
         if (!task || !p.questions?.length || p.questions.length > 32) {
-          if (s.shared) { s.notice = '无法核对提问，请在官方侧栏处理。'; return; }
           return this.rpc.reply(id, { answers: {} });
         }
         a.title = '回答问题';
@@ -254,13 +251,12 @@ export class Approvals {
         a.detail = JSON.stringify(permissions, null, 2);
         break;
       default:
-        if (!s.shared) this.rpc.unsupported(id, method);
-        s.notice = '当前版本无法处理请求 ' + method + (s.shared ? '，请在官方侧栏处理。' : '');
+        this.rpc.unsupported(id, method);
+        s.notice = '当前版本无法处理请求 ' + method;
         return;
     }
     // MCP 提问可能不属于某轮，服务端以 requestId 而非 turnId 标识它。
     if (!a.form && (!task || (!a.questions && !a.detail.trim()))) {
-      if (s.shared) { s.notice = '审批缺少有效的任务或操作详情，请在官方侧栏处理。'; return; }
       this.rpc.reply(id, permissions !== undefined ? { permissions: {}, scope: 'turn' } : { decision: 'decline' });
       s.notice = '审批缺少有效的任务或操作详情，已拒绝。';
       return;
@@ -268,9 +264,9 @@ export class Approvals {
     // humanCommand 是 App Server 明确要求本人确认的请求。即使处于完全访问，也不自动代签。
     const { options, decisions } = a.questions || a.form ? { options: undefined, decisions: [] as unknown[] } : approvalOptions(method, p);
     if (options && !options.length) {
-      // 服务端没有给出可识别的决定。共享时不可替官方窗口回复，独立时返回协议错误。
-      if (!s.shared) this.rpc.unsupported(id, method);
-      s.notice = s.shared ? '没有可用的审批选项，请在官方侧栏处理。' : '执行端未提供可识别的审批选项。';
+      // 服务端没有给出可识别的决定。返回协议错误。
+      this.rpc.unsupported(id, method);
+      s.notice = '执行端未提供可识别的审批选项。';
       return;
     }
     a.options = options;
@@ -280,11 +276,11 @@ export class Approvals {
       timed: timed && (!!a.questions || decisions.includes(automatic)) };
     this.pending.set(a.token, r);
     if (!r.timed) {
-      // 官方扩展固定等待 90 秒后跳过非阻塞工具问题。阻塞问题和权限申请必须保持待处理。
+      // 等待 90 秒后跳过非阻塞工具问题。阻塞问题和权限申请必须保持待处理。
       // MCP 只遵循协议明确给出的自动拒绝期限，绝不能用超时批准表单或执行授权。
       s.approvals.push(a);
       const timeout = a.questions && p.isBlocking !== true ? 90000
-        : a.form && !a.form.officialOnly ? p._meta?.autoResolutionMs : undefined;
+        : a.form && !a.form.unsupported ? p._meta?.autoResolutionMs : undefined;
       if (timeout && Number.isInteger(timeout) && timeout >= 5000 && timeout <= 300000) {
         a.deadline = Date.now() + timeout;
         a.defaultLabel = a.questions ? '跳过，不代选' : '拒绝本次';

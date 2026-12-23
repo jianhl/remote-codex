@@ -50,6 +50,6 @@ export function formControls(box, request, { element, button, send }) {
     send({ type: 'elicit', token, action, ...(action === 'accept' && { values: inputs.map(i => i.read()) }) });
   }
   actions.append(button('取消', () => respond('cancel')), button('拒绝', () => respond('decline')));
-  if (!form.officialOnly) actions.append(button(form.url ? '已完成' : '确认提交', () => respond('accept'), 'primary'));
+  if (!form.unsupported) actions.append(button(form.url ? '已完成' : '确认提交', () => respond('accept'), 'primary'));
   box.append(actions);
 }

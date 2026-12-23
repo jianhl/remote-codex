@@ -10,7 +10,6 @@ import { createFixture, until } from './fixture';
 
 async function main() {
   const f = await createFixture();
-  process.env.CODEX_HOME = join(f.dir, 'codex-home');
   process.env.REMOTE_CODEX_IDLE_SECONDS = '1';
   const paths = projectPaths(f.cwd);
   let state!: State;

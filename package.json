@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.25",
+  "version": "0.1.30",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -99,24 +99,9 @@
         "category": "Remote Codex"
       },
       {
-        "command": "remoteCodex.enableOfficial",
-        "category": "Remote Codex",
-        "title": "启用官方界面常驻"
-      },
-      {
-        "command": "remoteCodex.disableOfficial",
-        "category": "Remote Codex",
-        "title": "恢复官方插件原设置"
-      },
-      {
-        "command": "remoteCodex.stopOfficial",
-        "category": "Remote Codex",
-        "title": "空闲时停止官方常驻服务"
-      },
-      {
-        "command": "remoteCodex.checkUpdates",
-        "category": "Remote Codex",
-        "title": "检查官方插件更新"
+        "command": "remoteCodex.startInTerminal",
+        "title": "通过 VS Code 终端启动常驻服务",
+        "category": "Remote Codex"
       },
       {
         "command": "remoteCodex.projects",
@@ -142,11 +127,11 @@
         "remoteCodex.approvalMode": {
           "type": "string",
           "scope": "machine",
-          "enum": ["official", "automatic"],
-          "default": "official",
+          "enum": ["manual", "automatic"],
+          "default": "manual",
           "enumDescriptions": [
             "等待人工审批和阻塞提问。非阻塞工具提问 90 秒未回答时提交空答案。",
-            "仅在独立工作台启用下方配置的超时审批和自动选择。共享官方后台时始终使用官方规则。"
+            "启用下方配置的超时审批和自动选择。"
           ],
           "description": "处理 Codex 审批和提问的方式。更改对新请求生效。"
         },
@@ -193,28 +178,12 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "执行端 Codex 的绝对路径。留空自动查找。macOS 和 Linux 填写本机 codex 路径，Windows 原生模式填写 codex.exe 路径，WSL、SSH 填写目标 Linux 路径。"
+          "description": "留空自动跟随执行端标准 Codex 插件内置的 CLI，找不到时使用独立安装的 CLI。填写绝对路径可固定使用指定程序。WSL、SSH 填写目标 Linux 路径，Windows 原生模式填写 codex.exe 路径。"
         },
         "remoteCodex.autoOpen": {
           "type": "boolean",
           "default": true,
           "description": "重新打开使用过 Remote Codex 的项目时自动恢复工作台。"
-        },
-        "remoteCodex.checkForUpdates": {
-          "type": "boolean",
-          "scope": "application",
-          "default": true,
-          "description": "每天检查一次 VS Code 扩展市场中的官方插件版本。只提示，不下载，不替换运行中的后台。"
-        },
-        "remoteCodex.updateChannel": {
-          "type": "string",
-          "scope": "application",
-          "enum": [
-            "stable",
-            "prerelease"
-          ],
-          "default": "stable",
-          "description": "用于官方 Codex 插件更新提醒的市场渠道。预发布版用户请选择 prerelease。"
         },
         "remoteCodex.localBackend": {
           "scope": "machine",
@@ -286,10 +255,8 @@
     "test:ssh": "npm run build && node --import tsx test/remote.ts ssh",
     "vscode:prepublish": "npm run check && npm run build",
     "package": "vsce package --no-dependencies",
-    "test:official": "npm run build && node --import tsx test/coexist.ts && node --import tsx test/official.ts && node --import tsx test/interop.ts",
     "test:ui": "npm run build && python3 test/webview.py",
     "test:desktop": "node --import tsx test/desktop.ts",
-    "test:official-desktop": "node --require tsx/cjs test/official-desktop.cjs",
     "test:shared": "npm run build && node --import tsx test/shared.ts",
     "test:live": "npm run build && node --import tsx test/live.ts",
     "test:idle": "npm run build && node --import tsx test/idle.ts",
@@ -300,14 +267,12 @@
     "@types/markdown-it": "^14.2.0",
     "@types/node": "^22.15.0",
     "@types/vscode": "1.96.0",
-    "@types/ws": "^8.18.2",
     "@vscode/vsce": "4.1.1",
     "esbuild": "^0.25.0",
     "highlight.js": "^11.13.0",
     "markdown-it": "^14.3.4",
     "tsx": "^4.20.3",
-    "typescript": "~5.8.3",
-    "ws": "^8.23.4"
+    "typescript": "~5.8.3"
   },
   "overrides": {
     "@vscode/vsce": {

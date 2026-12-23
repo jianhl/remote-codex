@@ -48,7 +48,7 @@ export async function visitChat(home: Target, location: Location,
     if (disconnected || !latest?.ready || !sameProject(latest, location))
       throw new Error('无法连接会话所属的工作区。');
     // 其他目录也可能仍在运行打开即 resume 的旧服务。只在空闲时按已核验的 PID 交接一次。
-    if (!upgradePid && needsServiceUpgrade(latest, target.kind !== 'native', target.settings.shared) && idleForUpgrade(latest)) {
+    if (!upgradePid && needsServiceUpgrade(latest, target.kind !== 'native') && idleForUpgrade(latest)) {
       client.dispose();
       return visitChat(home, location, changed, closed, bundle, latest.pid);
     }

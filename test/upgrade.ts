@@ -1,100 +1,95 @@
-/** 从旧 VSIX 提取真实旧服务，覆盖“只升级前端，后台还在运行”的路径。
- * 使用独立 CODEX_HOME 和本地模型。测试只管理随机工程，绝不连接用户工作区。
- */
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+/** 用已发布的旧 VSIX 和本地模型验证隔离边界。新旧进程都在本次测试专用的 HOME 内运行。 */
+import { execFileSync, spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
-import { Client, type Start } from '../src/client';
-import { projectPaths } from '../src/paths';
-import { idleForUpgrade, needsServiceUpgrade, version, type State } from '../src/protocol';
+import { Client } from '../src/client';
+import { projectPaths, type Paths } from '../src/paths';
+import { idleForUpgrade, version, type State } from '../src/protocol';
 import { createFixture, until } from './fixture';
 
 async function check(oldVersion: string) {
   const f = await createFixture();
-  process.env.CODEX_HOME = join(f.dir, 'codex-home');
+  const originalHome = process.env.HOME;
+  process.env.HOME = f.dir;
   const paths = projectPaths(f.cwd);
-  const clients: Client[] = [];
   const legacy = join(f.dir, 'agent.cjs');
-  const start = () => ({ executable: f.executable, agentFile: join(__dirname, '../dist/agent.cjs') });
-  const connect = async (launch: Start, pid?: number) => {
+  const cli = join(f.dir, 'old-cli');
+  const store = join(f.dir, '.codex');
+  const clients: Client[] = [];
+  let child: ReturnType<typeof spawn> | undefined;
+  const connect = async (address: Paths, upgradePid?: number) => {
     let latest: State | undefined;
-    const client = await Client.connect(paths, s => { latest = s; }, () => {}, launch, pid);
+    const start = () => ({ executable: f.executable, agentFile: join(__dirname, '../dist/agent.cjs') });
+    const client = await Client.connect(address, s => { latest = s; }, () => {},
+      address === paths ? start : undefined, upgradePid);
     clients.push(client);
     await until(() => latest?.ready, '等待常驻服务');
     return { client, get state() { return latest!; } };
   };
   try {
+    mkdirSync(store, { mode: 0o700 });
+    copyFileSync(join(f.dir, 'codex-home', 'config.toml'), join(store, 'config.toml'));
+    writeFileSync(cli, readFileSync(f.executable, 'utf8').replace(join(f.dir, 'codex-home'), store), { mode: 0o700 });
     writeFileSync(legacy, execFileSync('unzip', ['-p', 'remote-codex-' + oldVersion + '.vsix', 'extension/dist/agent.cjs']));
-    const old = await connect(() => ({ executable: f.executable, agentFile: legacy }));
-    assert.ok(needsServiceUpgrade(old.state));
-    const pid = old.state.pid;
-    const expected = old.state.supportsSettings ? 'ask' : 'full';
-    await old.client.send({ type: 'send', text: '保留这次任务', threadId: null, ...(old.state.supportsSettings && { access: 'ask' }) });
+    child = spawn(process.execPath, [legacy, cli, f.cwd, 'standalone'], {
+      env: { ...process.env, CODEX_HOME: store, REMOTE_CODEX_HOME: undefined }, stdio: ['ignore', 'ignore', 'inherit'],
+    });
+    const root = join(f.dir, '.remote-codex');
+    const find = () => readdirSync(root).find(d => existsSync(join(root, d, 'agent.sock')));
+    await until(find, '旧客户端套接字');
+    const dir = join(root, find()!);
+    assert.notEqual(dir, paths.dir);
+    const socket = join(dir, 'agent.sock');
+    const old = await connect({ ...paths, dir, socket });
+    await old.client.send({ type: 'send', text: '保留这次任务', threadId: null });
     await f.waitRequest();
-    const id = old.state.threadId;
-    assert.ok(id && old.state.turnId);
-    // 即使宿主已看到空闲快照，执行端仍会再次检查任务。不能让另一台电脑打断它。
-    const busy = await connect(() => assert.fail('执行中不应启动新进程'), pid);
-    assert.equal(busy.state.pid, pid);
-    assert.equal(busy.state.turnId, old.state.turnId);
+    const { pid, threadId, turnId } = old.state;
+    assert.ok(threadId && turnId);
+    const index = join(dir, 'threads.json');
+    const before = readFileSync(index, 'utf8');
+
+    const [first, second] = await Promise.all([connect(paths, pid), connect(paths)]);
+    assert.equal(first.state.isolated, true);
+    assert.equal(first.state.agentVersion, version);
+    assert.notEqual(first.state.pid, pid);
+    assert.equal(first.state.pid, second.state.pid);
+    assert.equal(first.state.threadId, null);
+    assert.deepEqual(first.state.history, []);
+    const page = await first.client.send({ type: 'browse', cursor: null, all: true });
+    assert.ok(page?.type === 'page' && !page.rows.length);
+    await assert.rejects(first.client.send({ type: 'switch', threadId }));
+    assert.equal(first.state.threadId, null);
+    assert.equal(old.state.turnId, turnId);
+    assert.equal(readFileSync(index, 'utf8'), before);
+    await second.client.send({ type: 'stop' });
+    await until(() => !existsSync(paths.socket), '新服务退出');
+    assert.ok(existsSync(socket));
+    const answer = f.release();
+    await until(() => idleForUpgrade(old.state), '原任务完成');
+    assert.ok(old.state.tasks.some(t => t.entries.some(e => e.text === answer)));
     assert.equal(f.count, 1);
-    const completed = f.release();
-    await until(() => idleForUpgrade(old.state), '旧任务完成');
-    const different = await connect(() => assert.fail('旧 PID 不匹配时不应启动新进程'), pid + 1);
-    assert.equal(different.state.pid, pid);
-    await assert.rejects(connect(() => ({ ...start(), executable: join(f.dir, 'missing') }), pid), /ENOENT/);
-    assert.equal((await connect(start)).state.pid, pid);
-    const before = JSON.parse(readFileSync(paths.index, 'utf8'));
-    // 两个窗口同时升级，同一个工程最终只允许一份服务。
-    const [upgraded, joined] = await Promise.all([connect(start, pid), connect(start, pid)]);
-    const current = upgraded.state;
-    assert.notEqual(current.pid, pid);
-    assert.equal(current.pid, joined.state.pid);
-    assert.equal(current.agentVersion, version);
-    assert.equal(current.threadId, id);
-    assert.equal(current.historySnapshot, true);
-    assert.equal(current.access, 'inherit');
-    assert.equal(needsServiceUpgrade(current), false);
-    assert.ok(current.tasks.some(t => t.entries.some(e => e.text === completed)));
-    assert.deepEqual(JSON.parse(readFileSync(paths.index, 'utf8')), before);
-    assert.equal(f.count, 1);
-    const page = await upgraded.client.send({ type: 'files', directory: '' });
-    assert.equal(page?.type, 'files');
-    f.setNext('wait');
-    await upgraded.client.send({ type: 'send', threadId: id, text: '接续原线程并核对权限' });
-    await f.waitRequest();
-    assert.equal(upgraded.state.access, expected);
-    assert.equal(upgraded.state.threadId, id);
-    f.release();
-    await until(() => idleForUpgrade(upgraded.state), '接续后完成');
-    await upgraded.client.send({ type: 'switch', threadId: null });
-    assert.equal(upgraded.state.access, 'inherit');
-    assert.equal(joined.state.threadId, id);
-    await upgraded.client.send({ type: 'stop' });
-    await until(() => !existsSync(paths.socket), '升级后正常退出');
-    await delay(700);
-    assert.equal(existsSync(paths.socket), false, '重复升级不能在退出后再次启动进程');
-    console.log(oldVersion + ' → ' + version + '，运行中保护、错误路径、并发更新、原会话和权限恢复、默认跟随 Codex 通过');
+    await old.client.send({ type: 'stop' });
+    await until(() => !existsSync(socket), '测试旧服务退出');
+    console.log(oldVersion + ' → ' + version + '，新窗口共用独立服务，未接管旧会话，停止新服务后原任务照常完成');
   } finally {
     for (const client of clients) client.dispose();
+    if (child?.exitCode === null) child.kill();
     if (existsSync(paths.socket)) {
       const control = await Client.connect(paths, () => {}, () => {}).catch(() => undefined);
       await control?.send({ type: 'stop' }).catch(() => {});
       control?.dispose();
     }
     f.close();
-    await delay(500);
-    if (!existsSync(paths.socket)) {
-      rmSync(paths.dir, { recursive: true, force: true });
-      rmSync(f.dir, { recursive: true, force: true });
-    }
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    await until(() => !existsSync(paths.socket) && (child?.exitCode !== null || child.signalCode), '清理测试进程');
+    rmSync(f.dir, { recursive: true, force: true });
   }
 }
 async function main() {
   const versions = process.argv.slice(2);
-  for (const previous of versions.length ? versions : ['0.1.11', '0.1.12']) {
+  for (const previous of versions.length ? versions : ['0.1.25']) {
     assert.match(previous, /^\d+\.\d+\.\d+$/);
     await check(previous);
   }

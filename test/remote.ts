@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { projectPaths } from '../src/paths';
+import { stageStart } from '../src/recovery';
 import { pictureSource } from '../src/pictureSource';
 import type { Action, Answer, Query, State } from '../src/protocol';
 import { createFixture, until } from './fixture';
@@ -16,15 +17,15 @@ const mode = process.argv[2];
 async function main() {
   assert.ok(['wsl', 'ssh'].includes(mode));
   const f = await createFixture();
-  process.env.CODEX_HOME = join(f.dir, 'codex-home');
   const paths = projectPaths(f.cwd);
   let child: number | undefined;
   let transport: ReturnType<typeof wslTransport> | undefined;
   try {
-    transport = mode === 'wsl' ? wslTransport() : await sshTransport(f.dir);
+    const ssh = mode === 'ssh' ? await sshTransport(f.dir) : undefined;
+    transport = ssh ?? wslTransport();
     async function visit(action: Action | Query | null = null) {
       const encoded = Buffer.from(JSON.stringify(action)).toString('base64');
-      const result = await transport!.run(['/usr/bin/env', 'CODEX_HOME=' + process.env.CODEX_HOME,
+      const result = await transport!.run(['/usr/bin/env', 'REMOTE_CODEX_HOME=' + process.env.REMOTE_CODEX_HOME,
         process.execPath, '--import', require.resolve('tsx'),
         join(__dirname, 'host.ts'), f.cwd, f.executable, encoded]);
       const reply: { hostPid: number; state: State; answer?: Answer } = JSON.parse(result.stdout.trim());
@@ -87,7 +88,7 @@ async function main() {
     assert.equal(f.count, 1);
     console.log(`${mode} 宿主 ${first.hostPid} → ${second.hostPid}，服务 ${pid}，Codex ${codexPid}，离线完成且未重发`);
 
-    // 短命宿主断开后，官方规则保留待处理的请求，另一个宿主只能用原有令牌回复。
+    // 短命宿主断开后，人工模式保留待处理的请求，另一个宿主只能用原有令牌回复。
     const marker = join(f.cwd, 'approved.txt');
     for (const question of [false, true]) {
       f.setNext('wait');
@@ -118,6 +119,15 @@ async function main() {
     await until(() => !existsSync(paths.socket), '停止服务');
     // 锁会在旧进程真正退出时释放。连接操作不能误连到尚未退出的旧进程。
     await until(() => !existsSync('/proc/' + pid), '释放启动锁');
+    const start = stageStart({ kind: 'native', folder: f.cwd, local: f.cwd, settings: { executable: f.executable } },
+      join(__dirname, '../dist'));
+    try {
+      const { stdout } = await transport.run([process.execPath, start.helper, start.id]);
+      await start.wait(AbortSignal.timeout(1000));
+      assert.match(stdout, /服务已就绪/);
+      assert.equal(f.count, 6);
+      console.log(mode + ' 工作区终端在原执行端启动，未重发消息');
+    } finally { start.dispose(); }
     const restored = (await visit()).state;
     assert.notEqual(restored.pid, pid);
     assert.equal(restored.threadId, threadId);

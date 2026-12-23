@@ -4,15 +4,15 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { visitChat, type Visit } from './chatVisit';
-import { officialEnabled, registerOfficial } from './official';
-import { launcher } from './runtime';
+import { startTerminal } from './startTerminal';
+import { removeLegacyLauncher } from './legacySettings';
 import { legacyPage } from './history';
 import { localFile, RecentEditors } from './ideContext';
 import { HistoryPages } from './turnHistory';
 import { Snapshots } from './snapshots';
 import { DiffEditor } from './diffEditor';
 import { outsideProjectImage, readProjectImage } from './images';
-import { addressSource, itemPictureQuery, markdownPictureQuery } from './pictureSource';
+import { addressSource, itemPictureQuery, markdownPictureQuery, messageFileSource } from './pictureSource';
 import { AddressMenu } from './addressMenu';
 import { Client } from './client';
 import { readLegacyUsage, type Usage } from './usage';
@@ -30,7 +30,6 @@ function preferences(): Preferences {
   return {
     executable: config.get<string>('executable')?.trim(),
     bundled: vscode.extensions.getExtension('openai.chatgpt')?.extensionPath,
-    shared: officialEnabled(),
     analytics: vscode.env.isTelemetryEnabled,
     backend: config.get('localBackend'),
     distribution: config.get('wslDistribution'),
@@ -40,8 +39,8 @@ function preferences(): Preferences {
   };
 }
 function executable() {
-  const prefs = preferences();
-  return findCodex({ setting: prefs.executable, bundled: prefs.bundled, preferBundled: true });
+  const { executable: setting, bundled } = preferences();
+  return findCodex({ setting, bundled, bundleDir: __dirname });
 }
 
 function html(webview: vscode.Webview, media: vscode.Uri) {
@@ -70,10 +69,9 @@ class Workbench {
   private get target() { return this.visit?.target ?? this.homeTarget; }
   private get state() { return this.visit?.state ?? this.homeState; }
 
-  private get canEnableOfficial() {
-    // 工作台可能已加入另一台电脑启用的后台，但此窗口的标准插件仍由本机设置决定。
-    return process.platform === 'linux' && this.target?.kind === 'native' &&
-      !!this.target.settings.bundled && !officialEnabled();
+  private terminalStart?: AbortController;
+  private get canStartInTerminal() {
+    return !!this.error && !!this.homeTarget && !this.visit && !this.state?.ready && vscode.workspace.isTrusted;
   }
   private scopeId?: string;
   private scopeKey?: string;
@@ -175,10 +173,10 @@ class Workbench {
     this.refreshHistory();
   }
 
-  /** 从标准侧栏切回来时重新读取已落盘的轮次。绑定原线程，避免迟到的刷新切换正在看的会话。 */
+  /** 切回工作台时重新读取已落盘的轮次。绑定原线程，避免迟到的刷新切换正在看的会话。 */
   private refreshHistory() {
     const state = this.state;
-    if (!state?.ready || state.shared || !state.historySnapshot || !state.threadId) return;
+    if (!state?.ready || !state.historySnapshot || !state.threadId) return;
     void this.client?.send({ type: 'refreshHistory', threadId: state.threadId }).catch(() => {
       // 临时读取失败仍保留上次快照，用户可从历史列表重新打开。
     });
@@ -194,8 +192,8 @@ class Workbench {
     const config = vscode.workspace.getConfiguration('remoteCodex');
     const seconds = config.get<number>('approvalTimeoutSeconds');
     const timeoutSeconds = Number.isInteger(seconds) && seconds! >= 1 && seconds! <= 3600 ? seconds! : 10;
-    const approvalMode = !this.visit && config.get('approvalMode') === 'automatic' && !this.state.shared ? 'automatic' : 'official';
-    // 旧服务无法等待人工批准。升级前宁可拒绝一次，也不能在用户启用官方规则后自动授权。
+    const approvalMode = !this.visit && config.get('approvalMode') === 'automatic' ? 'automatic' : 'manual';
+    // 旧服务无法等待人工批准。升级前宁可拒绝一次，也不能在人工模式下自动授权。
     const decision = approvalMode === 'automatic' && config.get('defaultApproval') === 'accept' ? 'accept' : 'decline';
     const autoSelectMode = config.get('approvalAutoSelectMode') === 'model' ? 'model' : 'first';
     // 有任务运行时旧服务暂不能升级，避免首项模式在旧服务上意外请求模型。
@@ -210,7 +208,7 @@ class Workbench {
 
   private autoContext() {
     const setting = vscode.workspace.getConfiguration('remoteCodex').get<string>('ideContext', 'project');
-    return !this.visit && this.state?.supportsOfficialProtocol && vscode.workspace.isTrusted
+    return !this.visit && this.state?.supportsSessionSettings && vscode.workspace.isTrusted
       && (setting === 'includeMapped' || setting === 'project' && !this.mapped);
   }
 
@@ -243,7 +241,7 @@ class Workbench {
     const data = {
       type: 'snapshot', state, error: this.error, remote, upgrading: this.upgrading, mapped: this.mapped,
       // 升级针对整个工程。与实际发起交接使用同一套能力和后台模式判断。
-      needsUpgrade: state?.ready && needsServiceUpgrade(state, this.mapped, this.target?.settings.shared),
+      needsUpgrade: state?.ready && needsServiceUpgrade(state, this.mapped),
       folder: state?.cwd ?? this.target?.folder, hostPid: process.pid,
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution,
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
@@ -253,10 +251,10 @@ class Workbench {
       homeRunning: this.visit ? this.homeState?.running : undefined,
       projectName: this.target?.workspace?.name ?? (this.visit ? basename(this.visit.state.cwd) : vscode.workspace.workspaceFile ? vscode.workspace.name : undefined),
       targetHost: this.target?.host || state?.executionHost || this.target?.distribution || hostname(),
-      shared: state?.shared ?? this.target?.settings.shared,
-      canEnableOfficial: this.canEnableOfficial,
-      interaction: !state?.supportsOfficialProtocol ? '旧版服务' : state.automaticApprovals
-        ? '工作台自动处理' : '官方规则',
+      canStartInTerminal: this.canStartInTerminal,
+      terminalStarting: !!this.terminalStart,
+      interaction: !state?.supportsSessionSettings ? '旧版服务' : state.automaticApprovals
+        ? '工作台自动处理' : '人工确认',
       ideContext: this.autoContext() ? this.target?.workspace ? '当前工作区' : '当前目录' : '关闭',
     };
     if (this.view?.visible) void this.snapshots.get(this.view.webview)?.send(data);
@@ -275,7 +273,7 @@ class Workbench {
   async open(reconnect = false) {
     if (this.view) {
       this.view.show(false);
-      if (reconnect || !this.client) await this.bindProject(true);
+      if (reconnect || !this.client && !this.terminalStart) await this.bindProject(true);
       return;
     }
     // 旧版 VS Code 尚无辅助侧栏贡献点时，保留可独立打开的编辑器工作台。
@@ -309,16 +307,18 @@ class Workbench {
   }
 
   private async bindProject(force = false) {
-    const binding = ++this.binding;
     const project = this.windowProject();
     const id = project?.workspace?.id ?? project?.folder;
     const key = JSON.stringify(project?.workspace ?? project?.folder);
+    // 同一窗口再打开侧栏或编辑器时，复用已有的启动和连接。
+    if (!force && key === this.scopeKey && (this.terminalStart || this.client)) return this.update();
+    const binding = ++this.binding;
     if (key !== this.scopeKey) {
       this.scopeKey = key;
       if (id !== this.scopeId) { this.scopeId = id; this.homeTarget = undefined; }
       // 等待新目标解析期间，旧目录的会话不得再接收消息。
       this.disconnect();
-    } else if (!force && this.target && this.client) return this.update();
+    }
     let target: Target;
     try {
       target = await this.resolveProject(project);
@@ -356,6 +356,8 @@ class Workbench {
   }
 
   private disconnect(upgrading = false) {
+    this.terminalStart?.abort();
+    this.terminalStart = undefined;
     this.connection++;
     this.clearView();
     this.visit?.client.dispose();
@@ -377,15 +379,31 @@ class Workbench {
     }
   }
 
-  private async attach(upgradePid?: number, failed?: string): Promise<void> {
+  private async attach(options: { upgradePid?: number; failed?: string; fromTerminal?: boolean } = {}): Promise<void> {
+    const { upgradePid, failed } = options;
     this.disconnect(!!upgradePid && !failed);
     const connection = this.connection;
     const target = this.target!;
+    // 仅处理远程冷启动失败。就绪后断开、主动停服、升级和终端重连都不能再次拉起服务。
+    let recover = !upgradePid && !options.fromTerminal && (target.kind !== 'native' || !!vscode.env.remoteName);
+    const disconnected = (reason: string) => {
+      if (connection !== this.connection) return;
+      this.homeClient = undefined;
+      this.homeState = undefined;
+      if (this.visit) return;
+      this.upgrading = false;
+      this.error = reason;
+      if (recover && this.canStartInTerminal && reason !== '常驻服务已停止') {
+        recover = false;
+        void this.startInTerminal(target);
+      } else this.update();
+    };
     // 没有能力标志的老服务仍然可能在运行。让它完成任务和审批，收到空闲快照后再切换。
     // 每次连接只尝试一次，避免旧 SSH 中转不认识升级参数时循环重连。
     let attempted = upgradePid;
     const accept = (state: State) => {
       if (connection !== this.connection) return;
+      if (state.ready) recover = false;
       if (this.visit) {
         const previous = this.homeState?.running;
         this.homeState = state;
@@ -396,10 +414,10 @@ class Workbench {
       this.homeState = state;
       if (state.ready) {
         this.upgrading = false;
-        if (needsServiceUpgrade(state, this.mapped, target.settings.shared) && idleForUpgrade(state)) {
+        if (needsServiceUpgrade(state, this.mapped) && idleForUpgrade(state)) {
           if (!attempted) {
             // WSL/SSH 会先收到第一份快照，再返回客户端。两者齐备才可发起交接。
-            if (this.client) void this.attach(state.pid);
+            if (this.client) void this.attach({ upgradePid: state.pid });
             return;
           }
           this.error = failed || '仍连接到旧版常驻服务，请确认执行端也已更新 Remote Codex，再重新连接。';
@@ -413,16 +431,9 @@ class Workbench {
       this.loadIncoming();
     };
     try {
-      const client = await connectTarget(target, accept, () => {
-        if (connection !== this.connection) return;
-        const notice = this.homeState?.notice;
-        this.homeClient = undefined;
-        this.homeState = undefined;
-        if (this.visit) return;
-        this.upgrading = false;
-        this.error = notice || '连接已断开。请重新连接以核对任务状态。';
-        this.update();
-      }, false, __dirname, failed ? undefined : upgradePid);
+      const client = await connectTarget(target, accept,
+        () => disconnected(this.homeState?.notice || '连接已断开。请重新连接以核对任务状态。'),
+        false, __dirname, failed ? undefined : upgradePid);
       if (connection !== this.connection) client.dispose();
       else {
         this.homeClient = client;
@@ -431,16 +442,14 @@ class Workbench {
     } catch (e) {
       if (connection !== this.connection) return;
       // 例如用户指定的 CLI 已经被移走。重新加入仍可用的旧服务，保留原来的设置和对话。
-      if (upgradePid && !failed) return this.attach(upgradePid, '常驻服务升级未完成，' + message(e));
-      this.upgrading = false;
-      this.error = message(e);
-      this.update();
+      if (upgradePid && !failed) return this.attach({ upgradePid, failed: '常驻服务升级未完成，' + message(e) });
+      disconnected(message(e));
     }
   }
 
   private selectionKey(path: string) {
     const actual = realpathSync(path);
-    return ['load', vscode.env.remoteName, hostname(), process.platform === 'win32' ? actual.toLowerCase() : actual].join('|');
+    return ['load-isolated', vscode.env.remoteName, hostname(), process.platform === 'win32' ? actual.toLowerCase() : actual].join('|');
   }
 
   /** 窗口工程始终是“当前工作区”。查看其他工程时只切换对话连接，不重载 VS Code。 */
@@ -566,8 +575,6 @@ class Workbench {
         }
       }
     }
-    // 官方模式保持原插件的启动和选择会话行为。项目浏览器仅在用户明确打开时连接。
-    if (initial && officialEnabled()) return;
     if (initial && project && this.context.workspaceState.get('folder') && vscode.workspace.getConfiguration('remoteCodex').get('autoOpen'))
       await this.open();
   }
@@ -594,7 +601,7 @@ class Workbench {
     if (!this.state.supportsUsage) {
       if (this.target.kind !== 'native') return { type: 'usage', status: 'cliMissing' };
       let file: string;
-      try { file = this.target.settings.shared ? launcher : executable(); }
+      try { file = executable(); }
       catch { return { type: 'usage', status: 'cliMissing' }; }
       if (!runnable(file)) return { type: 'usage', status: 'cliMissing' };
       return readLegacyUsage(file, this.target.local);
@@ -673,16 +680,34 @@ class Workbench {
 
   private async receive(data: unknown, webview: vscode.Webview) {
     if (data && typeof data === 'object' && 'type' in data) {
-      if (data.type === 'openAddress') {
+      if (data.type === 'openAddress' || data.type === 'openMessageFile' || data.type === 'copyMessagePath') {
         const target = this.target;
         const state = this.state;
         const preview = this.previewPages.get(webview);
         if (!target || !state?.ready || !vscode.workspace.isTrusted) return;
         const request = data as Record<string, unknown>;
-        const address = addressSource(this.historyState(state, webview), preview, request);
+        const timeline = this.historyState(state, webview);
         const current = () => this.target === target && vscode.workspace.isTrusted &&
           this.state?.threadId === state.threadId && (!request.preview || this.previewPages.get(webview) === preview);
-        return this.addresses.open(target, address, current, request.forward === true);
+        if (data.type === 'openAddress')
+          return this.addresses.open(target, addressSource(timeline, preview, request), current, request.forward === true);
+        const { path, line, column } = messageFileSource(timeline, preview, request,
+          target.kind === 'native' && process.platform === 'win32');
+        if (data.type === 'copyMessagePath') {
+          await vscode.env.clipboard.writeText(path);
+          vscode.window.setStatusBarMessage('已复制文件路径', 2000);
+          return;
+        }
+        // 手工映射的两个目录没有同步保证，不能用执行端路径打开本机的同名文件。
+        if (this.mapped) throw new Error('请复制路径并在执行端打开文件：' + path);
+        const local = target.kind === 'wsl' ? await localWSLPath(target.distribution, path) : path;
+        const uri = vscode.Uri.file(local);
+        const regular = await vscode.workspace.fs.stat(uri).then(info => info.type & vscode.FileType.File, () => false);
+        if (!current()) return;
+        if (!regular) throw new Error('文件不存在或无法读取：' + path);
+        const position = line && column ? new vscode.Position(line - 1, column - 1) : undefined;
+        const selection = position && new vscode.Range(position, position);
+        return vscode.commands.executeCommand('vscode.open', uri, { preview: false, selection });
       }
       if (data.type === 'openElicitation' && 'token' in data) {
         // 地址取自仍有效的请求，绝不把网页提供的字符串当成外部命令或 URL。
@@ -709,8 +734,7 @@ class Workbench {
       return;
     }
     if (data === 'editor') return this.openEditor();
-    if (data === 'enableOfficial' && this.canEnableOfficial)
-      return vscode.commands.executeCommand('remoteCodex.enableOfficial');
+    if (data === 'startInTerminal' && this.canStartInTerminal) return this.startInTerminal();
     if (data === 'permissionsHelp')
       return vscode.env.openExternal(vscode.Uri.parse('https://learn.chatgpt.com/docs/permission-modes'));
     if (data === 'settings' || data === 'approvalSettings') {
@@ -812,7 +836,7 @@ class Workbench {
         if (data.project !== undefined && data.project !== state.cwd)
           await client.send({ type: 'browse', project: data.project, cursor: null });
         let file: string;
-        try { file = this.target?.settings.shared ? launcher : executable(); }
+        try { file = executable(); }
         catch { throw new Error('旧后台需要可用的 Codex CLI 获取提交时间，请检查 remoteCodex.executable。'); }
         const page = await legacyPage(file, state.cwd, data);
         deliver(page);
@@ -894,11 +918,47 @@ class Workbench {
     if (data.type === 'switch') void webview?.postMessage({ type: 'switched' });
   }
 
+  async startInTerminal(automaticTarget?: Target) {
+    if (this.terminalStart) return;
+    if (this.homeState?.ready) {
+      void vscode.window.showInformationMessage('Remote Codex 常驻服务已就绪。');
+      return;
+    }
+    const binding = this.binding;
+    const controller = this.terminalStart = new AbortController();
+    this.update();
+    const current = () => this.binding === binding && this.terminalStart === controller;
+    try {
+      // 自动重试固定为刚才连接失败的目标。手动重试允许使用修正后的配置。
+      const target = automaticTarget ?? await this.resolveProject();
+      if (!current() || !vscode.workspace.isTrusted) return;
+      await startTerminal(target, controller.signal, !!automaticTarget);
+      if (!current() || !vscode.workspace.isTrusted) return;
+      if (this.view || this.panel) {
+        this.homeTarget = target;
+        await this.attach({ fromTerminal: true });
+      } else await this.open();
+    } catch (e) {
+      if (!current()) return;
+      if (!automaticTarget && !this.view?.visible && !this.panel?.visible) throw e;
+      const detail = message(e);
+      const original = this.error && this.error !== detail ? this.error + ' ' : '';
+      this.error = automaticTarget ? original + 'VS Code 终端自动启动失败。' + detail : detail;
+    } finally {
+      controller.abort();
+      if (this.terminalStart === controller) {
+        this.terminalStart = undefined;
+        this.update();
+      }
+    }
+  }
+
   async stop() {
     const target = await this.resolveProject();
     const result = await vscode.window.showWarningMessage(
       '停止 ' + (target.host || target.distribution || '') + ' ' + (target.workspace?.name ?? target.folder) + ' 的常驻服务？历史会话将保留，其他窗口也会断开。', { modal: true }, '停止服务');
     if (!result) return;
+    if (this.terminalStart) this.disconnect();
     // 面板关闭时也能停服。不传启动函数，确保停止命令永远不会创建 Codex 进程。
     let connection: Client | undefined;
     try {
@@ -922,7 +982,6 @@ class Workbench {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  registerOfficial(context, executable);
   const workbench = new Workbench(context);
   const safe = (action: () => Promise<void>) => () =>
     action().catch(e => vscode.window.showErrorMessage('Remote Codex · ' + message(e)));
@@ -930,20 +989,14 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.onDidChangeWindowState(s => { if (s.focused) void safe(() => workbench.restore(false))(); }),
     vscode.commands.registerCommand('remoteCodex.editor', safe(() => workbench.openEditor())),
     vscode.commands.registerCommand('remoteCodex.projects', safe(() => workbench.projects())),
-    vscode.commands.registerCommand('remoteCodex.open', safe(async () => {
-      if (officialEnabled()) await vscode.commands.executeCommand('chatgpt.openSidebar');
-      else {
-        await workbench.open();
-        if (process.platform === 'linux' && vscode.extensions.getExtension('openai.chatgpt') && !context.globalState.get('official.introduced')) {
-          await context.globalState.update('official.introduced', true);
-          void vscode.window.showInformationMessage('要继续使用官方 Codex 的完整聊天界面，可以启用官方界面常驻。', '查看接入说明')
-            .then(choice => { if (choice) void vscode.commands.executeCommand('remoteCodex.enableOfficial'); });
-        }
-      }
-    })),
+    vscode.commands.registerCommand('remoteCodex.open', safe(() => workbench.open())),
+    vscode.commands.registerCommand('remoteCodex.startInTerminal', safe(() => workbench.startInTerminal())),
     vscode.commands.registerCommand('remoteCodex.reconnect', safe(() => workbench.open(true))),
     vscode.commands.registerCommand('remoteCodex.chooseProject', safe(() => workbench.open())),
     vscode.commands.registerCommand('remoteCodex.stop', safe(() => workbench.stop())));
   // 只有用户主动打开过的项目才自动恢复。首次安装不会给每个工作区启动一个后台进程。
   void safe(() => workbench.restore())();
+  return removeLegacyLauncher(context.globalState, () => vscode.workspace.getConfiguration()).catch(error => {
+    void vscode.window.showWarningMessage('Remote Codex 无法恢复旧版启动器设置。' + message(error));
+  });
 }

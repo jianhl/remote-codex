@@ -49,27 +49,8 @@ export async function writerPid(home: string | undefined, id: string, startedAt?
   return 0;
 }
 
-// 诊断只显示进程来源和编号。不要把命令行、其他会话或工作区内容发送给面板。
-export async function writerNotice(pid: number | undefined, shared: boolean) {
-  const waiting = shared ? '释放后会自动接续。' : '释放后可继续发送。';
-  const fallback = '另一个 Codex 后台' + (pid ? '（PID ' + pid + '）' : '') + '正在使用此会话，当前显示只读历史。';
-  if (!pid) return fallback + waiting;
-  try {
-    const status = await readFile('/proc/' + pid + '/status', 'utf8');
-    const parent = /^PPid:\s+(\d+)$/m.exec(status)?.[1];
-    if (parent) {
-      const args = (await readFile('/proc/' + parent + '/cmdline', 'utf8')).split('\0');
-      // VS Code Server 的扩展宿主是 Node，Linux 桌面版则会把 Electron 进程标题放在第一个参数里。
-      const desktop = /\/code(?:-insiders)? --type=utility --utility-sub-type=node\.mojom\.NodeService\b/.test(args[0]);
-      if (args.includes('--type=extensionHost') || desktop) {
-        return '标准 Codex 的独立后台（PID ' + pid + '）仍占用此会话，当前显示只读历史。请等任务结束后重新加载占用它的 VS Code 窗口。' + waiting;
-      }
-      if (args[1]?.endsWith('/agent.cjs')) {
-        return '另一个 Remote Codex 后台（PID ' + parent + '）仍占用此会话，当前显示只读历史。请等任务结束后在原工程停止独立常驻服务。' + waiting;
-      }
-    }
-  } catch { /* 进程可能刚好退出，下一次检查会重新核对。 */ }
-  return fallback + waiting;
+export function writerNotice(pid?: number) {
+  return '另一个进程' + (pid ? '（PID ' + pid + '）' : '') + '正在使用此会话，当前显示只读历史。释放后可继续发送。';
 }
 
 export async function resolveLastTurn(home: string | undefined, thread: StoredThread, last?: Task) {

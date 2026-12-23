@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v6
@@ -36,6 +36,29 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm run package
+      - name: Publish the tested VSIX to GitHub Releases
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          vsix=$(node -p "const p = require('./package.json'); p.name + '-' + p.version + '.vsix'")
+          unzip -tq "$vsix"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 上架失败后可重跑，继续使用 GitHub 已发布的同一个安装包。
+            gh release download "$GITHUB_REF_NAME" --pattern "$vsix" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            notes="$RUNNER_TEMP/release-notes.md"
+            awk -v heading="## $version" '
+              $0 == heading { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > "$notes"
+            test -s "$notes"
+            printf '\n在 VS Code 扩展视图选择「从 VSIX 安装」。使用 WSL 或 SSH 时请在执行端安装。\n' >> "$notes"
+            gh release create "$GITHUB_REF_NAME" "$vsix" --verify-tag --title "Remote Codex $version" \
+              --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+          fi
       - name: Publish the tested VSIX using Trusted Publishing
         run: |
           vsix=$(node -p "const p = require('./package.json'); p.name + '-' + p.version + '.vsix'")

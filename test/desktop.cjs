@@ -4,9 +4,9 @@ const { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, cpSync 
 const { spawn } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const assert = require('node:assert/strict');
-const [, , driver, root, project, shots, mode, version, legacy, development] = process.argv;
+const [, , driver, root, project, shots, mode, version, scenario, development] = process.argv;
 const { chromium } = require(driver);
-const diff = ['diff', 'inline', 'narrow'].includes(legacy);
+const diff = ['diff', 'inline', 'narrow'].includes(scenario);
 
 async function wait(get, name, max = 20000) {
   const deadline = Date.now() + max;
@@ -79,7 +79,7 @@ async function run() {
       await page.keyboard.press('Escape');
       await page.locator('.monaco-modal-editor-block').first().waitFor({ state: 'hidden' });
     }
-    if (mode === 'unc' || diff || legacy === 'context' || (development && legacy === 'questions')) {
+    if (mode === 'unc' || diff || scenario === 'context' || (development && scenario === 'questions')) {
       await page.locator('.statusbar-item').filter({ hasText: 'Remote Codex' }).first().click();
     } else {
       await page.keyboard.press('F1');
@@ -89,7 +89,35 @@ async function run() {
     const frame = await wait(async () => {
       for (const f of page.frames()) if (await f.locator('#effortTrack').count().catch(() => 0)) return f;
     }, 'Remote Codex Webview');
-    if (legacy === 'picture') {
+    if (scenario === 'terminal-failure') {
+      await frame.locator('#startInTerminal').waitFor({ timeout: 45000 });
+      assert.match(await frame.locator('#alert').innerText(), /VS Code 终端自动启动失败/);
+      assert.match(await frame.locator('#alert').innerText(), /remoteCodex.executable/);
+      assert.equal(await frame.locator('#reconnect').isVisible(), true);
+      await sleep(1200);
+      assert.equal(await frame.locator('#startInTerminal').isVisible(), true);
+      console.log(mode, '执行端缺少 CLI 时只自动重试一次，保留错误和手动重试入口');
+      return;
+    }
+    if (scenario === 'terminal') {
+      const button = frame.locator('#startInTerminal');
+      assert.equal(await frame.locator('#enableOfficial, #shareThread, #syncOfficial, #pasteQuote').count(), 0);
+      try {
+        await frame.locator('#connection.online').waitFor({ timeout: 45000 });
+        await frame.locator('#prompt:enabled').waitFor();
+      } catch (error) {
+        console.error(await frame.locator('#alert').innerText());
+        throw error;
+      }
+      assert.equal(await button.isVisible(), false);
+      assert.match(await frame.locator('#connection').innerText(), /常驻/);
+      writeFileSync(join(root, 'terminal-ready'), '');
+      await button.waitFor();
+      assert.match(await frame.locator('#alert').innerText(), /常驻服务已停止/);
+      console.log(mode, 'VS Code 终端自动启动并重连，全程无点击或输入，主动停服后未重启');
+      return;
+    }
+    if (scenario === 'picture') {
       const analysis = frame.locator('#timeline .progress').filter({ hasText: '查看图片' });
       await analysis.waitFor();
       if (await analysis.getAttribute('open') === null) await analysis.locator(':scope > summary').click();
@@ -101,10 +129,10 @@ async function run() {
       await frame.locator('#pictureViewer').waitFor();
       assert.equal(await frame.locator('#pictureViewer span').innerText(), 'calib.png');
       await frame.locator('#closePicture').click();
-      console.log(mode, '旧服务运行中，查看图片直接显示 calib.png，点击放大通过');
+      console.log(mode, '任务运行中，查看图片直接显示 calib.png，点击放大通过');
       return;
     }
-    if (legacy === 'ports') {
+    if (scenario === 'ports') {
       const links = frame.locator('#timeline .address-link');
       const forwards = frame.getByRole('button', { name: '通过端口转发打开', exact: true });
       const items = page.locator('.quick-input-list .monaco-list-row');
@@ -151,7 +179,7 @@ async function run() {
       console.log(mode, '真实工作台原链接直接打开、旁边按钮一键建立转发、跨页面与菜单复用、删除和停用通过');
       return;
     }
-    if (legacy === 'history') {
+    if (scenario === 'history') {
       const history = frame.getByRole('button', { name: '查看历史记录' });
       const tabs = frame.locator('#quickTabs');
       const rows = frame.locator('#quickList .recent');
@@ -202,7 +230,7 @@ async function run() {
       console.log(mode, '真实 VS Code 原面板直接打开跨工作区会话、继续执行、切回和草稿隔离通过');
       return;
     }
-    if (legacy === 'context') {
+    if (scenario === 'context') {
       // 从真实文本编辑器转到侧栏，确保 VS Code 的选区、焦点和标签事件均到达扩展宿主。
       for (const [name, marker] of [['two.ts', 'second-tab-marker'], ['one.ts', 'ide-selection-marker']]) {
         await page.keyboard.press('Control+p');
@@ -217,7 +245,7 @@ async function run() {
       await frame.locator('#timeline .assistant').filter({ hasText: '已核对编辑器上下文' }).waitFor();
       return;
     }
-    if (legacy === 'questions') {
+    if (scenario === 'questions') {
       const card = frame.locator('.question');
       const choices = frame.locator('#timeline .reply-options .choice');
       const field = card.locator('textarea');
@@ -265,7 +293,7 @@ async function run() {
       return;
     }
     if (diff) {
-      if (legacy === 'diff' && await page.locator('.part.sidebar:visible').count()) {
+      if (scenario === 'diff' && await page.locator('.part.sidebar:visible').count()) {
         await page.keyboard.press('Control+b');
         await page.locator('.part.sidebar:visible').waitFor({ state: 'hidden' });
       }
@@ -285,7 +313,7 @@ async function run() {
       const right = page.locator('.monaco-diff-editor:visible .modified .view-lines').first();
       await right.waitFor();
       await sleep(800);
-      const path = name => join(shots, 'VSCode-' + mode.toUpperCase() + '-' + legacy + '-' + name + '.png');
+      const path = name => join(shots, 'VSCode-' + mode.toUpperCase() + '-' + scenario + '-' + name + '.png');
       await page.screenshot({ path: path('左右对比'), scale: 'css' });
       const l = await left.boundingBox(), r = await right.boundingBox();
       console.log('对比区坐标', l?.x, r?.x);
@@ -324,33 +352,33 @@ async function run() {
       await page.locator('.monaco-diff-editor:visible').first().waitFor({ state: 'hidden' });
       await page.locator('.tab.active').filter({ hasText: /gone\.ts.*文件不存在/ }).first().waitFor();
       assert.equal((await editor.innerText()).trim(), '');
-      console.log(mode, legacy, '双击不触发对比、阅览按钮、打开文件和缺失文件空白页通过');
+      console.log(mode, scenario, '双击不触发对比、阅览按钮、打开文件和缺失文件空白页通过');
       return;
     }
-    if (legacy === 'busy') {
-      await frame.locator('#info dd').filter({ hasText: '等待整个工程空闲后自动更新' }).waitFor({ state: 'attached' });
+    if (scenario === 'busy') {
+      await frame.locator('#timeline').getByText('常驻服务正在工作', { exact: true }).waitFor();
       assert.equal(await frame.locator('#settingsNote').isVisible(), false);
       await frame.locator('#add').click();
       await frame.locator('#addMenu').waitFor();
-      assert.equal(await frame.locator('#addMain > button').count(), 4);
+      assert.equal(await frame.locator('#addMain > button').count(), 5);
       await frame.locator('#add').click();
       await frame.locator('#mode').click();
       await frame.locator('#options').waitFor();
       assert.equal(await frame.locator('#options [data-access]:visible').count(), 3);
       await frame.locator('#mode').click();
-      writeFileSync(join(root, 'old-menu-checked'), '');
+      writeFileSync(join(root, 'menu-checked'), '');
     }
     await wait(async () => (await frame.locator('#info dd').allTextContents()).includes(version), '正确的常驻服务版本');
-    if (legacy === 'busy') await frame.locator('#timeline').getByText('旧版任务正常完成', { exact: true }).waitFor();
+    if (scenario === 'busy') await frame.locator('#timeline').getByText('原任务正常完成', { exact: true }).waitFor();
     await wait(async () => (await frame.locator('#model').innerText()).includes('GPT-6.3 Astra'), '模型目录');
     assert.ok((await frame.locator('#connection').innerText()).includes(mode === 'ssh' ? 'SSH' : 'WSL'));
     const model = frame.locator('#model');
     const access = frame.locator('#mode');
-    if (legacy === 'fresh') assert.equal(await access.innerText(), '跟随 Codex');
+    if (scenario === 'fresh') assert.equal(await access.innerText(), '跟随 Codex');
     await access.click();
     await frame.locator('#options').waitFor();
     assert.equal(await frame.locator('#options [data-access]:visible:enabled').count(), 3);
-    if (legacy === 'fresh') assert.equal(await frame.locator('#options [data-access=full]').getAttribute('aria-pressed'), 'false');
+    if (scenario === 'fresh') assert.equal(await frame.locator('#options [data-access=full]').getAttribute('aria-pressed'), 'false');
     await access.click();
     // 文件只放在 WSL/SSH 的执行目录。Windows 映射目录为空，避免搜索误用本机路径。
     await frame.locator('#add').click();

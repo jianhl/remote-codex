@@ -69,8 +69,9 @@ function normalizeGroup(key: string, bucket: Bucket): UsageGroup {
 }
 
 /** 与当前聊天的上下文占用无关。只在用户打开菜单或手动刷新时执行，不进行定时轮询。 */
-export async function readUsage(rpc: Pick<Rpc, 'request'>): Promise<Usage> {
+export async function readUsage(rpc: Pick<Rpc, 'request' | 'loginRemoved'>): Promise<Usage> {
   try {
+    if (rpc.loginRemoved) return { type: 'usage', status: 'signedOut' };
     const info = await rpc.request<AccountInfo>('account/read', { refreshToken: false }, 8000);
     const account = info.account;
     if (!account) return { type: 'usage', status: info.requiresOpenaiAuth === false ? 'provider' : 'signedOut' };

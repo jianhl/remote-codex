@@ -124,6 +124,10 @@ def run(page):
     send({"type": "usage", "requestId": latest(), "status": "error"})
     expect(menu).to_contain_text("读取用量失败")
     page.locator("#usageRefresh").click()
+    send({"type": "usage", "requestId": latest(), "status": "signedOut"})
+    expect(menu).to_contain_text("codex login")
+    expect(menu).not_to_contain_text("独立目录")
+    page.locator("#usageRefresh").click()
     send({"type": "usage", "requestId": latest(), "status": "cliMissing"})
     expect(menu).to_contain_text("remoteCodex.executable")
     page.locator("#prompt").click()
@@ -140,6 +144,32 @@ def run(page):
     expect(page.locator("aside")).to_be_visible()
     expect(menu).to_be_hidden()
     page.keyboard.press("Escape")
+
+    # 终端自动启动时只显示进度。失败后允许手动重试，网页不提供主机名、路径或草稿。
+    terminal = page.locator('#startInTerminal')
+    expect(terminal).to_be_hidden()
+    expect(page.locator('#enableOfficial,#shareThread,#syncOfficial')).to_have_count(0)
+    failure = {**SNAPSHOT, 'state': None, 'canStartInTerminal': True, 'error': 'SSH 启动失败。' + 'x' * 600}
+    send(failure)
+    expect(terminal).to_be_visible()
+    for w in [240, 288, 480]:
+        measure(w, 480, ',#alert,#startInTerminal,#reconnect')
+    terminal.click()
+    assert page.evaluate('packets.at(-1)') == 'startInTerminal'
+    send({**failure, 'terminalStarting': True})
+    expect(terminal).to_be_hidden()
+    expect(page.locator('#reconnect')).to_be_hidden()
+    expect(page.locator('#alert')).to_contain_text('正在通过 VS Code 终端启动')
+    expect(page.locator('#connection')).to_have_text('SSH · 终端启动中')
+    send({**failure, 'error': '终端连接超时'})
+    expect(terminal).to_be_visible()
+    expect(page.locator('#reconnect')).to_be_visible()
+    expect(terminal).to_be_enabled()
+    send(SNAPSHOT)
+    expect(terminal).to_be_hidden()
+    expect(page.locator('#alert')).to_be_hidden()
+    measure(960, 720)
+    print('自动终端启动进度、失败重试和连接成功恢复通过。')
 
     # 历史记录和只读工程浏览器独立。切换标签时即使上一页迟到也不能混入别的工作区。
     history = page.get_by_role("button", name="查看历史记录", exact=True)
@@ -706,7 +736,7 @@ def picker_and_pictures(page, send, measure, widths):
                 'supportsWriterConflict': True, 'historySnapshot': True}
     stored = {**snapshot, 'writerConflict': True, 'notice': '当前显示只读历史。'}
     observing = {**snapshot, 'tasks': [{**task, 'status': 'inProgress'}]}
-    send({**SNAPSHOT, 'remote': 'wsl', 'state': observing, 'canEnableOfficial': True})
+    send({**SNAPSHOT, 'remote': 'wsl', 'state': observing})
     expect(page.locator('#connection')).to_have_text('WSL · 同步中')
     expect(page.locator('#timeline')).to_contain_text('另一端执行中')
     expect(page.locator('#interrupt')).to_be_hidden()
@@ -714,24 +744,20 @@ def picker_and_pictures(page, send, measure, widths):
     page.locator('#prompt').fill('等待对方执行完毕')
     expect(page.locator('#send')).to_be_disabled()
     for w in [240, 290, 320, 700]:
-        measure(w, 640, ',#syncOfficial')
-    page.locator('#syncOfficial').click()
-    assert page.evaluate("packets.at(-1)") == "enableOfficial"
-    send({**SNAPSHOT, 'state': snapshot, 'canEnableOfficial': True})
+        measure(w, 640)
+    send({**SNAPSHOT, 'state': snapshot})
     expect(page.locator('#prompt')).to_have_value('等待对方执行完毕')
     expect(page.locator('#send')).to_be_enabled()
     page.locator('#toggle').click()
     expect(page.locator('#info')).to_contain_text('尚未占用写入权')
-    page.locator('#enableOfficial').click()
-    assert page.evaluate("packets.at(-1)") == "enableOfficial"
+    page.keyboard.press('Escape')
     page.locator('#prompt').fill('另一端占用时保留的跟进内容')
     page.locator('#send').click()
-    send({**SNAPSHOT, 'state': stored, 'canEnableOfficial': True})
+    send({**SNAPSHOT, 'state': stored})
     send({'type': 'failure', 'message': stored['notice']})
     expect(page.locator('#timeline .turn')).to_have_count(1)
     expect(page.locator('#alert')).to_contain_text('只读历史')
-    page.locator('#shareThread').click()
-    assert page.evaluate("packets.at(-1)") == "enableOfficial"
+    expect(page.locator('#startInTerminal')).to_be_hidden()
     for control in ['prompt', 'send', 'mode', 'model']:
         expect(page.locator('#' + control)).to_be_disabled()
     expect(page.locator('#new')).to_be_enabled()
@@ -743,7 +769,6 @@ def picker_and_pictures(page, send, measure, widths):
     assert page.evaluate("packets.at(-1)") == {'type': 'switch', 'threadId': 'occupied'}
     send({**SNAPSHOT, 'state': stored})
     send({'type': 'switched'})
-    expect(page.locator('#shareThread')).to_be_hidden()
     expect(retry).to_be_enabled()
     retry.click()
     send({**SNAPSHOT, 'state': {**stored, 'writerConflict': False, 'notice': ''}})
@@ -751,27 +776,15 @@ def picker_and_pictures(page, send, measure, widths):
     expect(retry).to_be_hidden()
     expect(page.locator('#prompt')).to_be_enabled()
     expect(page.locator('#prompt')).to_have_value('另一端占用时保留的跟进内容')
-    # 工作台已经共用后台。旧的标准窗口释放会话后，只有服务状态更新，没有按钮回执。
-    sharing = {**SNAPSHOT, 'remote': 'ssh-remote', 'shared': True}
-    send({**sharing, 'state': {**stored, 'shared': True}})
-    expect(page.locator('#connection')).to_have_text('SSH · 只读')
-    expect(retry).to_have_text('重试接续')
-    expect(page.locator('#shareThread')).to_be_hidden()
-    send({**sharing, 'state': {**stored, 'shared': True}, 'canEnableOfficial': True})
-    expect(page.locator('#shareThread')).to_have_text('接入标准端…')
-    expect(page.locator('#shareThread')).to_be_visible()
     sent = page.evaluate('packets.filter(p => p.type === "send").length')
-    send({**sharing, 'state': {**snapshot, 'shared': True, 'historySnapshot': False}, 'canEnableOfficial': True})
-    expect(page.locator('#connection')).to_have_text('SSH · 共享')
-    expect(page.locator('#alert')).to_be_hidden()
+    message = page.locator('#timeline article.assistant').last
+    message.locator('[aria-label="复制"]').click()
+    raw = page.evaluate('packets.at(-1)')
+    assert raw == {'type': 'copy', 'text': task['entries'][-1]['text']}
+    expect(page.locator('#pasteQuote, [aria-label="复制为引用"]')).to_have_count(0)
     expect(page.locator('#prompt')).to_have_value('另一端占用时保留的跟进内容')
-    expect(page.locator('#send')).to_be_enabled()
     assert page.evaluate('packets.filter(p => p.type === "send").length') == sent
-    expect(page.locator('#syncOfficial')).to_have_text('接入标准端…')
-    page.locator('#syncOfficial').click()
-    assert page.evaluate("packets.at(-1)") == "enableOfficial"
-    send({**sharing, 'state': {**snapshot, 'shared': True, 'historySnapshot': False}})
-    expect(page.locator('#syncOfficial')).to_be_hidden()
+    print('仅保留手动复制原文，草稿不变。')
     page.locator('#prompt').fill('')
     print('其他后台写入时可查看只读历史，重新接续后恢复输入。')
 
@@ -913,9 +926,12 @@ def execution_history(page, send, measure, widths):
     # 工程有其他会话在工作。切到旧记录或当前任务都不应在输入框上方重复提醒。
     for thread in ['other', 'long']:
         send({**SNAPSHOT, 'needsUpgrade': True, 'state': {**base, 'threadId': thread, 'turnId': None,
+              'cli': {'source': 'extension', 'version': '0.180.0-alpha.5.1'},
               'running': [{'id': 'background', 'title': '后台任务'}], 'tasks': [old(7)]}})
         expect(page.locator('#settingsNote')).to_be_hidden()
         expect(page.locator('#info dl')).to_contain_text('等待整个工程空闲后自动更新')
+        expect(page.locator('#info dl')).to_contain_text('0.180.0-alpha.5.1')
+        expect(page.locator('#info dl')).to_contain_text('标准 Codex 插件 · 自动跟随')
     send({**stale, 'tasks': [old(0)], 'next': None})
     expect(turns).to_have_count(0)
     send({**SNAPSHOT, 'upgrading': True, 'state': None})
@@ -935,7 +951,7 @@ def running_chat(page, send, measure, widths):
     prompt = page.locator('#prompt')
     page.emulate_media(color_scheme='dark')
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsOfficialProtocol': True,
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsSessionSettings': True,
              'supportsSteer': True, 'supportsServiceTier': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': fresh})
     measure(520, 650)
@@ -1056,7 +1072,7 @@ def running_chat(page, send, measure, widths):
     show_request({**form, 'token': 'url', 'form': {'url': 'https://example.com/test'}})
     page.locator('.elicitation').get_by_text('在浏览器打开').click()
     assert last() == {'type': 'openElicitation', 'token': 'url'}
-    show_request({**form, 'token': 'auth', 'form': {'officialOnly': True}})
+    show_request({**form, 'token': 'auth', 'form': {'unsupported': True}})
     expect(page.locator('.elicitation .primary')).to_have_count(0)
     show_request({'token': 'opt', 'title': '执行命令', 'detail': 'echo test', 'options': [
         {'label': '允许本次'}, {'label': '本会话允许', 'confirm': True}, {'label': '取消任务'}]})
@@ -1202,7 +1218,7 @@ def running_chat(page, send, measure, widths):
 def add_menu(page, send, measure, widths):
     # 与截图相同的示例目录仅用于离线视觉测试；扩展代码读真实执行账号。
     fresh = {**SNAPSHOT['state'], 'threadId': None, 'turnId': None, 'model': 'gpt-6.3-astra', 'effort': 'max',
-             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsOfficialProtocol': True,
+             'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsSessionSettings': True,
              'supportsSteer': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': {**fresh, 'access': 'inherit'}, 'projectKey': 'access'})
     expect(page.locator('#mode')).to_have_text('跟随 Codex')

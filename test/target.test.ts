@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closeSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
+import { closeSync, mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { selectTarget, relayCommand, resolveTarget } from '../src/target';
-import { findCodex } from '../src/executable';
+import { findCodex, selectCodex } from '../src/executable';
 import { pipeToken, projectPaths, tryMacLock } from '../src/paths';
 import { workspaceText } from '../src/comparison';
 import { name, publisher } from '../package.json';
@@ -60,12 +60,12 @@ test('macOS 本地工程直接使用本机目录，显式匹配的 SSH 映射仍
   const cli = join(bundled, 'bin', process.arch === 'arm64' ? 'macos-aarch64' : 'macos-x86_64');
   mkdirSync(cli, { recursive: true });
   writeFileSync(join(cli, 'codex'), 'test', { mode: 0o700 });
-  assert.equal(findCodex({ home, path: '', bundled }), join(cli, 'codex'));
+  assert.equal(findCodex({ home, path: '' }), join(cli, 'codex'));
   const longHome = join(home, '用户'.repeat(24));
-  const paths = projectPaths(local, longHome, false, false);
+  const paths = projectPaths(local, longHome, false);
   assert.ok(Buffer.byteLength(paths.socket) <= 103);
-  assert.equal(paths.socket, projectPaths(local, longHome, false, false).socket);
-  assert.notEqual(paths.socket, projectPaths(home, longHome, false, false).socket);
+  assert.equal(paths.socket, projectPaths(local, longHome, false).socket);
+  assert.notEqual(paths.socket, projectPaths(home, longHome, false).socket);
 });
 
 test('macOS 工程锁阻止另一窗口删除正在监听的套接字，释放后可以再启动',
@@ -80,21 +80,76 @@ test('macOS 工程锁阻止另一窗口删除正在监听的套接字，释放�
     closeSync(tryMacLock(lock)!);
   });
 
-test('没有 PATH 或 VS Code 未启用官方扩展时仍按已安装清单查找 CLI，忽略无效目录', t => {
+test('非登录 Linux 优先使用执行端标准插件，没有插件时仍可使用 nvm',
+  { skip: process.platform !== 'linux' }, t => {
+    const home = mkdtempSync(join(tmpdir(), 'codex-nvm-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const bin = join(home, '.nvm/versions/node/v20.19.1/bin');
+    mkdirSync(bin, { recursive: true });
+    const cli = join(bin, 'codex');
+    writeFileSync(cli, 'standalone', { mode: 0o700 });
+    assert.equal(findCodex({ home, path: '' }), cli);
+    const plugin = join(home, '.vscode-server/extensions/openai.chatgpt-1.2.3/bin',
+      process.arch === 'arm64' ? 'linux-aarch64' : 'linux-x86_64');
+    mkdirSync(plugin, { recursive: true });
+    writeFileSync(join(plugin, 'codex'), 'plugin', { mode: 0o700 });
+    assert.equal(findCodex({ home, path: bin }), join(plugin, 'codex'));
+    assert.deepEqual(selectCodex({ home, setting: cli }), { executable: cli });
+  });
+
+test('跟随登记的标准插件版本，支持升级、回退、卸载及旧版目录，跳过误导性 PATH 和旧启动器', t => {
   const home = mkdtempSync(join(tmpdir(), 'codex-discovery-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const root = join(home, 'extensions');
-  const name = 'openai.chatgpt-2.0.1-' + process.platform + '-' + process.arch;
-  const bin = process.platform === 'darwin' ? 'macos-' : 'linux-';
-  const folder = join(root, name, 'bin', bin + (process.arch === 'arm64' ? 'aarch64' : 'x86_64'));
-  mkdirSync(folder, { recursive: true });
-  const file = join(folder, 'codex');
-  const options = { home, path: '', extensionRoots: [root] };
-  if (process.platform !== 'darwin') assert.throws(() => findCodex(options), /未找到/);
-  writeFileSync(file, 'test', { mode: 0o700 });
-  writeFileSync(join(root, 'extensions.json'), JSON.stringify(['../wrong', name].map(relativeLocation =>
-    ({ relativeLocation, identifier: { id: 'openai.chatgpt' } }))));
-  assert.equal(findCodex(options), file);
+  const win = process.platform === 'win32';
+  const exe = win ? 'codex.exe' : 'codex';
+  const bin = (win ? 'windows-' : process.platform === 'darwin' ? 'macos-' : 'linux-') +
+    (process.arch === 'arm64' ? 'aarch64' : 'x86_64');
+  const root = join(home, 'custom extensions');
+  const install = (folder: string) => {
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, exe);
+    writeFileSync(file, 'test', { mode: 0o700 });
+    return file;
+  };
+  const old = 'openai.chatgpt-2.9.1-' + process.platform + '-' + process.arch;
+  const current = 'openai.chatgpt-2.10.0-' + process.platform + '-' + process.arch;
+  const folder = (id: string) => join(root, id, 'bin', bin);
+  const older = install(folder(old));
+  const newer = install(folder(current));
+  const own = install(join(home, '.local', 'bin'));
+  const options = { home, bundled: join(root, old), path: folder(old) };
+  assert.equal(findCodex(options), newer);
+  writeFileSync(join(root, '.obsolete'), JSON.stringify({ [current]: true }));
+  assert.equal(findCodex(options), older);
+  rmSync(join(root, '.obsolete'));
+  const manifest = join(root, 'extensions.json');
+  const register = (relativeLocation: string, id = 'openai.chatgpt') =>
+    writeFileSync(manifest, JSON.stringify([{ identifier: { id }, relativeLocation }]));
+  register(old);
+  assert.equal(findCodex(options), older);
+  register(current);
+  assert.equal(findCodex(options), newer);
+  assert.equal(findCodex({ ...options, setting: own }), own);
+  register(old);
+  assert.equal(findCodex(options), older);
+  writeFileSync(manifest, '[]');
+  assert.equal(findCodex(options), own);
+  register(old, 'another.extension');
+  assert.equal(findCodex(options), own);
+  register('../' + old);
+  assert.equal(findCodex(options), own);
+  register(current);
+  rmSync(newer);
+  assert.equal(findCodex(options), own);
+  const launcher = install(join(home, '.remote-codex', 'official'));
+  assert.throws(() => findCodex({ setting: launcher }), /可运行/);
+  if (!win) {
+    const alias = join(home, 'alias');
+    symlinkSync(launcher, alias);
+    assert.throws(() => findCodex({ setting: alias }), /可运行/);
+    symlinkSync(own, newer);
+    assert.equal(findCodex(options), own);
+  }
   assert.throws(() => findCodex({ ...options, setting: 'path/codex' }), /绝对路径/);
   assert.equal(pipeToken(home), pipeToken(home));
   assert.notEqual(pipeToken(root), pipeToken(home));

@@ -1,3 +1,4 @@
+import { posix, win32 } from 'node:path';
 import { createMarkdown } from './markdown';
 import type { Query, State } from './protocol';
 import { sameProject } from './workspace';
@@ -5,11 +6,11 @@ import { sameProject } from './workspace';
 const parse = createMarkdown();
 type Page = Pick<State, 'threadId' | 'cwd' | 'tasks' | 'workspace'>;
 
-function messageEntry(state: State, preview: Page | undefined, request: Record<string, unknown>, purpose: 'picture' | 'address' = 'picture') {
+function messageEntry(state: State, preview: Page | undefined, request: Record<string, unknown>, purpose: 'picture' | 'address' | 'file' = 'picture') {
   const page = request.preview === true ? preview : state;
   const kind = purpose === 'picture' ? '图片' : '链接';
   if (!page || !page.threadId || page.threadId !== request.threadId) throw new Error('会话已切换');
-  if (!sameProject(page, state) && !(purpose === 'picture' && state.supportsRecordedImages))
+  if (purpose !== 'file' && !sameProject(page, state) && !(purpose === 'picture' && state.supportsRecordedImages))
     throw new Error('请在所属工程查看' + kind);
   const turn = page.tasks.find(t => t.id === request.turnId);
   const entry = turn?.entries.find(e => e.id === request.entryId);
@@ -17,6 +18,18 @@ function messageEntry(state: State, preview: Page | undefined, request: Record<s
   if (!turn || !entry || typeof index !== 'number' ||
     !Number.isSafeInteger(index) || index < 0) throw new Error(kind + '引用无效');
   return { page, turn, entry, index };
+}
+
+/** 文件只在用户点击后交给编辑器。跨工程预览使用该页的会话目录，网页不能指定路径或行号。 */
+export function messageFileSource(state: State, preview: Page | undefined, request: Record<string, unknown>, windows: boolean) {
+  const { page, entry, index } = messageEntry(state, preview, request, 'file');
+  const file = (entry.kind === 'assistant' || entry.kind === 'plan') && parse(entry.text).files[index];
+  if (!file) throw new Error('文件链接已失效，请重新点击。');
+  const drive = /^[a-z]:[\\/]/i;
+  if (windows ? !drive.test(page.cwd) || file.path.startsWith('/') : !posix.isAbsolute(page.cwd) || drive.test(file.path))
+    throw new Error('文件路径与会话所在的系统不匹配。');
+  const path = (windows ? win32 : posix).resolve(page.cwd, file.path);
+  return { path, line: file.line, column: file.column };
 }
 
 /** 只允许操作当前消息里实际展示的地址。流式更新后同一个序号可能已经指向另一处。 */

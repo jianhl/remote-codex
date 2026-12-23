@@ -11,7 +11,6 @@ import { createFixture, until } from './fixture';
 
 async function main() {
   const f = await createFixture();
-  process.env.CODEX_HOME = join(f.dir, 'codex-home');
   const paths = projectPaths(f.cwd);
   const users: Client[] = [];
   const states: State[] = [];

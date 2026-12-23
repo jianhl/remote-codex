@@ -3,10 +3,11 @@ import { accessSync, closeSync, constants, existsSync, openSync, readFileSync, s
 import { createConnection, type Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
 import { createInterface } from 'node:readline';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { ensurePrivate, pipeToken, projectPaths, tryMacLock, type Paths } from './paths';
+import { pipeToken, tryMacLock, type Paths } from './paths';
+import { cliIdentity, type CodexSelection } from './executable';
 import { idleForUpgrade, needsServiceUpgrade, type Action, type Answer, type Packet, type Presence, type Query, type State, type WorkspaceUpdate } from './protocol';
 
 interface Waiting {
@@ -90,18 +91,14 @@ export class Client {
   dispose() { this.close(); }
 }
 
-export type Start = () => { executable: string; agentFile: string; analytics?: boolean };
+export type Start = () => CodexSelection & { agentFile: string; analytics?: boolean };
 const execute = promisify(execFile);
-
-function projectLock(paths: Paths) {
-  return paths.shared ? projectPaths(paths.cwd, dirname(dirname(paths.dir)), false, true, paths.workspace).lock : paths.lock;
-}
 
 /** 更新扩展不会替换常驻的 Node 进程。只允许执行端对已确认的那一个旧进程请求正常退出。
  *  使用同一条连接重新读取快照并提交 stop，旧服务在自己的操作队列中还会再次检查任务和审批。
  *  绝不按 PID 杀进程，也不重发原来的消息。另一个窗口已经升级或刚刚提交任务时继续加入即可。
  */
-async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected: number | undefined, mapped: boolean) {
+async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected: number, mapped: boolean) {
   let control!: Client;
   const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
   const timer = setTimeout(() => socket.destroy(), 5000);
@@ -109,12 +106,12 @@ async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected
     const s = await new Promise<State | undefined>(resolve => {
       control = new Client(socket, socket, () => socket.destroy(), resolve, () => resolve(undefined));
     });
-    if (!s || (paths.workspace ? s.workspace?.id !== paths.workspace.id : s.cwd !== paths.cwd) ||
-      !needsServiceUpgrade(s, mapped, paths.shared) || !idleForUpgrade(s)) return;
-    // 映射窗口首次接入时还没有旧 PID，仅允许在刚读取快照的同一连接上迁移独立服务。
-    if (expected !== undefined ? s.pid !== expected : !paths.shared || s.shared !== false) return;
+    if (!s?.isolated || (paths.workspace ? s.workspace?.id !== paths.workspace.id : s.cwd !== paths.cwd) ||
+      !needsServiceUpgrade(s, mapped) || !idleForUpgrade(s) || s.pid !== expected) return;
     // CLI 已被移动、路径失效或中转端漏装 agent 时保留原进程，仍可用旧功能。
     const next = start();
+    // 不允许另一个窗口用过期的路径或不同的固定版本接管这次 CLI 更新。
+    if (s.cli?.update && cliIdentity(next.executable) !== s.cli.update) return;
     accessSync(next.executable, constants.X_OK);
     accessSync(next.agentFile, constants.R_OK);
     if (!statSync(next.executable).isFile() || !statSync(next.agentFile).isFile())
@@ -131,12 +128,7 @@ async function retireLegacy(socket: Socket, paths: Paths, start: Start, expected
   }
 }
 
-/** 同一工程可能从启用或未启用官方桥接的两个窗口打开。优先加入已有进程，
- * 另一种模式只查同一用户和 CODEX_HOME，不会主动创建第二种服务。
- */
 export async function projectSocket(paths: Paths, start?: Start, upgradePid?: number, mapped = false) {
-  const other = process.platform === 'linux'
-    ? projectPaths(paths.cwd, dirname(dirname(paths.dir)), !paths.shared, false, paths.workspace) : undefined;
   const dial = (address: string) => new Promise<Socket>((resolve, reject) => {
     const socket = createConnection(address);
     socket.once('error', reject);
@@ -150,31 +142,18 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
     });
   });
   const absent = (error: unknown) => ['ECONNREFUSED', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!);
-  const attempt = async () => {
-    try { return await dial(paths.socket); }
-    catch (e) {
-      // 退出时残留的旧套接字可能仍存在。每次重试都查另一入口，覆盖两种模式同时冷启动的情况。
-      if (!other || !absent(e) || !existsSync(other.socket)) throw e;
-      ensurePrivate(other.dir);
-      return dial(other.socket);
-    }
-  };
-  // 映射端才能确定目标 CODEX_HOME 是否已启用桥接，本地窗口无法预先请求迁移。
-  const migrate = paths.shared && other && !existsSync(paths.socket) && existsSync(other.socket);
-  if (start && (upgradePid || migrate)) {
-    // 主动升级必须仍是上一次快照中的 PID。首次接入也只尝试迁移空闲的独立服务。
-    // 反向切换不自动停止其他窗口依赖的官方连接。
-    const old = await (paths.shared ? attempt() : dial(paths.socket)).catch(e => { if (!absent(e)) throw e; });
+  if (start && upgradePid) {
+    const old = await dial(paths.socket).catch(e => { if (!absent(e)) throw e; });
     if (old) await retireLegacy(old, paths, start, upgradePid, mapped);
   }
-  try { return await attempt(); }
+  try { return await dial(paths.socket); }
   catch (e) {
     if (!start || !absent(e)) throw e;
   }
   if (process.platform === 'linux' || process.platform === 'darwin') {
     // 升级或自动回收时旧进程先关闭套接字，后释放工程锁。只在当前连接里等待。
     // 若另一个窗口先取得锁，直接加入它，避免它以后正常退出时又启动一份常驻进程。
-    const lock = projectLock(paths);
+    const lock = paths.lock;
     for (let n = 0; n < 50; n++) {
       if (process.platform === 'darwin') {
         const fd = tryMacLock(lock);
@@ -184,20 +163,29 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
         catch (e) { if ((e as { code?: number }).code !== 1) throw e; }
       }
       await delay(80);
-      try { return await attempt(); }
+      try { return await dial(paths.socket); }
       catch (e) { if (!absent(e)) throw e; }
     }
   }
   let failure: Error | undefined;
-  await launch(paths, start(), e => { failure = e; });
+  let startError: Error | undefined;
+  try { await launch(paths, start(), e => { failure = e; }); }
+  catch (e) {
+    // WSL 和 SSH 同时冷启动时，只有另一个入口的环境可能找得到 CLI。
+    // 沿用启动失败时的短暂等待，只加入本工程，不再尝试启动。
+    if (process.platform !== 'linux' || !(e instanceof Error)) throw e;
+    startError = e;
+  }
   for (let i = 0; i < 100; i++) {
     await delay(80);
-    try { return await attempt(); }
-    catch {
+    try { return await dial(paths.socket); }
+    catch (e) {
+      if (startError && !absent(e)) throw e;
       // 另一窗口可能抢先拿到文件锁。此时本进程启动失败是正常的，继续等对方创建套接字。
-      if (failure && i > 10) break;
+      if ((failure || startError) && i > 10) break;
     }
   }
+  if (startError) throw startError; // 本次没有创建启动日志，不能用旧日志替换错误。
   const detail = readFileSync(paths.log, 'utf8').slice(-1000);
   throw new Error('常驻服务启动失败。' + (detail || failure?.message || '等待套接字超时'));
 }
@@ -205,27 +193,30 @@ export async function projectSocket(paths: Paths, start?: Start, upgradePid?: nu
 function launch(paths: Paths, options: ReturnType<Start>, onError: (e: Error) => void) {
   // VS Code Remote 自带 Node，可直接运行随 VSIX 打包的常驻入口。无需在目标机器安装 npm。
   const command = [process.execPath, options.agentFile, options.executable, paths.cwd,
-    paths.shared ? 'official' : 'standalone', options.analytics ? '--analytics-default-enabled' : '',
-    ...(paths.workspace ? [JSON.stringify(paths.workspace)] : [])];
+    options.analytics ? '--analytics-default-enabled' : '',
+    paths.workspace ? JSON.stringify(paths.workspace) : '',
+    ...(options.follow ? [JSON.stringify(options.follow)] : [])];
   if (process.platform === 'linux') {
-    // 两种模式保留各自的历史索引，但同一工程只能有一个持锁的 Remote Codex 执行者。
-    command.unshift('/usr/bin/flock', '-n', '-F', projectLock(paths));
+    command.unshift('/usr/bin/flock', '-n', '-F', paths.lock);
   }
   return detached(paths, command, onError);
 }
 
-/** 两种界面均使用独立进程组，且没有继承编辑器的 stdin/stdout。 */
-export async function detached(paths: Pick<Paths, 'dir' | 'log'>, command: string[], onError: (e: Error) => void) {
+/** 使用独立进程组，不继承编辑器的 stdin/stdout。 */
+async function detached(paths: Pick<Paths, 'dir' | 'log'>, command: string[], onError: (e: Error) => void) {
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' } as NodeJS.ProcessEnv;
   for (const key of Object.keys(env)) {
     if (key.startsWith('VSCODE_') || key === 'NODE_OPTIONS' || key === 'NODE_CHANNEL_FD') delete env[key];
   }
   // Ubuntu 的用户管理器可用时将进程放在单独的 scope，SSH 会话清理不会误杀它。
   // 没有用户总线的精简 Linux 主机依靠独立进程组。两者都不继承 VS Code 的管道。
-  const systemd = process.platform === 'linux' && env.XDG_RUNTIME_DIR && existsSync(join(env.XDG_RUNTIME_DIR, 'bus'))
+  // 终端启动绕开不可用的用户总线或 scope，仍由相同的工程锁保证唯一性。
+  const systemd = env.REMOTE_CODEX_TERMINAL_START !== '1' &&
+    process.platform === 'linux' && env.XDG_RUNTIME_DIR && existsSync(join(env.XDG_RUNTIME_DIR, 'bus'))
     && existsSync('/usr/bin/systemd-run')
     && await execute('/usr/bin/systemctl', ['--user', 'show', '--property=Version', '--value'],
       { timeout: 1500 }).then(() => true, () => false);
+  delete env.REMOTE_CODEX_TERMINAL_START;
   if (systemd) command.unshift('/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect');
   const fd = openSync(paths.log, 'w', 0o600);
   try {

@@ -30,7 +30,7 @@ export interface Presence {
   visible: boolean;
   timeoutSeconds: number;
   decision: Decision;
-  approvalMode?: 'official' | 'automatic';
+  approvalMode?: 'manual' | 'automatic';
   autoSelect?: boolean;
   autoSelectMode?: AutoSelectMode;
 }
@@ -38,7 +38,7 @@ export function validPresence(value: unknown): value is Presence {
   const p = value as Presence;
   return p?.type === 'presence' && typeof p.visible === 'boolean' && Number.isInteger(p.timeoutSeconds)
     && p.timeoutSeconds >= 1 && p.timeoutSeconds <= 3600 && (p.decision === 'accept' || p.decision === 'decline')
-    && (p.approvalMode === undefined || p.approvalMode === 'official' || p.approvalMode === 'automatic')
+    && (p.approvalMode === undefined || p.approvalMode === 'manual' || p.approvalMode === 'automatic')
     && (p.autoSelect === undefined || typeof p.autoSelect === 'boolean')
     && (p.autoSelectMode === undefined || p.autoSelectMode === 'first' || p.autoSelectMode === 'model');
 }
@@ -234,10 +234,12 @@ export interface Binding {
 export interface State {
   // 这是实际处理消息的常驻进程版本，可能与刚安装的 VSIX 不一致。
   agentVersion?: string;
+  // 版本来自实际初始化的 App Server。update 仅在检测到可运行的另一份内置 CLI 时出现。
+  cli?: { source: 'extension' | 'standalone' | 'custom'; version?: string; update?: string };
   // 同一工程的活动列表只有标题与待处理状态。每个窗口只接收自己选中线程的消息正文。
   running?: { id: string; title: string; updated?: number; pending?: 'approval' | 'question'; deadline?: number }[];
   serverTime?: number;
-  supportsOfficialProtocol?: boolean;
+  supportsSessionSettings?: boolean;
   automaticApprovals?: boolean;
   supportsSettings?: boolean;
   supportsAdd?: boolean;
@@ -251,6 +253,7 @@ export interface State {
   replyCard?: ReplyCard;
   // 老版服务不会发送此标记。快照只通告能力，用量结果只发给请求方。
   supportsUsage?: boolean;
+  supportsSharedLogin?: boolean;
   supportsSubmissionTime?: boolean;
   supportsSteer?: boolean;
   supportsImages?: boolean;
@@ -277,7 +280,7 @@ export interface State {
   writerConflict?: true;
   connections?: number;
   executionHost?: string;
-  shared?: boolean;
+  isolated?: true;
   pid: number;
   codexPid?: number;
   cwd: string;
@@ -296,11 +299,12 @@ export interface State {
 }
 
 /** 只检查当前窗口需要的能力。本地工程、远程宿主和自动 WSL 映射可直接访问同一份文件。 */
-export function needsServiceUpgrade(s: State, mapped = false, preferShared = false) {
-  return (preferShared && !s.shared) || !s.supportsOfficialProtocol || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
+export function needsServiceUpgrade(s: State, mapped = false) {
+  return !s.supportsSessionSettings || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
-    || !s.supportsWriterRecovery || !s.supportsRecordedImages || (mapped && !s.supportsChangeText);
+    || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin
+    || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
 /** 早期版本只有一个 turnId，新版还需覆盖其他窗口正在查看的线程。状态不明确时不自动切换。 */
