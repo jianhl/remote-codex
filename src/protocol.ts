@@ -48,7 +48,7 @@ export type Action =
   | ({ type: 'send'; threadId: string | null; readOnly?: boolean } & Settings & Submission)
   | ({ type: 'goal'; threadId: string | null; objective: string | null } & Settings)
   | ({ type: 'settings'; threadId: string; turnId: string | null } & Settings)
-  | ({ type: 'steer'; threadId: string; turnId: string } & Submission)
+  | ({ type: 'steer'; threadId: string; turnId: string; afterEntryId?: string } & Submission)
   | { type: 'answer'; token: string; answers: string[] | null }
   | { type: 'reply'; token: string; answers: string[] | null; ide?: IdeContext }
   | { type: 'questionInput'; token: string }
@@ -120,6 +120,8 @@ export type Answer =
   | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
   | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
 
+const validId = (id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 256;
+
 export function validQuery(value: unknown): value is Query {
   if (!value || typeof value !== 'object') return false;
   const q = value as Query;
@@ -130,14 +132,12 @@ export function validQuery(value: unknown): value is Query {
     (q.search === undefined || typeof q.search === 'string' && !!q.search.trim() && q.search.length <= 256);
   if (q.type === 'image') return typeof q.source === 'string' && !!q.source && q.source.length <= 8192 &&
     (q.project === undefined || typeof q.project === 'string') && validRoot(q.cwd);
-  if (q.type === 'entryImage') return [q.threadId, q.turnId, q.entryId].every(id =>
-    typeof id === 'string' && id.length > 0 && id.length <= 256) &&
+  if (q.type === 'entryImage') return [q.threadId, q.turnId, q.entryId].every(validId) &&
     Number.isSafeInteger(q.index) && q.index >= 0 && (q.markdown === undefined ? q.index < 16 :
       !!q.markdown && typeof q.markdown.clicked === 'boolean' && typeof q.markdown.source === 'string' &&
       !!q.markdown.source && q.markdown.source.length <= 8192);
   if (q.type === 'changeText') return validPath(q.path) && validRoot(q.root);
   if (q.type === 'turnHistory' || q.type === 'entryHistory') {
-    const validId = (id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 256;
     if (!validId(q.threadId) || (q.cursor !== null && (typeof q.cursor !== 'string' || q.cursor.length > 4096)))
       return false;
     return q.type === 'turnHistory' || validId(q.turnId) && (q.before === undefined || validId(q.before));
@@ -256,6 +256,7 @@ export interface State {
   supportsSharedLogin?: boolean;
   supportsSubmissionTime?: boolean;
   supportsSteer?: boolean;
+  supportsSteerAnchor?: boolean;
   supportsImages?: boolean;
   supportsChangeText?: boolean;
   supportsQuestionCards?: boolean;
@@ -303,7 +304,7 @@ export function needsServiceUpgrade(s: State, mapped = false) {
   return !s.supportsSessionSettings || !s.supportsSettings || !s.supportsAdd || !s.supportsQuestionCards || !s.supportsFirstChoice
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
-    || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin
+    || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
@@ -370,7 +371,7 @@ export function validAction(value: unknown): value is Action {
         && (a.serviceTier === undefined || a.serviceTier === null ||
           typeof a.serviceTier === 'string' && /^[\w.-]{1,64}$/.test(a.serviceTier));
     case 'steer': return typeof a.threadId === 'string' && typeof a.turnId === 'string'
-      && validSubmission(a);
+      && (a.afterEntryId === undefined || validId(a.afterEntryId)) && validSubmission(a);
     case 'elicit':
       return typeof a.token === 'string' && !!a.token && ['accept', 'decline', 'cancel'].includes(a.action)
         && (a.values === undefined || Array.isArray(a.values) && a.values.length <= 64

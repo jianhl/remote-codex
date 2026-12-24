@@ -101,9 +101,23 @@ function upsert(task: Task, item: WireItem) {
     i = task.entries.findIndex(x => x.status === 'queued' &&
       (next.clientId ? x.clientId === next.clientId : x.text === next.text));
   }
+  if (i >= 0 && next.kind === 'user') {
+    // 旧版回显可能没有提交标识和时间，保留它们供紧接着的下一次追加定位。
+    next.clientId ??= task.entries[i].clientId;
+    next.startedAtMs ??= task.entries[i].startedAtMs;
+  }
   // completed 携带最终全文，替换增量拼出的临时版本，不能再次追加。
   if (i >= 0) task.entries[i] = next;
   else task.entries.push(next);
+}
+
+/** 以发送窗口最后看到的条目为准。多个窗口从同一位置追加时，保留后台的接收顺序。 */
+function steerAnchor(entries: Entry[], afterEntryId?: string) {
+  if (afterEntryId) {
+    const seen = entries.findIndex(e => e.id === afterEntryId || e.clientId === afterEntryId);
+    if (seen >= 0) return entries[Math.max(seen, entries.findLastIndex(e => e.kind === 'user'))].id;
+  }
+  return entries.at(-1)?.id;
 }
 
 function taskFrom(turn: WireTurn): Task {
@@ -117,6 +131,13 @@ function busy(s: State) {
   return !!s.turnId || !!s.approvals.length || !s.historySnapshot && s.goal?.status === 'active';
 }
 
+function responseResumed(method: string, p: Params) {
+  if (method === 'item/started') return !!p.item && p.item.type !== 'userMessage';
+  if (method === 'item/completed') return ['agentMessage', 'reasoning', 'plan'].includes(p.item?.type ?? '');
+  return !!p.delta && ['item/agentMessage/delta', 'item/plan/delta',
+    'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta'].includes(method);
+}
+
 /** 一个工程共用 App Server 和提交索引，每个线程独立保存运行状态。
  *  客户端在接入时关注最近打开的会话。之后切换只改变本连接，其他窗口仍能跟踪原来的任务。
  */
@@ -127,6 +148,7 @@ export class Session {
   private readonly scopes = new Map<object, WorkspaceScope>();
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
+  private readonly retryNotices = new WeakMap<State, string>();
   private readonly observed = new WeakMap<State, ObservedHistory>();
   private readonly coldTimers = new Map<State, NodeJS.Timeout>();
   private readonly unsubscribing = new Map<string, Promise<unknown>>();
@@ -189,6 +211,7 @@ export class Session {
     return { cwd, pid: process.pid, agentVersion: version, codexPid, isolated: true, executionHost: process.env.WSL_DISTRO_NAME || hostname(),
       history, ready: true, threadId: null, turnId: null,
       supportsSessionSettings: true, supportsUsage: true, supportsSubmissionTime: true, supportsSteer: true, supportsSettings: true, supportsAdd: true,
+      supportsSteerAnchor: true,
       supportsImages: true, supportsChangeText: true, supportsQuestionCards: true, supportsFirstChoice: true, supportsServiceTier: true,
       supportsWorkspaceScope: true,
       supportsWriterConflict: true,
@@ -286,6 +309,7 @@ export class Session {
         pending: a && (a.questions ? 'question' : 'approval'), deadline: a?.deadline });
     }
     return { ...s, workspace, cwd: (s.threadId ? undefined : workspace?.roots[0]) ?? s.cwd,
+      notice: s.notice || this.retryNotices.get(s) || '',
       ready: this.active.ready, automaticApprovals: this.approvals.automatic,
       connections: this.views.size, running, cachedThreads: this.threads.size, idleSeconds, serverTime: Date.now() };
   }
@@ -345,6 +369,7 @@ export class Session {
     s.turnId = s.tasks.findLast(t => t.status === 'inProgress')?.id ?? null;
     s.live = s.turnId ? selection(s) : undefined;
     s.notice = '';
+    this.retryNotices.delete(s);
     this.threads.set(s.threadId, s);
     this.trimRecent(s);
     this.replies.show(s);
@@ -714,17 +739,25 @@ export class Session {
         throw new Error('目标任务已结束或已切换，追加内容已保留，请确认后重新提交。');
       const sentAt = Date.now();
       const task = s.tasks.find(t => t.id === action.turnId);
-      const previous = new Set(task?.entries.map(e => e.id));
+      const anchor = task && steerAnchor(task.entries, action.afterEntryId);
       const clientUserMessageId = randomUUID();
       const { text, input } = await this.addMenu(scope).input(s.threadId, action.text, action.attachments, this.disabledPlugins.get(s), cwd);
       await this.rpc.request('turn/steer', { threadId: action.threadId, expectedTurnId: action.turnId,
         clientUserMessageId, input, additionalContext: additionalContext(action.ide) });
-      // steer 确认和 userMessage 可能任意顺序抵达。等待模型接收时也要让各窗口看到已提交的补充。
-      if (task && s.turnId === action.turnId && !task.entries.some(e => e.kind === 'user' && !previous.has(e.id)
-        && (e.clientId ? e.clientId === clientUserMessageId : e.text === text))) {
-        task.entries.push({ id: clientUserMessageId, clientId: clientUserMessageId, kind: 'user', text,
-          startedAtMs: sentAt, status: 'queued' });
-        this.trimRecent(s);
+      if (task) {
+        // 读附件和等待回执期间可能又有输出，上一条追加也可能已从本地 id 换成服务端 id。
+        const entries = task.entries;
+        const at = anchor ? entries.findIndex(e => e.id === anchor || e.clientId === anchor) + 1 : 0;
+        const echo = entries.findIndex((e, i) => i >= at && e.kind === 'user'
+          && (e.clientId ? e.clientId === clientUserMessageId : e.text === text));
+        if (echo > at) {
+          const [received] = entries.splice(echo, 1);
+          entries.splice(at, 0, received);
+        } else if (echo < 0 && s.turnId === action.turnId) {
+          entries.splice(at, 0, { id: clientUserMessageId, clientId: clientUserMessageId, kind: 'user', text,
+            startedAtMs: sentAt, status: 'queued' });
+          this.trimRecent(s);
+        }
       }
       this.save(s, Math.floor(sentAt / 1000) * 1000);
       return;
@@ -843,11 +876,15 @@ export class Session {
     }
     if (turn.status === 'inProgress') {
       this.replies.clear(s);
-      if (s.turnId !== turn.id) s.live = selection(s);
+      if (s.turnId !== turn.id) {
+        this.retryNotices.delete(s);
+        s.live = selection(s);
+      }
       s.turnId = turn.id;
     } else {
       for (const e of task.entries) if (e.status === 'queued') e.status = 'unconfirmed';
       if (s.turnId === turn.id) {
+        this.retryNotices.delete(s);
         s.turnId = null;
         s.live = undefined;
         if (!this.deferred.has(s)) s.settingsNote = undefined;
@@ -927,10 +964,19 @@ export class Session {
     } else if ((method === 'turn/started' || method === 'turn/completed') && p.turn) {
       this.updateTurn(s, p.turn);
     } else if (method === 'error') {
-      s.notice = (p.willRetry ? '正在重试，' : '') + (p.error?.message ?? '未知错误');
+      if (s.turnId && p.turnId && p.turnId !== s.turnId) return;
+      const text = p.error?.message ?? '未知错误';
+      if (p.willRetry) {
+        if (s.turnId) this.retryNotices.set(s, '模型响应正在重试，' + text);
+      } else {
+        this.retryNotices.delete(s);
+        s.notice = text;
+      }
     } else {
       const task = s.tasks.find(t => t.id === p.turnId);
       if (!task) return;
+      if (p.turnId === s.turnId && this.retryNotices.has(s) && responseResumed(method, p))
+        this.retryNotices.delete(s);
       if (method === 'turn/plan/updated') task.plan = p.plan;
       if ((method === 'item/started' || method === 'item/completed') && p.item) upsert(task, p.item);
       // 一次文件操作可能先上报占位记录，再发送补丁。按相同的 itemId 替换，避免计数翻倍。

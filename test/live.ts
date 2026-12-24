@@ -198,8 +198,9 @@ async function main() {
     await a.send({ type: 'settings', threadId: planThread, turnId: states[0].turnId, plan: false });
     assert.equal(states[0].plan, false);
     assert.equal(states[0].live?.plan, true);
+    const afterEntryId = states[0].tasks.at(-1)!.entries.at(-1)!.id;
     await a.send({ type: 'steer', threadId: planThread, turnId: states[0].turnId!, text: '补充附件',
-      attachments: [{ type: 'file', path: '菜单检查.txt' }] });
+      afterEntryId, attachments: [{ type: 'file', path: '菜单检查.txt' }] });
     // Codex 收到追加后会结束当前 HTTP 流，随即把附件放进新的模型请求。
     await until(() => states[0].tasks.some(t => t.entries.some(e => e.text.includes('补充附件') && !e.status)), '补充进入真实轮次');
     await until(() => !states[0].turnId, '带附件的计划轮次结束');
@@ -207,6 +208,8 @@ async function main() {
     console.log('真实 CLI 完成文件模糊搜索、图片输入、内置计划模式、运行中关闭计划与带附件追加');
     const imageBytes = readFileSync(join(f.cwd, '示例.png')).toString('base64');
     const submitted = states[0].tasks.at(-1)!;
+    const position = submitted.entries.findIndex(e => e.id === afterEntryId);
+    assert.ok(position >= 0 && submitted.entries[position + 1]?.text.includes('补充附件'));
     const uploaded = submitted.entries.find(e => e.kind === 'user' && e.pictures?.length);
     assert.ok(uploaded, '用户发给 Codex 的图片在会话中可见');
     const attachment = await a.send({ type: 'entryImage', threadId: planThread, turnId: submitted.id, entryId: uploaded.id, index: 0 });

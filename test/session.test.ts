@@ -78,6 +78,46 @@ test('按 itemId 拼接中文流，终态全文只出现一次，过滤其他会
   equal(task.entries[0].text, '正在处理…');
 });
 
+test('模型响应恢复时清除重试提示，输入回显、已有命令输出和其他轮次不影响提示', async t => {
+  const { start, session } = setup(t);
+  await start();
+  const client = {};
+  session.attach(client);
+  const retry = (attempt: number) => session.event('error', {
+    ...ref, willRetry: true, error: { message: `Reconnecting... ${attempt}/5` },
+  });
+  retry(1);
+  session.event('item/started', { ...ref, item: { id: 'user', type: 'userMessage' } });
+  session.event('item/commandExecution/outputDelta', { ...ref, delta: '已有命令继续输出' });
+  session.event('item/agentMessage/delta', { ...ref, turnId: 'previous', delta: '迟到的输出' });
+  equal(session.snapshot(client).notice, '模型响应正在重试，Reconnecting... 1/5');
+
+  session.event('item/reasoning/summaryTextDelta', { ...ref, delta: '模型恢复推理' });
+  equal(session.snapshot(client).notice, '');
+  equal(session.snapshot(client).turnId, 'v1');
+
+  retry(2);
+  session.event('item/started', { ...ref, item: { id: 'next-command', type: 'commandExecution' } });
+  equal(session.snapshot(client).notice, '');
+});
+
+test('轮次结束清除重试提示，迟到的重试事件不覆盖最终失败原因', async t => {
+  for (const status of ['completed', 'interrupted', 'failed'] as const) {
+    const { start, session } = setup(t);
+    await start();
+    const retry = { ...ref, willRetry: true, error: { message: 'Reconnecting... 1/5' } };
+    session.event('error', retry);
+    match(session.snapshot({}).notice, /Reconnecting/);
+    const error = status === 'failed' ? { message: '模型服务不可用' } : undefined;
+    if (error) session.event('error', { ...ref, willRetry: false, error });
+    session.event('turn/completed', { threadId: 't1', turn: { id: 'v1', status, error } });
+    session.event('error', retry);
+    equal(session.snapshot({}).notice, error?.message ?? '');
+    equal(session.state.tasks.at(-1)?.error, error?.message);
+    equal(session.state.turnId, null);
+  }
+});
+
 test('运行中允许新建，所有线程空闲前禁止停服，拦截重复提交与过期中断', async t => {
   const { start, session, complete, calls } = setup(t);
   await start();
@@ -741,6 +781,62 @@ test('同一补充的回执和事件乱序不会重复展示，中断不能误�
   equal(s.tasks[0].entries.length, 2);
   ok(s.tasks[0].entries.every(e => !e.status));
   await rejects(session.act({ type: 'interrupt', threadId: 'other', turnId: 'v1' }), /切换/);
+});
+
+test('等待追加回执期间的新输出排在补充之后，先到或迟到的接收事件都只更新原位置', async t => {
+  const { start, session, s, rpc } = setup(t);
+  await start();
+  const output = (id: string) => session.event('item/completed', { ...ref, item: {
+    type: 'agentMessage', id, phase: 'commentary', text: id,
+  } });
+  const echo = (clientId: string) => session.event('item/completed', { ...ref, item: {
+    type: 'userMessage', id: 'id-' + clientId, clientId, content: [{ type: 'text', text: '补充' }],
+  } });
+  const messages = () => s.tasks[0].entries.map(e => e.text);
+  let first = '';
+  rpc.request = async <T>(method: string, params: object) => {
+    equal(method, 'turn/steer');
+    const { clientUserMessageId } = params as { clientUserMessageId: string };
+    if (!first) {
+      first = clientUserMessageId;
+      output('第二步');
+    } else {
+      output('第三步');
+      echo(clientUserMessageId);
+    }
+    return {} as T;
+  };
+  const steer = { type: 'steer', ...ref, text: '补充' } as const;
+  output('第一步');
+  await session.act(steer);
+  deepEqual(messages(), ['第一步', '补充', '第二步']);
+  await session.act(steer);
+  echo(first);
+  deepEqual(messages(), ['第一步', '补充', '第二步', '补充', '第三步']);
+  ok(s.tasks[0].entries.every(e => !e.status));
+});
+
+test('远程窗口从同一条输出连续追加，消息按提交顺序排在传输途中产生的输出前', async t => {
+  const { start, session, s, rpc } = setup(t);
+  await start();
+  for (const id of ['已显示', '传输中的新输出']) {
+    session.event('item/completed', { ...ref, item: { type: 'agentMessage', id, text: id } });
+  }
+  const steer = { type: 'steer', ...ref, afterEntryId: '已显示', text: '第一次追加' } as const;
+  ok(validAction(steer));
+  equal(validAction({ ...steer, afterEntryId: 1 }), false);
+  let calls = 0;
+  rpc.request = async <T>(_method: string, params: object) => {
+    ok(!('afterEntryId' in params));
+    // 旧版在第二次提交时才回显第一条，且没带 clientId。
+    if (++calls === 2) session.event('item/completed', { ...ref, item: {
+      type: 'userMessage', id: 'server-id', content: [{ type: 'text', text: steer.text }],
+    } });
+    return {} as T;
+  };
+  await session.act(steer);
+  await session.act({ ...steer, text: '第二次追加' });
+  deepEqual(s.tasks[0].entries.map(e => e.text), ['已显示', '第一次追加', '第二次追加', '传输中的新输出']);
 });
 
 test('执行历史按服务端游标和条目锚点向前翻页，保留整页轮次且不改变实时快照', async t => {

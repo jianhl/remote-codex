@@ -178,7 +178,8 @@ button.address-forward:hover:enabled { border-color: var(--accent); }
 .progress > summary { padding: 4px 0; color: var(--muted); }
 .progress > summary.inProgress { color: var(--accent); }
 .progress > summary::before { order: 2; }
-.progress > article { margin-top: 8px; color: var(--muted); }
+.progress > article { margin-top: 8px; }
+.progress > article:not(.user) { color: var(--muted); }
 .operation { font-size: 12px; }
 .operation summary { gap: 6px; padding: 6px 8px; }
 .operation summary code { min-width: 0; }

@@ -207,8 +207,10 @@ function submit() {
   failure = '';
   controls();
   // 运行中追加时绑定轮次。会话状态过期时让后台拒绝，禁止静默改成新一轮发送。
-  if (state.turnId) send({ type: 'steer', ...submission, threadId: state.threadId, turnId: state.turnId });
-  else send({ type: 'send', ...submission, threadId: state.threadId, ...selections() });
+  if (state.turnId) {
+    const afterEntryId = state.tasks.find(task => task.id === state.turnId)?.entries.at(-1)?.id;
+    send({ type: 'steer', ...submission, threadId: state.threadId, turnId: state.turnId, afterEntryId });
+  } else send({ type: 'send', ...submission, threadId: state.threadId, ...selections() });
 }
 function cancelQuestionTimeouts() {
   for (const form of $('approvals').querySelectorAll('.question')) form.cancelTimeout();
@@ -733,34 +735,50 @@ function renderTurn(block, task, status, older, expanded, collapsed) {
   if (more) process.append(historyButton(page, '加载本轮更早的记录', () => history.loadEntries(task)));
   for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
   const final = [];
-  const supplements = [];
+  const supplements = new Map();
   let replyList;
-  let initial = true;
-  const group = fileChanges(task, state, false, expanded);
-  if (group) final.push(group);
   for (const e of steps(task.entries)) {
     if (e.kind === 'files') continue;
     const node = displayEntry(e, task, undefined, expanded);
-    if (e.kind === 'user') {
-      if (initial) block.append(node);
-      else {
-        node.classList.add('supplement');
-        node.querySelector('.message-actions').prepend(element('small', e.status === 'queued' ? '已发送，等待接收'
-          : e.status === 'unconfirmed' ? '本轮已结束，未确认接收' : '已追加'));
-        supplements.push(node);
-      }
-      initial = false;
-    } else if (e.kind === 'assistant' && e.phase !== 'commentary') {
+    if (e.kind === 'assistant' && e.phase !== 'commentary') {
       if (state.replyCard?.numbered && task.id === state.replyCard.turnId && e === task.entries.at(-1))
         replyList = node.querySelector('.markdown > :is(ol, ul)');
       final.push(node);
-    } else process.append(node);
+      continue;
+    }
+    // 流式消息可能还没有 phase。后面已有其他步骤时，原文留在对应的执行位置。
+    if (final.length) process.append(...final.splice(0));
+    if (e.kind === 'user') {
+      if (e === task.entries[0] && !more && !e.status) {
+        block.append(node);
+        continue;
+      }
+      node.classList.add('supplement');
+      node.querySelector('.message-actions').prepend(element('small', e.status === 'queued' ? '已发送，等待接收'
+        : e.status === 'unconfirmed' ? '本轮已结束，未确认接收' : '已追加'));
+      supplements.set(node, process.lastElementChild);
+    }
+    process.append(node);
   }
-  if (process.childElementCount > 1) {
+  if (process.childElementCount > 1 + supplements.size) {
     process.open = expanded.has(key) || (live || older || more) && !collapsed.has(key);
     block.append(process);
-  } else if (task.status !== 'completed') block.append(element('small', status, 'status ' + task.status));
-  block.append(...supplements, ...final);
+    // 收起执行记录仍展示用户消息，展开时按原来的前一个节点放回，连续追加也能保持顺序。
+    if (supplements.size) {
+      process.ontoggle = () => {
+        if (process.open) {
+          for (const [node, previous] of supplements) previous.after(node);
+        } else process.after(...supplements.keys());
+      };
+      if (!process.open) process.ontoggle();
+    }
+  } else {
+    if (task.status !== 'completed') block.append(element('small', status, 'status ' + task.status));
+    block.append(...supplements.keys());
+  }
+  const group = fileChanges(task, state, false, expanded);
+  if (group) block.append(group);
+  block.append(...final);
   if (task.error) block.append(element('p', task.error, 'error'));
   return replyList;
 }

@@ -450,7 +450,7 @@ def run(page):
     prompt.fill("追问当前任务")
     prompt.press("Enter")
     assert page.evaluate("packets.at(-1)") == {"type": "steer", "text": "追问当前任务",
-                                               "turnId": "round", "threadId": "thread"}
+                                               "turnId": "round", "threadId": "thread", "afterEntryId": "reply"}
     send({"type": "sent"})
     expect(page.locator("#interrupt")).to_be_visible()
     expect(page.locator("#send")).to_be_hidden()
@@ -501,6 +501,7 @@ def run(page):
     running_chat(page, send, measure, widths)
     add_menu(page, send, measure, widths)
     execution_history(page, send, measure, widths)
+    supplement_order(page, send)
     assert not errors, errors
     print("Webview 通过，11 档宽度、短窗口、长内容、SSH/WSL、键盘、刷新、断线、工程切换及过期响应。")
 
@@ -943,6 +944,50 @@ def execution_history(page, send, measure, widths):
     print('命令折叠、失败统计、历史轮次和单轮分页、重试、迟到响应、任务跳转和工程更新状态通过。')
 
 
+def supplement_order(page, send):
+    entries = [
+        {'id': 'u1', 'kind': 'user', 'text': '检查部署'},
+        {'id': 'm1', 'kind': 'assistant', 'phase': 'commentary', 'text': '正在检查环境'},
+        {'id': 'u2', 'kind': 'user', 'text': '在测试机上验证', 'status': 'queued'},
+        {'id': 'c1', 'kind': 'command', 'text': 'uname -m', 'status': 'inProgress'},
+    ]
+    task = {'id': 'v1', 'status': 'inProgress', 'entries': entries}
+    state = {**SNAPSHOT['state'], 'threadId': 'steering', 'turnId': 'v1', 'tasks': [task]}
+    turn = page.locator('#timeline .turn')
+    messages = turn.locator('.content, .markdown, .operation > summary code, .commands > summary b')
+    heading = turn.locator('.progress > summary')
+    send({**SNAPSHOT, 'state': state})
+    expect(turn.locator('.supplement')).to_contain_text('已发送，等待接收')
+    expect(messages).to_have_text(['检查部署', '正在检查环境', '在测试机上验证', 'uname -m'])
+
+    entries[2].pop('status')
+    entries[3]['status'] = 'completed'
+    entries.extend([
+        {'id': 'c2', 'kind': 'command', 'text': 'docker info', 'status': 'completed'},
+        {'id': 'u3', 'kind': 'user', 'text': 'amd64 版本'},
+        {'id': 'c3', 'kind': 'command', 'text': 'docker version', 'status': 'completed'},
+        {'id': 'm2', 'kind': 'assistant', 'phase': 'commentary', 'text': '架构已确认'},
+    ])
+    send({**SNAPSHOT, 'state': state})
+    order = ['检查部署', '正在检查环境', '在测试机上验证', '已运行 2 条命令', 'amd64 版本', 'docker version', '架构已确认']
+    expect(messages).to_have_text(order)
+    expect(turn.locator('.supplement')).to_contain_text(['已追加', '已追加'])
+    heading.click()
+    expect(turn.locator('.commands')).to_be_hidden()
+    expect(turn.locator('.supplement').first).to_be_visible()
+    heading.click()
+    expect(messages).to_have_text(order)
+
+    entries.append({'id': 'a', 'kind': 'assistant', 'phase': 'final_answer', 'text': '验证完成'})
+    task['status'] = 'completed'
+    send({**SNAPSHOT, 'state': {**state, 'turnId': None}})
+    expect(turn.locator('.supplement').last).to_be_visible()
+    expect(messages.last).to_be_visible()
+    heading.click()
+    expect(messages).to_have_text([*order, '验证完成'])
+    print('追加消息在接收、命令合并、执行记录折叠和任务完成后保留原顺序。')
+
+
 def running_chat(page, send, measure, widths):
     last = lambda: page.evaluate("packets.at(-1)")
     mode = page.locator('#mode')
@@ -1011,7 +1056,7 @@ def running_chat(page, send, measure, widths):
     send({'type': 'settingsResult', 'threadId': 'a', 'requestId': picked['requestId'], 'error': '模型不可用'})
     expect(prompt).to_have_value('继续检查超时回退')
     prompt.press('Enter')
-    assert last() == {'type': 'steer', 'turnId': 'v1', 'threadId': 'a', 'text': '继续检查超时回退'}
+    assert last() == {'type': 'steer', 'turnId': 'v1', 'threadId': 'a', 'text': '继续检查超时回退', 'afterEntryId': 'u2'}
     send({'type': 'sent'})
     # 模拟远端时钟快五分钟。必须按服务端时间计算，不能把十秒显示成五分钟。
     now += 300000
@@ -1204,7 +1249,7 @@ def running_chat(page, send, measure, widths):
     save('查看变更')
     page.locator('#viewChanges').click()
     page.locator('#send').click()
-    assert last()=={'type':'steer','threadId':'layout','turnId':'v1','text':'请补充测试'}
+    assert last()=={'type':'steer','threadId':'layout','turnId':'v1','text':'请补充测试','afterEntryId':'failed'}
     send({'type':'sent'})
     expect(page.locator('#interrupt')).to_be_visible()
     page.locator('#interrupt').click()

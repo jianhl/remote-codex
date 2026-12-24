@@ -44,7 +44,9 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeSharedLogin));
   const beforeCli = { ...beforeSharedLogin, supportsSharedLogin: true };
   assert.ok(needsServiceUpgrade(beforeCli));
-  const current = { ...beforeCli, cli: { source: 'extension' as const } };
+  const beforeSteerAnchor = { ...beforeCli, cli: { source: 'extension' as const } };
+  assert.ok(needsServiceUpgrade(beforeSteerAnchor) && idleForUpgrade(beforeSteerAnchor));
+  const current = { ...beforeSteerAnchor, supportsSteerAnchor: true };
   assert.ok(needsServiceUpgrade({ ...current, cli: { ...current.cli, update: 'next' } }));
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));
