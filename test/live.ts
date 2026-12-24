@@ -1,25 +1,30 @@
 /** 两个客户端共用真实 App Server。回环模型把每一轮停在可控的步骤，核对实际发出的请求。 */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '../src/client';
 import { projectPaths } from '../src/paths';
 import { itemPictureQuery } from '../src/pictureSource';
 import type { State } from '../src/protocol';
+import { workspaceId } from '../src/workspace';
 import { createFixture, until } from './fixture';
 
 async function main() {
   const f = await createFixture();
   const paths = projectPaths(f.cwd);
+  const otherRoot = join(f.dir, 'other-workspace');
+  mkdirSync(otherRoot);
+  const workspace = { id: workspaceId(otherRoot), name: '其他工作区', roots: [otherRoot] };
+  const otherPaths = projectPaths(otherRoot, undefined, true, workspace);
+  const start = () => ({ executable: f.executable, agentFile: join(__dirname, '../dist/agent.cjs') });
   const users: Client[] = [];
   const states: State[] = [];
   const presence = (visible: boolean, timeoutSeconds = 10) =>
     ({ type: 'presence', approvalMode: 'automatic', visible, timeoutSeconds, decision: 'accept' } as const);
   try {
     for (const i of [0, 1]) {
-      users[i] = await Client.connect(paths, s => { states[i] = s; }, () => {},
-        () => ({ executable: f.executable, agentFile: join(__dirname, '../dist/agent.cjs') }));
+      users[i] = await Client.connect(paths, s => { states[i] = s; }, () => {}, start);
       await until(() => states[i]?.ready, '常驻服务就绪');
       await users[i].send(presence(true));
     }
@@ -254,17 +259,46 @@ async function main() {
     f.release();
     await until(() => !states[0].turnId, '清除目标后自动轮次结束');
     console.log('真实目标启动一次，清除后未追加任务，其他会话不受影响');
+
+    const other = users[2] = await Client.connect(otherPaths, s => { states[2] = s; }, () => {}, start);
+    await until(() => states[2]?.ready, '其他工作区常驻服务就绪');
+    f.setNext('wait');
+    await other.send({ type: 'send', threadId: null, text: '检查全部工作区的执行状态', access: 'full' });
+    await f.waitRequest();
+    const otherThread = states[2].threadId;
+    assert.ok(otherThread && states[2].running?.some(row => row.id === otherThread));
+    const findOther = async () => {
+      const list = await a.send({ type: 'browse', all: true, cursor: null });
+      assert.ok(list?.type === 'page');
+      const row = list.rows.find(row => row.id === otherThread);
+      assert.equal(row?.project, workspace.id);
+      return row;
+    };
+    assert.deepEqual((await findOther())?.activity, {});
+    assert.ok(!states[0].running?.some(row => row.id === otherThread));
+    f.release();
+    await until(() => !states[2].turnId, '其他工作区任务完成');
+    assert.equal((await findOther())?.activity, undefined);
+    await other.send({ type: 'stop' });
+    await until(() => !existsSync(otherPaths.socket), '其他工作区服务已退出');
+    assert.equal((await findOther())?.activity, undefined);
+    assert.ok(!existsSync(otherPaths.socket));
+    console.log('全部工作区显示其他后台的执行状态，任务结束后清除，已停止的后台不会被启动');
+
     await a.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '释放服务');
   } finally {
     for (const c of users) c.dispose();
-    if (states[0] && existsSync(paths.socket)) {
-      try { process.kill(states[0].pid, 'SIGTERM'); } catch { /* 已退出 */ }
-      await delay(500);
+    for (const [service, state] of [[paths, states[0]], [otherPaths, states[2]]] as const) {
+      if (state && existsSync(service.socket)) {
+        try { process.kill(state.pid, 'SIGTERM'); } catch { /* 已退出 */ }
+        await delay(500);
+      }
+      if (!existsSync(service.socket)) rmSync(service.dir, { recursive: true, force: true });
     }
     f.close();
-    if (!existsSync(paths.socket)) {
-      rmSync(paths.dir, { recursive: true, force: true });
+    if (!existsSync(paths.socket) && !existsSync(otherPaths.socket)) {
+      rmSync(otherPaths.workspaceIndexes, { recursive: true, force: true });
       rmSync(f.dir, { recursive: true, force: true });
     }
   }

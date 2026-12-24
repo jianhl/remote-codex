@@ -91,6 +91,14 @@ export interface Summary extends Binding {
   status: string;
   project?: string;
   projectName?: string;
+  activity?: Pick<RunningChat, 'pending'>;
+}
+export interface RunningChat {
+  id: string;
+  title: string;
+  updated?: number;
+  pending?: 'approval' | 'question';
+  deadline?: number;
 }
 export interface ModelOption {
   name: string;
@@ -237,7 +245,7 @@ export interface State {
   // 版本来自实际初始化的 App Server。update 仅在检测到可运行的另一份内置 CLI 时出现。
   cli?: { source: 'extension' | 'standalone' | 'custom'; version?: string; update?: string };
   // 同一工程的活动列表只有标题与待处理状态。每个窗口只接收自己选中线程的消息正文。
-  running?: { id: string; title: string; updated?: number; pending?: 'approval' | 'question'; deadline?: number }[];
+  running?: RunningChat[];
   serverTime?: number;
   supportsSessionSettings?: boolean;
   automaticApprovals?: boolean;
@@ -257,6 +265,7 @@ export interface State {
   supportsSubmissionTime?: boolean;
   supportsSteer?: boolean;
   supportsSteerAnchor?: boolean;
+  supportsCrossProjectActivity?: boolean;
   supportsImages?: boolean;
   supportsChangeText?: boolean;
   supportsQuestionCards?: boolean;
@@ -305,6 +314,7 @@ export function needsServiceUpgrade(s: State, mapped = false) {
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
     || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
+    || !s.supportsCrossProjectActivity
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 

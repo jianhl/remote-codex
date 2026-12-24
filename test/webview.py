@@ -187,7 +187,7 @@ def run(page):
                                         "修复文件预览窗口", "验证 Windows 与 WSL 的文件映射"]
                                        + ["历史会话 " + str(i) + " 小结" * 25 for i in range(20)])]
     foreign_row = {"id": "outside", "title": "整理另一工程的需求", "projectName": "其他工作区",
-                   "project": "/another", "updated": now - 300000}
+                   "project": "/another", "updated": now - 300000, "status": "notLoaded", "activity": {}}
     history.click()
     expect(current).to_have_attribute("aria-selected", "true")
     expect(search).to_be_focused()
@@ -201,6 +201,7 @@ def run(page):
     choices = page.locator("#quickList .recent")
     expect(choices).to_have_count(len(items) + 1)
     expect(choices.first).to_contain_text(foreign_row["title"])
+    expect(choices.first.locator("small.inProgress")).to_have_text("执行中")
     expect(choices.nth(1)).to_contain_text(items[0]["title"])
     expect(page.locator("#quickList")).not_to_contain_text("已失效")
     for w in widths:

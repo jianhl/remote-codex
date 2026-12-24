@@ -53,6 +53,20 @@ export class Client {
     start?: Start, upgradePid?: number): Promise<Client> {
     // 优先加入已运行的服务，即使旧版扩展所在目录或它当时的 Codex 路径已被更新。
     const socket = await projectSocket(paths, start, upgradePid);
+    return this.handshake(socket, onState, onClose, 10000);
+  }
+
+  /** 仅读取已运行服务的首份快照。历史列表对无响应的工程使用较短超时。 */
+  static async readState(paths: Paths) {
+    const socket = await projectSocket(paths);
+    try {
+      let state: State | undefined;
+      await this.handshake(socket, value => { state = value; }, () => {}, 1000);
+      return state;
+    } finally { socket.destroy(); }
+  }
+
+  private static handshake(socket: Socket, onState: (s: State) => void, onClose: () => void, timeoutMs: number) {
     // 管道能连接不代表服务还能处理消息。首份快照在 CLI 初始化之前就会发出，
     // 超时仅释放本连接，不能因为失去响应就终止后台或重发任务。
     return new Promise<Client>((resolve, reject) => {
@@ -60,7 +74,7 @@ export class Client {
       const timer = setTimeout(() => {
         reject(new Error('常驻服务未返回状态，请检查执行主机并重新连接。'));
         socket.destroy();
-      }, 10000);
+      }, timeoutMs);
       const client = new Client(socket, socket, () => socket.destroy(), state => {
         if (!received) {
           received = true;

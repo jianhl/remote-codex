@@ -554,6 +554,8 @@ function liveLabel(row) {
   return row.pending === 'approval' ? '待审批' : row.pending === 'question' ? '待回答' : '执行中';
 }
 function recentRow(row, running, action) {
+  // 当前会话所在的后台持续发送快照。其他工作区使用历史页随附的运行状态。
+  if (!running && row.project !== currentProject()) running = row.activity;
   const b = button('', action, 'recent');
   const stamp = element('small', running ? liveLabel(running) : relativeTime(row.updated));
   if (!running) stamp.dataset.submitted = row.updated || 0;

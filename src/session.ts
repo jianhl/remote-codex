@@ -9,7 +9,9 @@ import { Additions, files } from './additions';
 import { accessFrom, applySettings, modelOptions, selection, startOptions, turnOptions, updateSettings } from './settings';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { message, version, type Action, type Answer, type Entry, type Id, type Project, type Query,
-  type Presence, type Settings, type State, type Task } from './protocol';
+  type Presence, type RunningChat, type Settings, type State, type Summary, type Task } from './protocol';
+import { Client } from './client';
+import { projectPaths } from './paths';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
 import { History, isRemoteThread, submittedAt, threadSummary } from './history';
 import { historyFile, historyStamp, resolveLastTurn, writerNotice, writerPid } from './historySync';
@@ -19,7 +21,7 @@ import { normalizedTier, readModels, validateSelection } from './models';
 import { readProjectImage } from './images';
 import { pictureReferences, readEntryImage } from './itemImages';
 import { workspaceText } from './comparison';
-import { resolveWorkspace, workspaceOwners, type WorkspaceScope } from './workspace';
+import { resolveWorkspace, sameProject, workspaceOwners, type WorkspaceScope } from './workspace';
 
 interface ThreadResult extends WireAccess {
   collaborationMode?: { mode: string } | null;
@@ -218,6 +220,7 @@ export class Session {
       supportsEntryImages: true,
       supportsHistoryPages: true,
       supportsAllChats: true,
+      supportsCrossProjectActivity: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
       supportsWriterRecovery: true,
@@ -480,15 +483,31 @@ export class Session {
       // 直接按提交时间跨目录分页，不能把目录统计页拼起来，否则新会话会被埋在后页。
       const page = await this.history.list(query.cursor);
       const owners = workspaceOwners(this.workspaceIndexes);
-      const rows = page.data.flatMap(thread => {
+      const peers = new Map<string, { cwd: string; workspace?: WorkspaceScope }>();
+      const rows: Summary[] = page.data.flatMap(thread => {
         const workspace = owners.get(thread.id);
         const cwd = workspace?.roots[0] ?? thread.cwd;
         if (!cwd || !isAbsolute(cwd)) return [];
         const project = workspace?.id ?? cwd;
-        this.projects.set(project, { cwd, workspace });
+        const location = { cwd, workspace };
+        this.projects.set(project, location);
+        if (project !== this.project) peers.set(project, location);
         this.discovered.set(thread.id, project);
         return [{ ...threadSummary(thread), project, projectName: workspace?.name || basename(cwd) || cwd }];
       });
+      // App Server 的 thread/list 只知道本进程已加载的会话。每个所属工程只读一次已有服务。
+      const running = new Map<string, Map<string, RunningChat>>();
+      await Promise.all([...peers].map(async ([project, location]) => {
+        try {
+          const peer = await Client.readState(projectPaths(location.cwd, undefined, false, location.workspace));
+          if (peer?.ready && peer.isolated && sameProject(peer, location))
+            running.set(project, new Map(peer.running?.map(row => [row.id, row])));
+        } catch { /* 已关闭或无法响应的工程仍然可以浏览历史。 */ }
+      }));
+      for (const row of rows) {
+        const live = row.project && running.get(row.project)?.get(row.id);
+        if (live) row.activity = { pending: live.pending };
+      }
       return { type: 'page', cwd: folder, project: this.project, all: true, rows, next: page.nextCursor };
     }
     if (query.type === 'locate') {
