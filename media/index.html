@@ -11,7 +11,7 @@
 <body>
   <header id="top">
     <button id="back" title="返回聊天列表" aria-label="返回" hidden></button>
-    <strong id="title">聊天</strong>
+    <button id="renameCurrent" aria-haspopup="dialog" disabled><strong id="title">聊天</strong></button>
     <div class="grow"></div>
     <button id="activeChats" title="查看执行中的会话" hidden></button>
     <button id="toggle" title="任务与服务信息" aria-label="任务与服务信息"></button>
@@ -144,6 +144,15 @@
     <input id="fileSearch" type="search" placeholder="输入内容搜索文件" aria-label="搜索工程文件" maxlength="256" autocomplete="off">
     <div id="fileResults" aria-live="polite"></div>
   </section>
+  <dialog id="renameDialog" class="add-dialog" aria-labelledby="renameTitle">
+    <strong id="renameTitle">重命名聊天</strong>
+    <input id="chatName" type="text" aria-label="聊天标题" placeholder="添加标题…" autocomplete="off" autofocus>
+    <div id="renameError" role="alert" hidden></div>
+    <div class="dialog-actions">
+      <div class="grow"></div><button id="cancelRename">取消</button>
+      <button id="saveRename" class="primary">保存</button>
+    </div>
+  </dialog>
   <dialog id="goalDialog" class="add-dialog" aria-labelledby="goalTitle">
     <strong id="goalTitle">目标</strong>
     <p>Codex 会持续追求这个目标。保存后可能立即开始执行，输入框中的草稿会保留。</p>

@@ -249,6 +249,7 @@ class Workbench {
       windowKey: JSON.stringify([this.homeTarget?.kind, this.homeTarget?.host, this.homeTarget?.distribution,
         this.homeTarget?.workspace?.id ?? this.homeTarget?.local, this.homeTarget?.folder]),
       homeRunning: this.visit ? this.homeState?.running : undefined,
+      homeRename: this.visit ? this.homeState?.lastRename : undefined,
       projectName: this.target?.workspace?.name ?? (this.visit ? basename(this.visit.state.cwd) : vscode.workspace.workspaceFile ? vscode.workspace.name : undefined),
       targetHost: this.target?.host || state?.executionHost || this.target?.distribution || hostname(),
       canStartInTerminal: this.canStartInTerminal,
@@ -405,9 +406,11 @@ class Workbench {
       if (connection !== this.connection) return;
       if (state.ready) recover = false;
       if (this.visit) {
-        const previous = this.homeState?.running;
+        const previous = this.homeState;
         this.homeState = state;
-        if (JSON.stringify(previous) !== JSON.stringify(state.running)) this.update();
+        if (JSON.stringify(previous?.running) !== JSON.stringify(state.running) ||
+            previous?.lastRename?.id !== state.lastRename?.id || previous?.lastRename?.title !== state.lastRename?.title)
+          this.update();
         return;
       }
       this.advanceHistory(this.homeState, state);
@@ -778,6 +781,22 @@ class Workbench {
       return this.update();
     }
     if (data === 'reconnect') return this.bindProject(true);
+    if (validAction(data) && data.type === 'rename') {
+      const requestId = 'requestId' in data ? data.requestId : undefined;
+      if (!Number.isSafeInteger(requestId)) return;
+      // 历史菜单由原工作区列出。跨工程查看时，当前会话和工程浏览器仍使用所在工程的连接。
+      const home = 'fromHistory' in data && data.fromHistory === true && data.threadId !== this.state?.threadId;
+      const client = home ? this.homeClient : this.client;
+      const state = home ? this.homeState : this.state;
+      let error: string | undefined;
+      try {
+        if (!client || !state?.ready || this.navigating) throw new Error('请在连接就绪后重试。');
+        if (!state.supportsThreadRename) throw new Error('请等常驻服务升级后再重命名聊天。');
+        await client.send({ type: 'rename', threadId: data.threadId, name: data.name });
+      } catch (e) { error = message(e); }
+      void webview.postMessage({ type: 'renameResult', requestId, threadId: data.threadId, error });
+      return;
+    }
     if (!this.client || !this.state?.ready) throw new Error('常驻服务尚未就绪');
     if (typeof data === 'object' && data && 'type' in data && data.type === 'openHistory' &&
         'threadId' in data && typeof data.threadId === 'string' && data.threadId && data.threadId.length <= 256) {
@@ -860,7 +879,7 @@ class Workbench {
       return;
     }
     // 停止常驻进程只能走 VS Code 原生命令和确认框，不接受网页指令。
-    if (!validAction(data) || data.type === 'stop') throw new Error('无效的工作台操作');
+    if (!validAction(data) || data.type === 'stop' || data.type === 'refreshTitle') throw new Error('无效的工作台操作');
     if (this.navigating) throw new Error('正在打开会话，请稍候。');
     if (data.type === 'switch' && data.threadId === null && this.visit) {
       await this.openChat(null);

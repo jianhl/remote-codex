@@ -48,6 +48,7 @@ export interface WireAccess {
   sandbox?: { type: string };
 }
 export interface Params {
+  threadName?: string;
   threadSettings?: WireAccess & { model: string; effort: string | null; serviceTier: string | null;
     collaborationMode?: { mode: string }; disabledPluginIds?: string[] };
   goal?: Goal;

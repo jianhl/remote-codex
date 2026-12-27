@@ -9,7 +9,7 @@ import { setupPermissions, accessNames } from './permissions.js';
 import { setupModelPicker, level } from './modelPicker.js';
 import hljs from 'highlight.js/lib/common';
 import { editsIn, displayLines, destination, changeSummary } from '../src/changes.ts';
-import { setupChatHistory } from './chatHistory.js';
+import { setupChatHistory, setupRename } from './chatHistory.js';
 import { setupUsage } from './usage.js';
 
 // 只允许离线渲染。图片先生成占位符，实际字节通过宿主按需取回。
@@ -73,7 +73,9 @@ function followThread(next) {
 let recent = [];
 let visiting = false;
 let homeRunning = [];
+let homeRename;
 const chatHistory = setupChatHistory({ send, conversations, makeRow: recentRow, open: openHistory, visiting: () => visiting });
+const rename = setupRename(send, renameChat);
 const words = { inProgress: '执行中', completed: '已完成', failed: '失败', interrupted: '已中断',
   declined: '已拒绝', pending: '待处理', success: '成功', unconfirmed: '状态待确认' };
 
@@ -128,6 +130,8 @@ function tool(name, title, action) {
 }
 for (const name of ['back', 'toggle', 'history', 'settings', 'new', 'computer', 'add', 'ide', 'send', 'interrupt'])
   $(name).append(icon(name));
+$('renameCurrent').append(icon('pencil'));
+$('renameCurrent').onclick = () => rename.open({ id: state.threadId, title: $('title').textContent });
 
 function copy(text) {
   const b = tool('copy', '复制', () => {
@@ -161,6 +165,7 @@ function controls(changedProject = false) {
   $('interrupt').hidden = !stop;
   $('interrupt').disabled = disabled;
   $('history').disabled = blocked;
+  $('renameCurrent').disabled = blocked || !state?.threadId || !state.supportsThreadRename;
   if ($('library').open) libraryControls();
   input.placeholder = writerConflict ? '历史会话只读' : following ? '另一端正在执行，可先编辑草稿…'
     : additions.planning() ? '描述你的任务以生成计划…' : canSteer ? '补充要求，按 Enter 追加到当前任务…'
@@ -553,7 +558,26 @@ function relativeTime(time) {
 function liveLabel(row) {
   return row.pending === 'approval' ? '待审批' : row.pending === 'question' ? '待回答' : '执行中';
 }
-function recentRow(row, running, action) {
+function chatRow(row, choice, fromHistory = false) {
+  const item = element('div', undefined, 'chat-row');
+  item.dataset.id = row.id;
+  item.append(choice);
+  if (state?.ready && state.supportsThreadRename) {
+    const edit = tool('pencil', '重命名聊天', () => rename.open(row, fromHistory));
+    edit.className = 'rename-chat';
+    edit.setAttribute('aria-label', '重命名聊天 · ' + row.title);
+    edit.setAttribute('aria-haspopup', 'dialog');
+    item.append(edit);
+    item.onkeydown = event => {
+      if (event.key !== 'F2' || event.isComposing) return;
+      event.preventDefault();
+      edit.click();
+    };
+  }
+  return item;
+}
+
+function recentRow(row, running, action, fromHistory = false) {
   // 当前会话所在的后台持续发送快照。其他工作区使用历史页随附的运行状态。
   if (!running && row.project !== currentProject()) running = row.activity;
   const b = button('', action, 'recent');
@@ -567,7 +591,7 @@ function recentRow(row, running, action) {
   b.title = [row.title, row.projectName && (row.project?.startsWith('workspace:') ? row.projectName : row.project),
     stamp.title].filter(Boolean).join('\n');
   b.append(element('span', row.title), stamp);
-  return b;
+  return chatRow(row, b, fromHistory);
 }
 
 function conversations(rows, all) {
@@ -612,7 +636,8 @@ function renderRunning() {
   if (runningKey === key) return;
   runningKey = key;
   $('activeChats').hidden = !running.length;
-  $('activeChats').textContent = running.length + ' 个执行中';
+  $('activeChats').replaceChildren(String(running.length), element('span', ' 个执行中'));
+  $('activeChats').setAttribute('aria-label', running.length + ' 个执行中');
   const pending = running.find(t => t.id !== state?.threadId && t.pending);
   const other = $('otherRequest');
   other.hidden = !pending;
@@ -632,6 +657,32 @@ setInterval(() => {
 }, 60000);
 function requestRecent() {
   if (state?.ready) send({ type: 'browse', cursor: null, recent: true });
+}
+
+function renderTitle(tasks = history.tasks(state?.tasks ?? [])) {
+  const title = state?.threadTitle || recent.find(t => t.id === state?.threadId)?.title ||
+    (tasks.length ? taskTitle(tasks[0]) : '聊天');
+  $('title').textContent = title;
+  $('renameCurrent').title = state?.threadId && state.supportsThreadRename ? title + '\n重命名聊天' : title;
+  $('renameCurrent').setAttribute('aria-label', state?.threadId && state.supportsThreadRename ? '重命名聊天 · ' + title : title);
+}
+
+function renameChat(id, title) {
+  if (state?.threadId === id && state.threadTitle !== title) {
+    state.threadTitle = title;
+    renderTitle();
+  }
+  const item = recent.find(t => t.id === id);
+  if (item && item.title !== title) {
+    item.title = title;
+    recentRows();
+  }
+  chatHistory.rename(id, title);
+  const session = rows.find(t => t.id === id);
+  if (session && session.title !== title) {
+    session.title = title;
+    if (library.open) listRows();
+  }
 }
 function nearLatest() {
   const el = $('scroll');
@@ -681,8 +732,7 @@ function renderTasks(follow = nearLatest()) {
     else collapsed.add(box.dataset.key);
   }
   lastThread = state?.threadId;
-  $('title').textContent = !tasks.length ? '聊天' :
-    recent.find(t => t.id === state.threadId)?.title || taskTitle(tasks[0]);
+  renderTitle(tasks);
   $('back').hidden = !tasks.length;
   timeline.replaceChildren();
   timeline.hidden = false;
@@ -851,6 +901,7 @@ function renderApprovals() {
 }
 
 window.addEventListener('message', ({ data }) => {
+  if (data.type === 'renameResult') return rename.receive(data);
   if (data.type === 'turnHistory' || data.type === 'entryHistory') return history.receive(data);
   if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
   if (data.type === 'approvalCancelled') {
@@ -870,6 +921,7 @@ window.addEventListener('message', ({ data }) => {
   if (data.type === 'snapshot') {
     const wasReady = state?.ready;
     const priorTurn = state?.turnId;
+    const previousRename = state?.lastRename;
     state = data.state;
     visiting = !!data.visiting;
     homeRunning = data.homeRunning ?? [];
@@ -883,6 +935,7 @@ window.addEventListener('message', ({ data }) => {
     const projectKey = data.projectKey ?? folder;
     const windowKey = data.windowKey ?? projectKey;
     changedProject = projectKey !== lastProject;
+    if (changedProject || !state?.ready) rename.close();
     history.update(state, projectKey);
     $('reconnect').hidden = !!data.terminalStarting || !!state?.ready && !data.needsUpgrade;
     $('startInTerminal').hidden = !!data.terminalStarting || !data.canStartInTerminal || !!state?.ready;
@@ -904,6 +957,13 @@ window.addEventListener('message', ({ data }) => {
       runningKey = '';
     }
     if (state?.ready) followThread(state.threadId ?? null);
+    // 服务可合并连续的流式快照，仅在标题实际变化时刷新列表。
+    if (!changedProject && state?.ready) {
+      for (const [before, after] of [[homeRename, data.homeRename], [previousRename, state.lastRename]]) {
+        if (after && (before?.id !== after.id || before?.title !== after.title)) renameChat(after.id, after.title);
+      }
+    }
+    homeRename = data.homeRename;
     if (state?.ready && (!wasReady || changedProject)) {
       requestRecent();
     }
@@ -1144,7 +1204,7 @@ function listRows() {
       selected = row.id;
       pages = [null];
       older = null;
-      for (const other of list.children) other.classList.toggle('selected', other === choice);
+      for (const other of list.querySelectorAll('.session')) other.classList.toggle('selected', other === choice);
       readPage();
     }, 'session');
     choice.classList.toggle('selected', row.id === selected);
@@ -1154,7 +1214,7 @@ function listRows() {
     choice.title = row.title + '\n' + row.id;
     choice.append(element('span', row.title),
       element('small', [source, status, submissionTime(row.updated)].join(' · ')));
-    list.append(choice);
+    list.append(chatRow(row, choice));
   }
   if (!list.childElementCount) list.append(element('p', matches ? '当前列表中没有匹配的会话。' : '此工程暂无会话。'));
 }

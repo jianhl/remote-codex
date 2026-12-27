@@ -1,6 +1,77 @@
+import { threadTitleLimit, validThreadName } from '../src/protocol.ts';
+
+const byId = id => document.getElementById(id);
+
+// 对话框独立于消息输入框和列表。流式刷新或切换焦点不能覆盖正在修改的标题。
+export function setupRename(send, renamed) {
+  const dialog = byId('renameDialog');
+  const input = byId('chatName');
+  const error = byId('renameError');
+  const cancel = byId('cancelRename');
+  const save = byId('saveRename');
+  input.maxLength = threadTitleLimit;
+  let target;
+  let sequence = 0;
+  let pending;
+
+  function update(problem = '') {
+    input.readOnly = cancel.disabled = !!pending;
+    save.disabled = !!pending || !validThreadName(input.value) || input.value.trim() === target.title;
+    save.textContent = pending ? '保存中…' : '保存';
+    error.textContent = problem;
+    error.hidden = !problem;
+  }
+
+  function open({ id, title }, fromHistory = false) {
+    if (!id || dialog.open) return;
+    input.value = title.replace(/[\r\n\t]+/g, ' ');
+    target = { id, title: input.value.trim(), fromHistory };
+    update();
+    dialog.showModal();
+    input.select();
+  }
+
+  function close() {
+    pending = target = undefined;
+    dialog.close();
+  }
+
+  input.oninput = () => update();
+  dialog.onkeydown = event => {
+    event.stopPropagation();
+    if (event.key === 'Enter' && event.target === input && !event.isComposing) {
+      event.preventDefault();
+      save.click();
+    }
+  };
+  dialog.oncancel = event => {
+    if (pending) event.preventDefault();
+  };
+  cancel.onclick = close;
+  save.onclick = () => {
+    pending = ++sequence;
+    update();
+    send({ type: 'rename', requestId: pending, threadId: target.id, name: input.value.trim(), fromHistory: target.fromHistory });
+  };
+
+  function receive(data) {
+    if (!pending || data.requestId !== pending || data.threadId !== target.id) return;
+    pending = undefined;
+    if (data.error) {
+      update(data.error);
+      input.focus();
+      return;
+    }
+    const { id, fromHistory } = target;
+    close();
+    renamed(id, input.value.trim());
+    if (fromHistory && !byId('quick').contains(document.activeElement)) byId('quickSearch').focus();
+  }
+  return { open, close, receive };
+}
+
 // 历史菜单只管理本视图的标题页。工程浏览器的只读预览和首页最近聊天各有独立请求。
 export function setupChatHistory({ send, conversations, makeRow, open, visiting }) {
-  const byId = id => document.getElementById(id);
   const menu = byId('quick');
   const trigger = byId('history');
   const tabs = [byId('quickCurrent'), byId('quickAll')];
@@ -54,7 +125,8 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
   function render() {
     if (menu.hidden) return;
     const needle = search.value.trim().toLowerCase();
-    const focus = list.contains(document.activeElement) && document.activeElement.dataset.id;
+    const focused = list.contains(document.activeElement) && document.activeElement;
+    const focus = focused && focused.closest('.chat-row')?.dataset.id;
     const top = scroll.scrollTop;
     const fragment = document.createDocumentFragment();
     let restore;
@@ -62,13 +134,12 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
     const sorted = items.sort((a, b) => (b.updated || 0) - (a.updated || 0) || b.id.localeCompare(a.id));
     for (const row of sorted) {
       if (needle && ![row.title, row.id, row.projectName, row.project].some(s => s?.toLowerCase().includes(needle))) continue;
-      const button = makeRow(row, live.get(row.id), () => {
+      const item = makeRow(row, live.get(row.id), () => {
         close();
         open(row);
-      });
-      button.dataset.id = row.id;
-      if (focus === row.id) restore = button;
-      fragment.append(button);
+      }, true);
+      if (focus === row.id) restore = item.querySelector(focused.matches('.rename-chat') ? '.rename-chat' : '.recent');
+      fragment.append(item);
     }
     list.replaceChildren(fragment);
     feedback();
@@ -146,19 +217,20 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
   new ResizeObserver(nextPage).observe(scroll);
   menu.onkeydown = event => {
     if (event.isComposing || event.target.closest('#quickTabs')) return;
-    const row = event.target.closest('.recent');
+    const row = event.target.closest('.chat-row');
     if (event.key === 'Enter' && event.target === search) {
       event.preventDefault();
-      list.firstElementChild?.click();
+      list.querySelector('.recent')?.click();
     } else if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
       event.preventDefault();
       const next = event.key === 'ArrowDown' ? row ? row.nextElementSibling : list.firstElementChild
-        : row ? row.previousElementSibling ?? search : list.lastElementChild;
-      next?.focus();
+        : row ? row.previousElementSibling : list.lastElementChild;
+      if (next) next.querySelector('.recent').focus();
+      else if (row && event.key === 'ArrowUp') search.focus();
     }
   };
   document.addEventListener('click', e => {
-    if (!e.target.closest('#history,#quick,#activeChats')) close();
+    if (!e.target.closest('#history,#quick,#activeChats,#renameDialog')) close();
   });
   document.addEventListener('keydown', e => {
     if (!menu.hidden && e.key === 'Escape' && !e.isComposing) {
@@ -167,5 +239,12 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
       origin.focus();
     }
   });
-  return { close, render, receive };
+  function rename(id, title) {
+    const row = rows.get(id);
+    if (row && row.title !== title) {
+      row.title = title;
+      render();
+    }
+  }
+  return { close, render, receive, rename };
 }

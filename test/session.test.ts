@@ -46,6 +46,84 @@ function setup(t: TestContext) {
 const ref = { threadId: 't1', turnId: 'v1', itemId: 'item' };
 const cmd = { ...ref, cwd: '/project', command: 'echo OK' };
 
+test('重命名验证目标和单行标题，成功后更新运行列表，不重启当前轮或改写工程索引', async t => {
+  const { session, rpc, start, calls, index } = setup(t);
+  await start();
+  const before = readFileSync(index, 'utf8');
+  const action = { type: 'rename', threadId: 't1', name: '  打包与发布 🚀  ' } as const;
+  ok(validAction(action));
+  for (const name of ['', '  ', 'a\nb', 'a\x00b', 'x'.repeat(161), 1, null]) ok(!validAction({ ...action, name }));
+  for (const threadId of [null, '', 'x'.repeat(257)]) ok(!validAction({ ...action, threadId }));
+  const request = rpc.request.bind(rpc);
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method !== 'thread/name/set') return request<T>(method, params);
+    calls.push([method, params]);
+    if ('name' in params && params.name === '失败') throw new Error('写入失败');
+    return {} as T;
+  };
+  calls.length = 0;
+  await rejects(session.act({ ...action, threadId: 'unknown' }), /不属于/);
+  await session.act(action);
+  deepEqual(calls, [
+    ['thread/read', { threadId: 't1', includeTurns: false }],
+    ['thread/name/set', { threadId: 't1', name: '打包与发布 🚀' }],
+  ]);
+  await rejects(session.act({ ...action, name: '失败' }), /写入失败/);
+  session.event('thread/name/updated', { threadId: 'other', threadName: '不应影响当前窗口' });
+  const snapshot = session.snapshot({});
+  equal(snapshot.threadTitle, '打包与发布 🚀');
+  equal(snapshot.running?.[0].title, snapshot.threadTitle);
+  equal(snapshot.turnId, 'v1');
+  session.event('thread/name/updated', { threadId: 't1', threadName: '服务端标题' });
+  equal(session.state.threadTitle, '服务端标题');
+  deepEqual(session.snapshot({}).lastRename, { id: 't1', title: '服务端标题' });
+  equal(readFileSync(index, 'utf8'), before);
+});
+
+test('未加载的历史允许直接改名，核验来源和归属，恢复及接续沿用已保存的标题', async t => {
+  const { session, rpc, start, dir, index } = setup(t);
+  await start();
+  const original = readFileSync(index, 'utf8');
+  const thread = { id: 'old', name: '', preview: '原始消息', cwd: dir, source: 'cli',
+    recencyAt: 123, updatedAt: 999, status: { type: 'notLoaded' } };
+  const calls: string[] = [];
+  rpc.request = async <T>(method: string, params: object) => {
+    calls.push(method);
+    if (method === 'thread/list') return { data: [thread], nextCursor: null } as T;
+    if (method === 'thread/read' || method === 'thread/resume') return { thread, model: 'test' } as T;
+    if (method === 'thread/name/set') { thread.name = (params as { name: string }).name; return {} as T; }
+    if (method === 'thread/turns/list') return { data: [] } as T;
+    if (method === 'thread/goal/get') return { goal: null } as T;
+    if (method === 'turn/start') return { turn: { id: 'later', status: 'inProgress' } } as T;
+    throw new Error(method);
+  };
+  const browse = { type: 'browse', cursor: null } as const;
+  const rename = { type: 'rename', threadId: 'old', name: '归档计划' } as const;
+  await session.query(browse);
+  thread.source = 'vscode';
+  await rejects(session.act(rename), /不一致/);
+  thread.source = 'cli';
+  thread.cwd = dir + '-moved';
+  await rejects(session.act(rename), /不一致/);
+  thread.cwd = dir;
+  await session.act(rename);
+  deepEqual(calls, ['thread/list', 'thread/read', 'thread/read', 'thread/read', 'thread/name/set']);
+  equal(readFileSync(index, 'utf8'), original);
+  equal(session.state.threadId, 't1');
+  const page = await session.query(browse);
+  ok(page.type === 'page' && page.rows[0].title === rename.name && page.rows[0].updated === 123000);
+  await session.act({ type: 'switch', threadId: 'old' });
+  equal(session.state.threadTitle, rename.name);
+  await session.act({ ...rename, name: '新标题' });
+  equal(session.state.historySnapshot, true);
+  equal(calls.includes('thread/resume'), false);
+  const restored = new Session(rpc, dir, index);
+  await restored.restore();
+  equal(restored.state.threadTitle, '新标题');
+  await restored.act({ type: 'send', threadId: 'old', text: '继续' });
+  equal(restored.state.threadTitle, '新标题');
+});
+
 test('工作区绑定只保存标识，不保存明文输入；沙箱和审核策略明确', async t => {
   const { start, index, calls, dir } = setup(t);
   equal(existsSync(index), false);

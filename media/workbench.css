@@ -107,6 +107,9 @@ body { background: var(--vscode-sideBar-background); color: var(--vscode-foregro
 #top { border: 0; min-height: 30px; height: 30px; padding: 0 var(--gutter); gap: 3px; }
 #title { font-weight: 500; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 #top button, .controls button, .message-actions button { padding: 4px; color: var(--muted); border: none; border-radius: 50%; flex-shrink: 0; }
+#top #renameCurrent { flex-shrink: 1; min-width: 0; border-radius: 6px; padding: 2px 4px; color: inherit; opacity: 1; }
+#renameCurrent svg, .rename-chat svg { width: 14px; height: 14px; color: var(--muted); }
+#renameCurrent:disabled svg { display: none; }
 #top button:hover, .controls button:hover, .message-actions button:hover { color: inherit; }
 #toggle path { stroke-width: 3; }
 #scroll { padding-inline: var(--gutter); }
@@ -216,6 +219,12 @@ button.address-forward:hover:enabled { border-color: var(--accent); }
 .deletion { background: var(--vscode-diffEditor-removedTextBackground); }
 #empty { padding: 0; flex: 1; position: relative; margin: 0; text-align: left; }
 #empty > svg { position: absolute; left: 50%; top: 56%; transform: translate(-50%,-50%); color: var(--muted); opacity: .24; }
+.chat-row { display: flex; min-width: 0; align-items: center; }
+.chat-row > :first-child { flex: 1; }
+.rename-chat { flex: none; padding: 5px; }
+@media (hover: hover) {
+  .chat-row:not(:hover, :focus-within) .rename-chat { opacity: 0; }
+}
 .recent { display: flex; justify-content: space-between; gap: 14px; width: 100%; padding: 4px 6px; font-size: 14px; }
 .recent span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recent small { flex: none; }
@@ -254,7 +263,7 @@ body.vscode-light { --full-access: #83530b; }
 body:is(.vscode-high-contrast,.vscode-high-contrast-light) { --full-access: var(--vscode-foreground); }
 .controls #add svg { width: 19px; height: 19px; }
 #activeChats, .recent small.inProgress { color: var(--accent); }
-#top #activeChats { border-radius: 999px; color: var(--accent); font-size: 12px; line-height: 1.4;
+#top #activeChats { gap: 4px; border-radius: 999px; color: var(--accent); font-size: 12px; line-height: 1.4;
   padding-inline: 7px; white-space: nowrap; }
 #activeChats::before, .recent small.inProgress::before, .waiting::before {
   content: ''; width: 6px; height: 6px; display: inline-block; border-radius: 50%; background: currentColor; }
@@ -347,6 +356,11 @@ aside { position: absolute; top: 0; right: 8px; max-height: 95%; min-height: 240
   #top #activeChats::before { display: none; }
   .access-heading { font-size: 12px; }
 }
+@media(max-width: 289px) {
+  #top #activeChats span { display: none; }
+  #top #activeChats::before { display: inline-block; }
+  #top #renameCurrent { padding-inline: 2px; gap: 3px; }
+}
 @media(max-width: 350px) {
   .controls #model { padding-inline: 4px; }
   #environment { margin-inline: 6px; padding-inline: 4px; gap: 1px; }
@@ -365,12 +379,12 @@ dialog::backdrop { background: rgb(0 0 0 / .48); }
 #libraryTitle, #load { flex: none; white-space: nowrap; }
 #browser { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(235px, 34%) minmax(0, 1fr); }
 #choices { background: var(--vscode-sideBar-background); border-right: 1px solid var(--line); padding: 10px; }
-#search {
+#search, #chatName {
   background: var(--vscode-input-background); color: var(--vscode-input-foreground);
   border: 1px solid var(--line); border-radius: 5px; padding: 7px 10px; margin-block: 3px 10px;
   font: inherit;
 }
-#search:focus { outline: 1px solid var(--vscode-focusBorder); }
+#search:focus, #chatName:focus { outline: 1px solid var(--vscode-focusBorder); }
 #sessions, #preview { flex: 1; min-height: 0; overflow: auto; overflow-wrap: anywhere; }
 .session { display: flex; width: 100%; flex-direction: column; text-align: left; align-items: start; padding: 10px; }
 .session span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
@@ -692,6 +706,11 @@ dialog.add-dialog > * { flex-shrink: 0; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .dialog-actions button { padding: 4px 8px; border-radius: 10px; }
 .dialog-actions [aria-pressed="true"] { background: var(--vscode-toolbar-hoverBackground); color: var(--accent); }
+#renameDialog { width: min(100% - 24px, 400px); height: fit-content; padding: 16px; gap: 12px; }
+#renameTitle { font-size: 15px; font-weight: 600; }
+#chatName { min-width: 0; margin: 0; border-radius: 8px; color: inherit; background: var(--vscode-input-background, var(--soft)); }
+#renameDialog button { justify-content: center; min-width: 56px; }
+#renameError { color: var(--vscode-errorForeground); overflow-wrap: anywhere; }
 #objective { height: 92px; padding: 8px; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
 #objective:focus { border-color: var(--vscode-focusBorder); }
 #sketchDialog { width: min(100% - 16px, 820px); }

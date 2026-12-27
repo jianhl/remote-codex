@@ -50,7 +50,13 @@ async function main() {
     assert.equal(states[1].access, 'ask');
     assert.equal(states[0].pid, states[1].pid);
     assert.equal(states[0].codexPid, states[1].codexPid);
+    const title = '验证两个窗口的标题';
+    await b.send({ type: 'rename', threadId, name: title });
+    await until(() => states[0].threadTitle === title, '两端同步运行中会话的新标题');
+    assert.equal(states[1].threadId, second);
+    assert.equal(states[1].running?.find(row => row.id === threadId)?.title, title);
     await b.send({ type: 'switch', threadId });
+    assert.equal(states[1].threadTitle, title);
     assert.equal(states[1].turnId, turnId);
     await b.send({ type: 'switch', threadId: second });
     assert.equal(f.count, 2);
@@ -274,22 +280,46 @@ async function main() {
       assert.equal(row?.project, workspace.id);
       return row;
     };
-    assert.deepEqual((await findOther())?.activity, {});
+    const initial = await findOther();
+    assert.deepEqual(initial?.activity, {});
     assert.ok(!states[0].running?.some(row => row.id === otherThread));
+    const beforeRename = f.count;
+    const originalTurn = states[2].turnId;
+    const rename = { type: 'rename', threadId: otherThread, name: '跨工作区的新标题' } as const;
+    await a.send(rename);
+    await until(() => states[2].threadTitle === rename.name, '所属工作区同步标题');
+    const renamed = await findOther();
+    assert.equal(renamed?.title, rename.name);
+    assert.equal(renamed?.updated, initial?.updated);
+    assert.deepEqual(renamed?.activity, {});
+    assert.equal(states[2].turnId, originalTurn);
+    assert.equal(states[0].threadId, goalThread);
+    assert.equal(f.count, beforeRename);
     f.release();
     await until(() => !states[2].turnId, '其他工作区任务完成');
     assert.equal((await findOther())?.activity, undefined);
     await other.send({ type: 'stop' });
     await until(() => !existsSync(otherPaths.socket), '其他工作区服务已退出');
+    await a.send({ ...rename, name: '离线工程标题' });
+    assert.equal((await findOther())?.title, '离线工程标题');
     assert.equal((await findOther())?.activity, undefined);
     assert.ok(!existsSync(otherPaths.socket));
     console.log('全部工作区显示其他后台的执行状态，任务结束后清除，已停止的后台不会被启动');
+    const reconnected = users[3] = await Client.connect(otherPaths, s => { states[3] = s; }, () => {}, start);
+    await until(() => states[3]?.ready, '原工程重新打开');
+    assert.equal(states[3].threadId, otherThread);
+    assert.equal(states[3].threadTitle, '离线工程标题');
+    assert.equal(states[3].historySnapshot, true);
+    assert.equal(f.count, beforeRename);
+    await reconnected.send({ type: 'stop' });
+    await until(() => !existsSync(otherPaths.socket), '重新打开的工作区已退出');
+    console.log('跨窗口、跨工作区直接修改聊天标题，不影响运行或排序，重新启动后从 Codex 恢复');
 
     await a.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '释放服务');
   } finally {
     for (const c of users) c.dispose();
-    for (const [service, state] of [[paths, states[0]], [otherPaths, states[2]]] as const) {
+    for (const [service, state] of [[paths, states[0]], [otherPaths, states[3] ?? states[2]]] as const) {
       if (state && existsSync(service.socket)) {
         try { process.kill(state.pid, 'SIGTERM'); } catch { /* 已退出 */ }
         await delay(500);

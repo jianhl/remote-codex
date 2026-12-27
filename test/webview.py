@@ -247,6 +247,7 @@ def run(page):
     page.keyboard.press("Escape")
     expect(history).to_be_focused()
     print("历史菜单双标签、按时间排序、窄屏宽屏、固定搜索、滚动分页、去重、键盘和直接打开通过。")
+    rename_chats(page, send, measure)
 
     # 模拟窄屏、多根工作区、长工程名及包含不可折行代码的真实 Markdown 消息。
     folder = FOLDER + "-" + "x" * 180
@@ -505,6 +506,108 @@ def run(page):
     supplement_order(page, send)
     assert not errors, errors
     print("Webview 通过，11 档宽度、短窗口、长内容、SSH/WSL、键盘、刷新、断线、工程切换及过期响应。")
+
+
+def rename_chats(page, send, measure):
+    dialog = page.get_by_role('dialog', name='重命名聊天')
+    field = page.locator('#chatName')
+    save = page.locator('#saveRename')
+    draft = page.locator('#prompt')
+    current = page.locator('#renameCurrent')
+    expect(current).to_be_disabled()
+    row = {'id': 'live', 'title': '核对发布记录', 'updated': 1000}
+    other = {'id': 'elsewhere', 'title': '生产环境日志', 'updated': 2000, 'project': '/other', 'activity': {}}
+    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsSteer': True, 'threadId': 'live',
+             'threadTitle': row['title'], 'turnId': 'running', 'running': [row],
+             'tasks': [{'id': 'running', 'status': 'inProgress', 'entries': [
+                 {'id': 'user', 'kind': 'user', 'text': '请保留消息原文'}]}]}
+    snapshot = lambda: send({**SNAPSHOT, 'state': state, 'projectKey': 'rename'})
+    snapshot()
+    draft.fill('不要发送的草稿')
+    expect(page.locator('#title')).to_have_text(row['title'])
+    measure(240, 560, ',#renameCurrent')
+    assert page.locator('#title').bounding_box()['width'] >= 32
+    expect(page.locator('#activeChats')).to_have_accessible_name('1 个执行中')
+    current.click()
+    expect(field).to_have_value(row['title'])
+    assert field.evaluate('el=>el.selectionStart===0 && el.selectionEnd===el.value.length')
+    expect(save).to_be_disabled()
+    field.fill('   ')
+    expect(save).to_be_disabled()
+    field.fill('  发布计划 🚀  ')
+    snapshot()
+    expect(field).to_have_value('  发布计划 🚀  ')
+    measure(240, 560, ',#renameDialog')
+    measure(375, 660, ',#renameDialog')
+    assert dialog.bounding_box()['height'] < 200
+    if os.getenv('RC_UI_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], 'rename.png'))
+    field.dispatch_event('keydown', {'key': 'Enter', 'isComposing': True})
+    assert page.evaluate("packets.every(p=>p.type!=='rename')")
+    field.press('Enter')
+    request = page.evaluate('packets.at(-1)')
+    assert request['type'] == 'rename' and request['threadId'] == 'live' and request['name'] == '发布计划 🚀'
+    expect(save).to_be_disabled()
+    reply = lambda data, problem=None: send({'type': 'renameResult', 'requestId': data['requestId'],
+                                               'threadId': data['threadId'], 'error': problem})
+    reply(request, '写入失败')
+    expect(dialog).to_contain_text('写入失败')
+    expect(page.locator('#title')).to_have_text(row['title'])
+    expect(field).to_have_value('  发布计划 🚀  ')
+    save.click()
+    retry = page.evaluate('packets.at(-1)')
+    reply(request)
+    expect(dialog).to_be_visible()
+    reply(retry)
+    expect(dialog).to_be_hidden()
+    expect(page.locator('#title')).to_have_text(request['name'])
+    expect(page.locator('#timeline')).to_contain_text('请保留消息原文')
+    expect(draft).to_have_value('不要发送的草稿')
+    row['title'] = state['threadTitle'] = request['name']
+    snapshot()
+
+    page.locator('#history').click()
+    page.locator('#quickAll').click()
+    req = page.evaluate("packets.filter(p=>p.type==='browse' && p.requestId).at(-1)")
+    send({'type': 'chatHistory', 'all': True, 'requestId': req['requestId'], 'rows': [row, other], 'next': None})
+    first = page.locator('#quickList .recent').first
+    first.press('F2')
+    expect(field).to_have_value(other['title'])
+    field.press('Escape')
+    expect(dialog).to_be_hidden()
+    expect(page.locator('#quick')).to_be_visible()
+    first.hover()
+    if os.getenv('RC_UI_SHOTS'):
+        page.screenshot(path=os.path.join(os.environ['RC_UI_SHOTS'], 'rename-list.png'))
+    page.locator('#quickList .rename-chat').first.click()
+    field.fill('另一工程的新名称')
+    save.click()
+    foreign = page.evaluate('packets.at(-1)')
+    assert foreign['type'] == 'rename' and foreign['fromHistory'] and foreign['threadId'] == other['id']
+    reply(foreign)
+    expect(first).to_contain_text('另一工程的新名称')
+    expect(first.locator('small')).to_have_text('执行中')
+    expect(page.locator('#title')).to_have_text(request['name'])
+    page.locator('#quickSearch').fill('新名称')
+    expect(page.locator('#quickList .recent')).to_have_count(1)
+    state['lastRename'] = {'id': 'elsewhere', 'title': '其他窗口改名'}
+    snapshot()
+    expect(page.locator('#quickList .recent')).to_have_count(0)
+    page.locator('#quickSearch').fill('其他窗口')
+    expect(first).to_contain_text('其他窗口改名')
+    page.keyboard.press('Escape')
+    expect(draft).to_have_value('不要发送的草稿')
+
+    page.locator('#project').click()
+    send({'type': 'page', 'cwd': FOLDER, 'rows': [row], 'next': None})
+    page.locator('#sessions .rename-chat').click()
+    field.fill('取消改名')
+    page.locator('#cancelRename').click()
+    expect(page.locator('#library')).to_be_visible()
+    expect(page.locator('#sessions .session')).to_contain_text(request['name'])
+    page.locator('#close').click()
+    send(SNAPSHOT)
+    print('当前聊天及历史列表重命名、草稿保留、取消和重试、中文输入、跨窗口更新和搜索通过。')
 
 
 def picker_and_pictures(page, send, measure, widths):

@@ -53,6 +53,8 @@ export type Action =
   | { type: 'reply'; token: string; answers: string[] | null; ide?: IdeContext }
   | { type: 'questionInput'; token: string }
   | { type: 'refreshHistory'; threadId: string }
+  | { type: 'rename'; threadId: string; name: string }
+  | { type: 'refreshTitle'; threadId: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
   | { type: 'decide'; token: string; decision: Decision }
@@ -266,6 +268,10 @@ export interface State {
   supportsSteer?: boolean;
   supportsSteerAnchor?: boolean;
   supportsCrossProjectActivity?: boolean;
+  supportsThreadRename?: boolean;
+  threadTitle?: string;
+  // 让查看其他会话的窗口更新已经打开的列表，无需重新读取所有分页。
+  lastRename?: { id: string; title: string };
   supportsImages?: boolean;
   supportsChangeText?: boolean;
   supportsQuestionCards?: boolean;
@@ -314,7 +320,7 @@ export function needsServiceUpgrade(s: State, mapped = false) {
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
     || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
-    || !s.supportsCrossProjectActivity
+    || !s.supportsCrossProjectActivity || !s.supportsThreadRename
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
@@ -359,6 +365,12 @@ function validSubmission({ text, attachments }: Submission) {
   });
 }
 
+export const threadTitleLimit = 160;
+export function validThreadName(name: unknown): name is string {
+  return typeof name === 'string' && !!name.trim() && name.length <= threadTitleLimit
+    && !/[\x00-\x1f\x7f\u2028\u2029]/.test(name);
+}
+
 /** 两道检查分别放在 Webview 边界和套接字边界，不能依赖前端禁用按钮来保护后台。 */
 export function validAction(value: unknown): value is Action {
   if (!value || typeof value !== 'object') return false;
@@ -393,7 +405,9 @@ export function validAction(value: unknown): value is Action {
     case 'answer': return typeof a.token === 'string' && (a.answers === null ||
       Array.isArray(a.answers) && a.answers.length <= 32 && a.answers.every(x => typeof x === 'string'
         && x.length <= 8000) && a.answers.join('').length <= 32000);
-    case 'refreshHistory': return typeof a.threadId === 'string' && !!a.threadId && a.threadId.length <= 256;
+    case 'rename': return validId(a.threadId) && validThreadName(a.name);
+    case 'refreshTitle':
+    case 'refreshHistory': return validId(a.threadId);
     case 'switch': return a.threadId === null || typeof a.threadId === 'string';
     case 'interrupt': return typeof a.turnId === 'string' && !!a.turnId &&
       (a.threadId === undefined || typeof a.threadId === 'string');

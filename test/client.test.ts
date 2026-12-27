@@ -48,7 +48,9 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeSteerAnchor) && idleForUpgrade(beforeSteerAnchor));
   const beforeCrossProjectActivity = { ...beforeSteerAnchor, supportsSteerAnchor: true };
   assert.ok(needsServiceUpgrade(beforeCrossProjectActivity));
-  const current = { ...beforeCrossProjectActivity, supportsCrossProjectActivity: true };
+  const beforeThreadRename = { ...beforeCrossProjectActivity, supportsCrossProjectActivity: true };
+  assert.ok(needsServiceUpgrade(beforeThreadRename));
+  const current = { ...beforeThreadRename, supportsThreadRename: true };
   assert.ok(needsServiceUpgrade({ ...current, cli: { ...current.cli, update: 'next' } }));
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));

@@ -1,5 +1,5 @@
 import { AppServer, clientName, type Rpc, type WireTurn } from './rpc';
-import type { Answer, Query } from './protocol';
+import { threadTitleLimit, type Answer, type Query } from './protocol';
 import type { WorkspaceScope } from './workspace';
 
 // 两种客户端的 source 都可能是 vscode。按实际初始化标识核验，未报告标识的旧版
@@ -10,7 +10,7 @@ export function isRemoteThread(thread: { source?: string; originator?: string | 
 
 interface ListedThread {
   originator?: string | null;
-  id: string; cwd: string; recencyAt?: number | null; updatedAt: number; name?: string; preview: string;
+  id: string; cwd: string; recencyAt?: number | null; updatedAt: number; name?: string | null; preview: string;
   source: string; status: { type: string };
 }
 type Page = { data: ListedThread[]; nextCursor: string | null };
@@ -24,10 +24,14 @@ export function submittedAt(t: Pick<ListedThread, 'recencyAt'>) {
   return t.recencyAt && t.recencyAt > 0 ? t.recencyAt * 1000 : 0;
 }
 
+export function threadTitle(t: { name?: string | null; preview?: string }) {
+  return (t.name?.trim() || t.preview?.trim())?.slice(0, threadTitleLimit) || undefined;
+}
+
 export function threadSummary(t: ListedThread) {
   return {
     id: t.id, updated: submittedAt(t), source: t.source, status: t.status.type,
-    title: (t.name?.trim() || t.preview?.trim() || '未命名会话').slice(0, 160),
+    title: threadTitle(t) || '未命名会话',
   };
 }
 

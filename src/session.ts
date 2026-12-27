@@ -13,7 +13,7 @@ import { message, version, type Action, type Answer, type Entry, type Id, type P
 import { Client } from './client';
 import { projectPaths } from './paths';
 import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
-import { History, isRemoteThread, submittedAt, threadSummary } from './history';
+import { History, isRemoteThread, submittedAt, threadSummary, threadTitle } from './history';
 import { historyFile, historyStamp, resolveLastTurn, writerNotice, writerPid } from './historySync';
 import { idleSeconds } from './idle';
 import { readUsage, type Usage } from './usage';
@@ -30,7 +30,7 @@ interface ThreadResult extends WireAccess {
   reasoningEffort?: string | null;
   serviceTier?: string | null;
   thread: { id: string; cwd: string; source?: string; originator?: string | null; model?: string | null; reasoningEffort?: string | null;
-    path?: string | null; status?: { type: string } };
+    name?: string | null; preview?: string; path?: string | null; status?: { type: string } };
 }
 
 interface ObservedHistory {
@@ -150,6 +150,7 @@ export class Session {
   private readonly scopes = new Map<object, WorkspaceScope>();
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
+  private lastRename?: State['lastRename'];
   private readonly retryNotices = new WeakMap<State, string>();
   private readonly observed = new WeakMap<State, ObservedHistory>();
   private readonly coldTimers = new Map<State, NodeJS.Timeout>();
@@ -221,6 +222,7 @@ export class Session {
       supportsHistoryPages: true,
       supportsAllChats: true,
       supportsCrossProjectActivity: true,
+      supportsThreadRename: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
       supportsWriterRecovery: true,
@@ -307,14 +309,15 @@ export class Session {
       if (!busy(thread)) continue;
       const first = thread.tasks[0]?.entries.find(e => e.kind === 'user');
       const a = thread.approvals[0];
-      running.push({ id, title: first?.text.trim().slice(0, 100) || '正在执行的会话',
+      running.push({ id, title: thread.threadTitle || first?.text.trim().slice(0, 100) || '正在执行的会话',
         updated: thread.history.find(row => row.id === id)?.updated,
         pending: a && (a.questions ? 'question' : 'approval'), deadline: a?.deadline });
     }
     return { ...s, workspace, cwd: (s.threadId ? undefined : workspace?.roots[0]) ?? s.cwd,
       notice: s.notice || this.retryNotices.get(s) || '',
       ready: this.active.ready, automaticApprovals: this.approvals.automatic,
-      connections: this.views.size, running, cachedThreads: this.threads.size, idleSeconds, serverTime: Date.now() };
+      connections: this.views.size, running, lastRename: this.lastRename,
+      cachedThreads: this.threads.size, idleSeconds, serverTime: Date.now() };
   }
 
   async restore() {
@@ -366,6 +369,7 @@ export class Session {
     s.historySnapshot = undefined;
     s.writerConflict = undefined;
     s.threadId = result.thread.id;
+    s.threadTitle = threadTitle(result.thread);
     s.tasks = turns.map(taskFrom);
     s.historyCursor = next;
     s.earlierTurns = !!next;
@@ -563,6 +567,33 @@ export class Session {
     return thread;
   }
 
+  private updateTitle(id: string, title: string) {
+    const s = this.threads.get(id);
+    if (s) {
+      s.threadTitle = title;
+      // 作废改名前已经发出的历史读取，保留该会话的写入冲突和文件监视状态。
+      const watch = this.observed.get(s);
+      if (watch?.checking) this.observed.set(s, { ...watch, checking: false });
+    }
+    this.lastRename = { id, title };
+  }
+
+  private async notifyTitleOwner(project: string, threadId: string) {
+    // thread/name/updated 仅发给写入标题的 App Server。通知已有的所属后台自行核验并重读，
+    // 不启动其他工程，不传标题或路径，也不在两个工程的操作队列之间相互等待。
+    const location = this.projects.get(project);
+    if (!location) return;
+    let client: Client | undefined;
+    let peer: State | undefined;
+    try {
+      client = await Client.connect(projectPaths(location.cwd, undefined, false, location.workspace),
+        state => { peer = state; }, () => {});
+      if (peer?.ready && peer.isolated && peer.supportsThreadRename && sameProject(peer, location))
+        await client.send({ type: 'refreshTitle', threadId });
+    } catch { /* 标题已经保存，离线工程下次打开时从 Codex 读取。 */ }
+    finally { client?.dispose(); }
+  }
+
   private async turns(threadId: string, cursor?: string | null, limit = 40) {
     // 服务按从新到旧分页，每页内按自然阅读顺序显示。下一页的游标由服务端产生，前端不推算偏移量。
     const page = await this.rpc.request<{ data: WireTurn[]; nextCursor?: string | null }>('thread/turns/list',
@@ -646,7 +677,7 @@ export class Session {
     this.observed.set(s, { file, stamp, conflict, checked: Date.now() });
     // thread/read 可提供上次的模型，但不能据此推断权限或接管另一进程的在途轮次。
     const next: State = {
-      ...s, cwd: thread.cwd, threadId: thread.id, tasks, goal,
+      ...s, cwd: thread.cwd, threadId: thread.id, threadTitle: threadTitle(thread), tasks, goal,
       historyCursor: turns.nextCursor ?? null, earlierTurns: !!turns.nextCursor,
       model: thread.model ?? '', effort: thread.reasoningEffort ?? undefined, historySnapshot: true,
       writerConflict: conflict ? true : undefined, notice: conflict?.notice ?? '',
@@ -702,6 +733,22 @@ export class Session {
   async act(action: Action, client?: object) {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
+    if (action.type === 'rename' || action.type === 'refreshTitle') {
+      const { threadId } = action;
+      const project = action.type === 'rename' ? this.discovered.get(threadId) ?? this.project : this.project;
+      const thread = await this.checkProject(threadId, project);
+      if (action.type === 'refreshTitle') {
+        const title = threadTitle(thread);
+        if (title) this.updateTitle(threadId, title);
+        return;
+      }
+      // 只写会话元数据。无需切换、恢复线程或改动提交索引，也不会抢占正在运行的轮次。
+      const name = action.name.trim();
+      await this.rpc.request('thread/name/set', { threadId, name });
+      this.updateTitle(threadId, name);
+      if (project !== this.project) void this.notifyTitleOwner(project, threadId);
+      return;
+    }
     if (action.type === 'refreshHistory') {
       if (s.historySnapshot && s.threadId === action.threadId)
         await this.openThread(action.threadId, s, this.scope(client));
@@ -718,7 +765,7 @@ export class Session {
     return this.apply(action, s, client);
   }
 
-  private async apply(action: Exclude<Action, { type: 'refreshHistory' }>, s: State, client?: object) {
+  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' }>, s: State, client?: object) {
     const scope = this.scope(client);
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
@@ -956,6 +1003,11 @@ export class Session {
     }
     // 只按 threadId 路由。即使另一会话产生相同的 itemId 或 turnId，也不能混入当前对话。
     const s = p.threadId && this.threads.get(p.threadId);
+    if (id === undefined && method === 'thread/name/updated' && s && p.threadId) {
+      const title = threadTitle({ name: p.threadName });
+      if (title) this.updateTitle(p.threadId, title);
+      return;
+    }
     if (!s || s.historySnapshot) {
       if (id !== undefined) this.rpc.unsupported(id, method);
       return;
