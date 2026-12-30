@@ -28,7 +28,8 @@ export function executionHistory(send, redraw) {
     page.error = '';
     page.cursor = cursor;
     send({ type, ...params, cursor, threadId: state.threadId, requestId: page.pending });
-    redraw();
+    // 展开时正在构造 DOM，不在渲染中递归重绘。整轮取完后只重绘一次。
+    if (type === 'turnHistory') redraw();
   }
 
   function loadTurns() {
@@ -59,10 +60,14 @@ export function executionHistory(send, redraw) {
     }
     if (page.cursor) page.seen.add(page.cursor);
     page.next = data.next && !page.seen.has(data.next) ? data.next : null;
-    // 跳过与实时快照完全重叠的页，以及只含不可展示条目的页。
-    if (!pages.add(data, state.tasks) && page.next) {
-      if (data.type === 'turnHistory') return loadTurns();
+    const added = pages.add(data, state.tasks);
+    if (page.next && data.type === 'entryHistory')
       return request('entryHistory', page, { turnId: data.turnId });
+    if (page.next && !added) return loadTurns();
+    if (data.next && !page.next && data.type === 'entryHistory') {
+      page.error = '执行记录分页重复，请重新读取。';
+      page.next = undefined;
+      page.seen.clear();
     }
     redraw();
   }

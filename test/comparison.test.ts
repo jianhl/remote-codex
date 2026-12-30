@@ -18,6 +18,18 @@ function edit(diff: string, path = 'price.ts', kind: FileChange['kind'] = { type
   return { change: { path, diff, kind }, turnId: 't', entryId: 'i', index: 0, status: 'completed' };
 }
 
+test('导入的变更只使用历史补丁，忽略目标电脑的同名文件', async t => {
+  const cwd = folder(t);
+  const update = { ...edit('@@ -1 +1 @@\n-原文\n+新内容\n'), archived: true };
+  const remove = { ...edit('删除前正文', 'price.ts', { type: 'delete' }), archived: true };
+  let reads = 0;
+  const read = async () => { reads++; return null; };
+  deepEqual(await comparison([update], 0, cwd, read), { before: '原文\n', after: '新内容\n', note: '仅变更片段' });
+  deepEqual(await comparison([remove], 0, cwd, read), { before: '删除前正文', after: '', note: '' });
+  equal(reads, 0);
+  throws(() => currentFile(cwd, [update], 0), /仅供阅览/);
+});
+
 test('连续修改同一行，按选择的操作独立还原并保留原文件的 CRLF', async t => {
   const cwd = folder(t);
   const file = join(cwd, 'price.ts');

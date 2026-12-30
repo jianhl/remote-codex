@@ -3,6 +3,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { additionalContext } from './ideContext';
+import { ArchiveTransfers } from './archiveTransfer';
+import { storedImage, storedTurn, removeArchive } from './archiveStore';
+import { exportArchive } from './archiveExport';
+import { unpackArchive } from './chatArchive';
 import { exportChat, importChat } from './chatTransfer';
 import { BackgroundModel } from './backgroundModel';
 import { Approvals } from './approvals';
@@ -21,7 +25,8 @@ import { idleSeconds } from './idle';
 import { readUsage, type Usage } from './usage';
 import { normalizedTier, readModels, validateSelection } from './models';
 import { readProjectImage } from './images';
-import { pictureReferences, readEntryImage } from './itemImages';
+import { clipped, entry, entrySize, taskFrom, upsert } from './entries';
+import { readEntryImage } from './itemImages';
 import { workspaceText } from './comparison';
 import { resolveWorkspace, sameProject, workspaceOwners, type WorkspaceScope } from './workspace';
 
@@ -48,63 +53,6 @@ function hasActiveWriter(error: unknown, threadId: string) {
   return conflict?.[1] === threadId;
 }
 
-function clipped(text: string, max = 48000) {
-  return text.length > max ? '…（前文已折叠）\n' + text.slice(-max) : text;
-}
-
-/** 历史和实时事件共用同一套展示规则，防止重启后角色、命令输出或文件差异丢失。 */
-function entry(item: WireItem): Entry | undefined {
-  const { id, status } = item;
-  const pictures = pictureReferences(item);
-  switch (item.type) {
-    case 'userMessage': return { id, kind: 'user', clientId: item.clientId ?? undefined,
-      startedAtMs: item.startedAtMs ?? undefined, text: clipped((item.content ?? [])
-      .filter(x => x.type === 'text').map(x => x.text).join('\n')), pictures };
-    case 'agentMessage': return { id, kind: 'assistant', phase: item.phase, text: clipped(item.text ?? ''),
-      ...(item.questions?.length && { questions: item.questions }) };
-    case 'plan': return { id, kind: 'plan', text: clipped(item.text ?? '') };
-    case 'commandExecution': return {
-      id, kind: 'command', text: item.command ?? '', status,
-      output: clipped(item.aggregatedOutput ?? '', 16000),
-    };
-    case 'fileChange': {
-      const changes = item.changes ?? [];
-      const patch = changes.map(c => c.path + '\n' + c.diff).join('\n');
-      // 保留原有的审批正文和旧客户端格式。截断后不再传递完整副本，也不把半个补丁当成可还原的文件。
-      return { id, kind: 'files', text: changes.map(c => c.path).join('\n'), status,
-        output: clipped(patch), changes: patch.length > 48000 ? undefined : changes };
-    }
-    case 'mcpToolCall': return {
-      id, kind: 'tool', status, text: [item.server, item.tool].filter(Boolean).join(' / '), pictures,
-    };
-    case 'imageView': return { id, kind: 'tool', text: '查看图片', pictures };
-    case 'imageGeneration': return { id, kind: 'tool', text: '生成图片', status, pictures };
-    case 'dynamicToolCall':
-    case 'functionCallOutput':
-      return pictures ? { id, kind: 'tool', text: item.tool ?? item.name ?? '工具图片', status, pictures } : undefined;
-    default: return undefined; // 内部推理、元数据和未知类型不投递到视图
-  }
-}
-
-function upsert(task: Task, item: WireItem) {
-  const next = entry(item);
-  if (!next) return;
-  let i = task.entries.findIndex(x => x.id === next.id);
-  if (i < 0 && next.kind === 'user') {
-    // 新版 App Server 会带回 clientId。旧版按原顺序消费等值的待接收消息，不能误合并两次相同的追加。
-    i = task.entries.findIndex(x => x.status === 'queued' &&
-      (next.clientId ? x.clientId === next.clientId : x.text === next.text));
-  }
-  if (i >= 0 && next.kind === 'user') {
-    // 旧版回显可能没有提交标识和时间，保留它们供紧接着的下一次追加定位。
-    next.clientId ??= task.entries[i].clientId;
-    next.startedAtMs ??= task.entries[i].startedAtMs;
-  }
-  // completed 携带最终全文，替换增量拼出的临时版本，不能再次追加。
-  if (i >= 0) task.entries[i] = next;
-  else task.entries.push(next);
-}
-
 /** 以发送窗口最后看到的条目为准。多个窗口从同一位置追加时，保留后台的接收顺序。 */
 function steerAnchor(entries: Entry[], afterEntryId?: string) {
   if (afterEntryId) {
@@ -112,13 +60,6 @@ function steerAnchor(entries: Entry[], afterEntryId?: string) {
     if (seen >= 0) return entries[Math.max(seen, entries.findLastIndex(e => e.kind === 'user'))].id;
   }
   return entries.at(-1)?.id;
-}
-
-function taskFrom(turn: WireTurn): Task {
-  const task: Task = { id: turn.id, startedAt: turn.startedAt, completedAt: turn.completedAt,
-    durationMs: turn.durationMs, status: turn.status, error: turn.error?.message, entries: [] };
-  for (const item of turn.items ?? []) upsert(task, item);
-  return task;
 }
 
 function busy(s: State) {
@@ -162,6 +103,7 @@ export class Session {
   // 有些 App Server 在 turn/start 的响应前就已通知实际生效的设置，后来的确认不能覆盖它。
   private readonly versions = new WeakMap<State, number>();
   private readonly deferred = new WeakMap<State, Settings>();
+  private readonly transfers = new ArchiveTransfers();
   private readonly history: History;
   private readonly additions: Additions;
   private readonly workspaceAdditions = new WeakMap<WorkspaceScope, Additions>();
@@ -221,7 +163,7 @@ export class Session {
       supportsCrossProjectActivity: true,
       supportsThreadRename: true,
       supportsThreadDelete: true,
-      supportsChatTransfer: true,
+      supportsChatTransfer: true, supportsChatArchive: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
       supportsWriterRecovery: true,
@@ -263,6 +205,7 @@ export class Session {
     return !!id && threads.has(id);
   }
   detach(client: object) {
+    this.transfers.clear(client);
     this.views.delete(client);
     this.scopes.delete(client);
     if (this.presences.delete(client)) this.refreshPresence();
@@ -360,7 +303,7 @@ export class Session {
     this.workspaceAccess = workspaceAccess;
   }
 
-  private bind(s: State, result: ThreadResult, turns: WireTurn[], next: string | null = null) {
+  private bind(s: State, result: ThreadResult, turns: Task[], next: string | null = null) {
     if (result.thread.cwd !== s.cwd) throw new Error('Codex 返回的线程目录与当前项目不一致');
     s.model = result.model;
     s.effort = result.reasoningEffort ?? undefined;
@@ -373,7 +316,7 @@ export class Session {
     s.writerConflict = undefined;
     s.threadId = result.thread.id;
     s.threadTitle = threadTitle(result.thread);
-    s.tasks = turns.map(taskFrom);
+    s.tasks = turns;
     s.historyCursor = next;
     s.earlierTurns = !!next;
     s.turnId = s.tasks.findLast(t => t.status === 'inProgress')?.id ?? null;
@@ -435,6 +378,7 @@ export class Session {
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
     const roots = scope?.roots ?? [cwd];
+    if (query.type === 'archiveChunk') return this.transfers.chunk(client ?? this, query);
     if (query.type === 'usage') {
       // 多个窗口恰好同时打开时合并请求，完成后立即释放，下一次刷新始终读取新数据。
       this.readingUsage ??= readUsage(this.rpc).finally(() => { this.readingUsage = undefined; });
@@ -451,16 +395,33 @@ export class Session {
       const project = this.discovered.get(query.threadId) ?? this.project;
       const thread = this.threads.get(query.threadId) ?? await this.checkProject(query.threadId, project);
       const workspace = project === this.project ? scope : this.projects.get(project)?.workspace;
+      const turn = await storedTurn(this.rpc, query.threadId, query.turnId);
+      if (turn) return storedImage(this.rpc, query, turn);
       return readEntryImage(this.rpc, query, thread.cwd, workspace?.roots ?? [thread.cwd]);
     }
     if (query.type === 'turnHistory' || query.type === 'entryHistory') {
       // 恢复失败时也保留了原线程 ID，只有校验过归属的已加载会话可继续翻页。
-      if (query.threadId !== s.threadId || this.threads.get(query.threadId) !== s)
+      if (query.type === 'entryHistory' && query.preview)
+        await this.checkProject(query.threadId, this.discovered.get(query.threadId));
+      else if (query.threadId !== s.threadId || this.threads.get(query.threadId) !== s)
         throw new Error('会话已切换，请重新打开执行记录');
       if (query.type === 'turnHistory') {
         return { type: 'turnHistory', threadId: query.threadId, ...await this.historyPage(query.threadId, query.cursor) };
       }
       const { threadId, turnId, before } = query;
+      const archived = await storedTurn(this.rpc, threadId, turnId);
+      if (archived) {
+        const end = query.cursor !== null ? Number(query.cursor)
+          : before ? archived.entries.findIndex(e => e.id === before) : archived.entries.length;
+        if (!Number.isSafeInteger(end) || end < 0 || end > archived.entries.length) throw new Error('聊天记录位置已失效。');
+        let start = end;
+        let remaining = 500000;
+        while (start && remaining > 0) {
+          remaining -= entrySize(archived.entries[--start]);
+        }
+        return { type: 'entryHistory', threadId, turnId, entries: archived.entries.slice(start, end),
+          next: start ? String(start) : null };
+      }
       // App Server 用条目锚点查找已显示条目之前的记录，后续页沿用服务端游标。
       const cursor = query.cursor ?? (before ? { type: 'item', itemId: before } : undefined);
       const page = await this.rpc.request<{ data: { turnId: string; item: WireItem }[]; nextCursor?: string | null }>(
@@ -517,7 +478,7 @@ export class Session {
       }
       return { type: 'page', cwd: folder, project: this.project, all: true, rows, next: page.nextCursor };
     }
-    if (query.type === 'locate' || query.type === 'exportChat') {
+    if (query.type === 'locate' || query.type === 'exportChat' || query.type === 'exportArchive') {
       // 仅根据已列出的 ID 重新核对实际归属。打开会话前不预读对话正文。
       const project = this.discovered.get(query.threadId) ??
         (this.state.history.some(row => row.id === query.threadId) ? this.project : undefined);
@@ -526,6 +487,11 @@ export class Session {
       if (query.type === 'exportChat')
         return { type: 'exportChat', threadId: thread.id, chat: await exportChat(this.rpc, thread.id, threadTitle(thread)) };
       const workspace = project === this.project ? scope : this.projects.get(project)?.workspace;
+      if (query.type === 'exportArchive') {
+        const { bytes, missing, external } = await exportArchive(this.rpc, thread, threadTitle(thread),
+          workspace?.roots ?? [thread.cwd], query.external, this.threads.get(thread.id)?.tasks);
+        return { type: 'exportArchive', threadId: thread.id, missing, external, ...this.transfers.offer(client ?? this, bytes) };
+      }
       return { type: 'locate', threadId: thread.id, cwd: thread.cwd, workspace, title: threadTitle(thread) };
     }
     const project = query.project ?? this.project;
@@ -624,6 +590,7 @@ export class Session {
       throw error;
     }
     this.naming.get(threadId)?.abort();
+    const cleanup = await removeArchive(this.rpc, threadId).catch(error => message(error));
     if (cached) {
       this.replies.clear(cached);
       this.observed.delete(cached);
@@ -644,6 +611,7 @@ export class Session {
     }
     this.refreshPresence();
     this.save(this.active);
+    if (cleanup) throw new Error('聊天已删除，未能清理导入的附件。' + cleanup);
   }
 
   private async notifyTitleOwner(project: string, threadId: string) {
@@ -666,13 +634,14 @@ export class Session {
     // 服务按从新到旧分页，每页内按自然阅读顺序显示。下一页的游标由服务端产生，前端不推算偏移量。
     const page = await this.rpc.request<{ data: WireTurn[]; nextCursor?: string | null }>('thread/turns/list',
       { threadId, sortDirection: 'desc', itemsView: 'full', limit, cursor });
-    page.data.reverse();
-    return page;
+    const data = await Promise.all(page.data.reverse().map(async turn =>
+      await storedTurn(this.rpc, threadId, turn.id) ?? taskFrom(turn)));
+    return { data, nextCursor: page.nextCursor };
   }
 
   private async historyPage(threadId: string, cursor?: string | null) {
     const page = await this.turns(threadId, cursor, 10);
-    const tasks = page.data.map(taskFrom);
+    const tasks = page.data;
     // 翻页游标跨过了这一整页。分别限制每轮的大小，保证页内每轮都有入口。
     for (const task of tasks) this.trim([task], 120000);
     return { tasks, next: page.nextCursor ?? null };
@@ -738,7 +707,7 @@ export class Session {
     const file = historyFile(this.rpc.codexHome, thread);
     const stamp = await historyStamp(file);
     const { turns, goal } = await this.recentHistory(thread.id);
-    const tasks = turns.data.map(taskFrom);
+    const tasks = turns.data;
     await resolveLastTurn(this.rpc.codexHome, thread, tasks.at(-1));
     // 显式切换、手动刷新或取得写入权后，迟到的后台读取不能覆盖新状态。
     if (current && !current()) return;
@@ -808,11 +777,12 @@ export class Session {
       s.access = action.access;
       return;
     }
-    if (action.type === 'importChat') {
+    if (action.type === 'importChat' || action.type === 'importArchive') {
+      const chat = action.type === 'importChat' ? action.chat : unpackArchive(this.transfers.take(client ?? this, action.transfer));
       const scope = this.scope(client);
       const cwd = scope?.roots[0] ?? s.cwd;
       const next = this.blank(cwd, s.codexPid, s.history);
-      const result = await importChat(this.rpc, action.chat, startOptions(cwd, { access: this.workspaceAccess }, scope?.roots));
+      const result = await importChat(this.rpc, chat, startOptions(cwd, { access: this.workspaceAccess }, scope?.roots));
       const threadId = result.thread.id;
       if (this.threads.has(threadId) || s.history.some(row => row.id === threadId))
         throw new Error('返回的会话已存在，未覆盖原记录。');
@@ -830,8 +800,8 @@ export class Session {
         throw new Error('已创建导入会话，请从历史记录重新打开。' + message(e));
       }
       try {
-        await this.rpc.request('thread/name/set', { threadId, name: action.chat.title });
-        next.threadTitle = action.chat.title;
+        await this.rpc.request('thread/name/set', { threadId, name: chat.title });
+        next.threadTitle = chat.title;
       } catch (e) { next.notice = '聊天已导入，保存标题失败。' + message(e); }
       this.select(next, client, Date.now());
       return;
@@ -877,7 +847,7 @@ export class Session {
     this.prune();
   }
 
-  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' | 'workspaceAccess' | 'importChat' | 'deleteChat' }>, s: State, client?: object) {
+  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' | 'workspaceAccess' | 'importChat' | 'importArchive' | 'deleteChat' }>, s: State, client?: object) {
     const scope = this.scope(client);
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
@@ -1088,7 +1058,7 @@ export class Session {
     for (let n = tasks.length - 1; n >= 0; n--) {
       const entries = tasks[n].entries;
       for (let i = entries.length - 1; i >= 0; i--) {
-        budget -= entries[i].text.length + (entries[i].output?.length ?? 0) + 100;
+        budget -= entrySize(entries[i]);
         if (budget < 0) {
           const last = n === tasks.length - 1;
           if (last) {

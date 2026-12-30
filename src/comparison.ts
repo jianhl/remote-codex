@@ -145,7 +145,8 @@ function traceFile(cwd: string, edits: Edit[], index: number, remote: boolean) {
 }
 
 export function currentFile(cwd: string, edits: Edit[], index: number, remote = false) {
-  const { change, status } = edits[index];
+  const { change, status, archived } = edits[index];
+  if (archived) throw new Error('导入的文件变更仅供阅览。');
   if (status !== 'completed' && change.kind?.type === 'add') throw new Error('新增文件尚未写入工程。');
   return traceFile(cwd, edits, index, remote)?.file ?? null;
 }
@@ -163,13 +164,13 @@ function baseAt(base: string | undefined, later: FileChange[]) {
 
 export async function comparison(edits: Edit[], index: number, cwd?: string, readCurrent?: ReadRemote,
   remote = !!readCurrent): Promise<Pair> {
-  const { change, status } = edits[index];
+  const { change, status, archived } = edits[index];
   const kind = change.kind?.type;
   const note = status === 'completed' ? '' : '拟议修改';
   let base: string | undefined;
   // 先确认文件还在，再处理补丁。缺失时仍保留对比页，不能用历史片段填充两侧。
-  if (kind === 'delete' && status === 'completed') return { before: '', after: '', note: '文件已删除' };
-  if (cwd && (kind !== 'add' || status === 'completed')) {
+  if (!archived && kind === 'delete' && status === 'completed') return { before: '', after: '', note: '文件已删除' };
+  if (!archived && cwd && (kind !== 'add' || status === 'completed')) {
     const trace = traceFile(cwd, edits, index, remote);
     if (!trace) return { before: '', after: '', note: '文件已删除' };
     const text = await (readCurrent ? readCurrent(trace.file) : workspaceText(cwd, trace.file)).catch(() => undefined);

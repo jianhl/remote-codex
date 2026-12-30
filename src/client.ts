@@ -97,7 +97,7 @@ export class Client {
       const timer = setTimeout(() => {
         this.waiting.delete(id);
         reject(new Error('等待服务响应超时，请先检查任务状态。'));
-      }, 100000);
+      }, action.type === 'exportArchive' ? 600000 : 100000);
       this.waiting.set(id, { resolve, reject, timer });
       this.output.write(JSON.stringify({ id, action }) + '\n');
     });

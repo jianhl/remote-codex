@@ -22,11 +22,11 @@ const chat: ChatTranscript = {
 
 test('Markdown 和 JSON 保留轮次、追加指令、角色、代码块内的同名分隔符和正文空白', () => {
   const file = suggestedFileName(chat.title);
-  assert.equal(file, '修复 _ 预览 🌲.md');
-  assert.equal(suggestedFileName('CON'), '_CON.md');
-  assert.equal(suggestedFileName('...'), 'Remote Codex.md');
+  assert.equal(file, '修复 _ 预览 🌲.rcchat');
+  assert.equal(suggestedFileName('CON'), '_CON.rcchat');
+  assert.equal(suggestedFileName('...'), 'Remote Codex.rcchat');
   assert.doesNotMatch(suggestedFileName('../a\\b:c?*'), /[\\/:?*]/);
-  const md = encodeChat(chat, file).toString();
+  const md = encodeChat(chat, 'legacy.md').toString();
   assert.ok(md.startsWith('# ' + chat.title));
   assert.match(md, /## 用户/);
   assert.match(md, /## Codex/);

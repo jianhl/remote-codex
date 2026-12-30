@@ -7,7 +7,7 @@ export function suggestedFileName(title: string) {
   // 仅生成文件名，标题不能携带路径、Windows 设备名或文件扩展名覆盖。
   let name = Array.from(title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')).slice(0, 60).join('').trim().replace(/[. ]+$/, '');
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) name = '_' + name;
-  return (name || 'Remote Codex') + '.md';
+  return (name || 'Remote Codex') + '.rcchat';
 }
 
 function format(path: string) {

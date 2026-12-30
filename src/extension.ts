@@ -4,7 +4,8 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { connectChatOwner, visitChat, type Visit } from './chatVisit';
-import { decodeChat, encodeChat, suggestedFileName } from './chatFile';
+import { downloadArchive, uploadArchive } from './archiveTransfer';
+import { decodeChat, suggestedFileName } from './chatFile';
 import { startTerminal } from './startTerminal';
 import { removeLegacyLauncher } from './legacySettings';
 import { legacyPage } from './history';
@@ -19,12 +20,13 @@ import { Client } from './client';
 import { readLegacyUsage, type Usage } from './usage';
 import { findCodex, runnable } from './executable';
 import { connectTarget, loadItemPicture, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
-import { chatFileLimit, idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
+import { archiveLimit, chatFileLimit, idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
 import { fileUri, sameProject, windowProject } from './workspace';
 
 type Preview = Extract<Answer, { type: 'preview' }>;
 type HistoryQuery = Extract<Query, { type: 'turnHistory' | 'entryHistory' }>;
-const chatFilters = { Markdown: ['md', 'markdown'], JSON: ['json'] };
+const archiveFilters = { 'Remote Codex 完整聊天': ['rcchat'] };
+const chatFilters = { ...archiveFilters, Markdown: ['md', 'markdown'], JSON: ['json'] };
 
 function preferences(): Preferences {
   const config = vscode.workspace.getConfiguration('remoteCodex');
@@ -85,7 +87,7 @@ class Workbench {
   private generation = 0;
   private usageRequest?: Promise<Usage>;
   private incoming?: string;
-  private readonly previews = new Map<string, Preview>();
+  private readonly previews = new Map<string, Pick<Preview, 'cwd' | 'workspace'>>();
   // 工程浏览器属于各个 Webview。对比文件和解析图片必须使用请求窗口最后看过的那一页。
   private previewPages = new WeakMap<vscode.Webview, Preview>();
   private historyPages = new WeakMap<vscode.Webview, HistoryPages>();
@@ -248,7 +250,7 @@ class Workbench {
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution,
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
       visiting: !!this.visit,
-      homeChatTransfer: this.homeState?.supportsChatTransfer,
+      homeChatTransfer: this.homeState?.supportsChatArchive,
       homeThreadDelete: this.homeState?.supportsThreadDelete,
       windowKey: JSON.stringify([this.homeTarget?.kind, this.homeTarget?.host, this.homeTarget?.distribution,
         this.homeTarget?.workspace?.id ?? this.homeTarget?.local, this.homeTarget?.folder]),
@@ -667,25 +669,30 @@ class Workbench {
   private async readHistory(query: HistoryQuery, requestId: number, view: vscode.Webview) {
     const client = this.client;
     const state = this.state;
-    if (!client || !state?.ready || !state.supportsHistoryPages || state.threadId !== query.threadId) return;
-    let pages = this.historyPages.get(view);
+    if (!client || !state?.ready || !state.supportsHistoryPages) return;
+    const preview = query.type === 'entryHistory' && query.preview === true;
+    const source = preview ? this.previewPages.get(view) : state;
+    if (source?.threadId !== query.threadId) return;
+    if (preview && (query.type !== 'entryHistory' || !source.tasks.some(t => t.id === query.turnId))) return;
+    let pages = preview ? undefined : this.historyPages.get(view);
     if (!pages || pages.threadId !== query.threadId) {
       pages = new HistoryPages(query.threadId);
-      this.historyPages.set(view, pages);
+      if (!preview) this.historyPages.set(view, pages);
     }
     if (query.type === 'entryHistory') pages.track(query.turnId);
-    const current = () => this.historyPages.get(view) === pages && this.client === client &&
-      this.state?.threadId === query.threadId;
+    const current = () => this.client === client && (preview ? this.previewPages.get(view) === source :
+      this.historyPages.get(view) === pages && this.state?.threadId === query.threadId);
     try {
       const answer = await client.send(query);
       if (!current()) return;
       if (!answer || answer.type !== query.type || answer.threadId !== query.threadId ||
           answer.type === 'entryHistory' && (query.type !== 'entryHistory' || answer.turnId !== query.turnId))
         throw new Error('未能读取这页记录，请重试。');
-      pages.add(answer, this.state!.tasks);
-      void view.postMessage({ ...answer, requestId });
+      pages.add(answer, preview ? source.tasks : this.state!.tasks);
+      if (preview) source.tasks = pages.tasks(source.tasks);
+      void view.postMessage({ ...answer, requestId, preview });
     } catch (error) {
-      if (current()) void view.postMessage({ type: query.type, requestId,
+      if (current()) void view.postMessage({ type: query.type, requestId, preview,
         threadId: query.threadId, turnId: query.type === 'entryHistory' ? query.turnId : undefined, error: message(error) });
     }
   }
@@ -741,16 +748,42 @@ class Workbench {
     const client = home ? this.homeClient : this.client;
     const state = home ? this.homeState : this.state;
     const generation = this.generation;
-    if (!vscode.workspace.isTrusted || !client || !state?.ready || !state.supportsChatTransfer)
-      throw new Error('请等待常驻服务就绪后再导出。');
-    const answer = await client.send({ type: 'exportChat', threadId });
-    if (answer?.type !== 'exportChat' || answer.threadId !== threadId) throw new Error('无法读取所选聊天。');
-    if (generation !== this.generation) return;
-    const file = await vscode.window.showSaveDialog({ title: '导出聊天记录', saveLabel: '导出', filters: chatFilters,
-      defaultUri: vscode.Uri.file(join(homedir(), suggestedFileName(answer.chat.title))) });
-    if (!file || generation !== this.generation || !vscode.workspace.isTrusted) return;
-    await vscode.workspace.fs.writeFile(file, encodeChat(answer.chat, file.path));
-    vscode.window.setStatusBarMessage('已导出聊天记录 · ' + file.fsPath, 5000);
+    const current = () => generation === this.generation && vscode.workspace.isTrusted &&
+      client === (home ? this.homeClient : this.client);
+    if (!client || !current() || !state?.ready || !state.supportsChatArchive)
+      throw new Error('请等待常驻服务更新就绪后再导出。');
+    const location = await client.send({ type: 'locate', threadId });
+    if (location?.type !== 'locate' || location.threadId !== threadId) throw new Error('无法读取所选聊天。');
+    if (!current()) return;
+    const file = await vscode.window.showSaveDialog({ title: '导出完整聊天记录（含命令输出、补丁和图片）',
+      saveLabel: '导出', filters: archiveFilters,
+      defaultUri: vscode.Uri.file(join(homedir(), suggestedFileName(location.title ?? '未命名会话'))) });
+    if (!file || !current()) return;
+    if (!/\.rcchat$/i.test(file.path)) throw new Error('请使用 .rcchat 文件名保存完整聊天。');
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在导出聊天记录和图片…' }, async () => {
+      const collect = async (external?: string[]) => {
+        const result = await client.send({ type: 'exportArchive', threadId, external });
+        if (result?.type !== 'exportArchive' || result.threadId !== threadId) throw new Error('无法读取所选聊天。');
+        return result;
+      };
+      let answer = await collect();
+      if (!current()) return;
+      if (answer.external.length) {
+        const choice = await vscode.window.showWarningMessage('是否包含回复中引用的工程外图片？', {
+          modal: true, detail: answer.external.join('\n'),
+        }, '包含这些图片', '跳过这些图片');
+        if (!choice || !current()) return;
+        if (choice === '包含这些图片') answer = await collect(answer.external);
+      }
+      if (!current()) return;
+      if (answer.missing && !await vscode.window.showWarningMessage(
+        '有 ' + answer.missing + ' 处图片无法保存。', { modal: true, detail: '原图可能已删除、格式不支持或是外部网址。导入后这些位置会标为缺图。' },
+        '仍然导出')) return;
+      const bytes = await downloadArchive(client, answer);
+      if (!current()) return;
+      await vscode.workspace.fs.writeFile(file, bytes);
+      vscode.window.setStatusBarMessage('已导出聊天记录 · ' + file.fsPath, 5000);
+    });
   }
 
   private async importChat(webview: vscode.Webview) {
@@ -758,24 +791,27 @@ class Workbench {
     const client = this.homeClient;
     const generation = this.generation;
     const current = () => client === this.homeClient && generation === this.generation &&
-      this.homeState?.ready && vscode.workspace.isTrusted;
-    if (!client || !current() || !this.homeState?.supportsChatTransfer || this.navigating)
+      this.homeState?.ready === true && vscode.workspace.isTrusted;
+    if (!client || !current() || !this.homeState?.supportsChatArchive || this.navigating)
       throw new Error('请等待当前工作区的常驻服务就绪后再导入。');
     const file = (await vscode.window.showOpenDialog({ title: '导入聊天到当前工作区', openLabel: '导入为新聊天',
       canSelectMany: false, canSelectFolders: false, filters: chatFilters }))?.[0];
     if (!file || !current()) return;
     const info = await vscode.workspace.fs.stat(file);
-    if (!(info.type & vscode.FileType.File) || info.size > chatFileLimit)
-      throw new Error('请选择不超过 4 MiB 的聊天记录文件。');
-    const chat = decodeChat(await vscode.workspace.fs.readFile(file), file.path);
+    const archive = /\.rcchat$/i.test(file.path);
+    if (!(info.type & vscode.FileType.File) || info.size > (archive ? archiveLimit : chatFileLimit))
+      throw new Error('请选择聊天记录文件（.rcchat 最大 256 MiB，旧版 Markdown 或 JSON 最大 4 MiB）。');
+    const bytes = await vscode.workspace.fs.readFile(file);
     if (!current() || this.navigating) throw new Error('工作区已切换，请重新导入。');
     this.navigating = true;
     try {
-      await client.send({ type: 'importChat', chat });
+      if (archive) await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
+        title: '正在导入聊天记录和图片…' }, () => uploadArchive(client, bytes, current));
+      else await client.send({ type: 'importChat', chat: decodeChat(bytes, file.path) });
       if (!current()) return;
       if (this.visit) this.showVisit();
       void webview.postMessage({ type: 'switched' });
-      vscode.window.setStatusBarMessage('已导入新聊天 · ' + chat.title, 5000);
+      vscode.window.setStatusBarMessage('已导入新聊天 · ' + basename(file.path), 5000);
     } finally { this.navigating = false; }
   }
 
@@ -834,7 +870,8 @@ class Workbench {
       if (data.type === 'picture') return this.picture(data as Record<string, unknown>, webview);
       // 网页只能引用已有的图片或文件变更，不能绕过记录核对，直接让执行端读取任意路径。
       if (data.type === 'image' || data.type === 'entryImage' || data.type === 'changeText' ||
-          data.type === 'locate' || data.type === 'importChat') return;
+          data.type === 'locate' || data.type === 'importChat' || data.type === 'importArchive' ||
+          data.type === 'archiveChunk' || data.type === 'exportArchive') return;
     }
     if (validQuery(data) && data.type === 'usage') {
       if (!('requestId' in data) || !Number.isSafeInteger(data.requestId)) return;
@@ -983,7 +1020,7 @@ class Workbench {
       if (!answer) return;
       if (generation !== this.generation) return;
       if (answer?.type === 'preview') {
-        this.previews.set(answer.threadId, answer);
+        this.previews.set(answer.threadId, { cwd: answer.cwd, workspace: answer.workspace });
         this.previewPages.set(webview, answer);
       }
       deliver(answer);

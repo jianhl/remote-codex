@@ -257,14 +257,16 @@ async function run() {
         await tabs.getByText('全部工作区').click();
         const row = frame.locator('#quickList .chat-row').filter({ hasText: otherTitle });
         const picker = page.locator('.quick-input-widget:visible input').first();
-        const path = join(root, '导出工作区.md');
+        const path = join(root, '导出工作区.rcchat');
         await row.hover();
         await row.locator('.export-chat').click();
         await picker.waitFor();
-        assert.ok((await picker.inputValue()).endsWith(otherTitle + '.md'));
+        assert.ok((await picker.inputValue()).endsWith(otherTitle + '.rcchat'));
         await picker.fill(path);
         await picker.press('Enter');
-        await wait(() => existsSync(path) && readFileSync(path, 'utf8').includes('原工作区收到新消息'), '导出 Markdown');
+        const include = page.locator('.monaco-dialog-box:visible').filter({ hasText: '工程外图片' });
+        await include.locator('.monaco-button').filter({ hasText: '包含这些图片' }).click();
+        await wait(() => existsSync(path) && readFileSync(path, 'utf8').includes('原工作区收到新消息'), '导出完整记录');
         assert.equal(await prompt.inputValue(), '保留新聊天草稿');
         const upload = frame.locator('#importChat');
         await upload.click();
@@ -278,13 +280,21 @@ async function run() {
         await frame.locator('#quick').waitFor({ state: 'hidden' });
         await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor();
         assert.equal(await frame.locator('#mode').innerText(), '请求批准');
+        await frame.locator('#timeline .history-turn > summary').first().click();
+        for (const name of ['查看折叠效果', '查看展开效果']) {
+          await frame.getByRole('button', { name, exact: true }).click();
+          const viewer = frame.locator('#pictureViewer');
+          await viewer.waitFor();
+          await wait(() => viewer.locator('img').evaluate(img => img.complete && img.naturalWidth === 960), name);
+          await frame.locator('#closePicture').click();
+        }
         await frame.locator('#new').click();
         await wait(async () => (await prompt.inputValue()) === '保留新聊天草稿', '导入后原草稿仍保留');
         assert.equal(await frame.locator('#mode').innerText(), '请求批准');
         await history.click();
         await rows.filter({ hasText: otherTitle }).waitFor();
         assert.equal(await rows.count(), 2);
-        console.log(mode, '默认 Markdown 跨工作区导出、取消选择、导入新会话、切回草稿和工作区审批方式通过');
+        console.log(mode, '默认 .rcchat 跨工作区导出、取消选择、导入新会话、切回草稿和工作区审批方式通过');
         const remove = async (folder, confirm, draft = '保留新聊天草稿') => {
           await row.hover();
           await row.locator('.rename-chat + .delete-chat').click();

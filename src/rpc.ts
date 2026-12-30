@@ -25,6 +25,7 @@ export interface WireItem {
   questions?: Entry['questions'] | null;
   type: string; id: string; phase?: string; text?: string; command?: string; aggregatedOutput?: string;
   clientId?: string | null;
+  cwd?: string; durationMs?: number | null;
   startedAtMs?: number | null;
   content?: { type: string; text?: string; url?: string; path?: string }[]; changes?: FileChange[];
   path?: string;

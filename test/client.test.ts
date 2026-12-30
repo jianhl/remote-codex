@@ -54,7 +54,9 @@ test('只在旧常驻服务明确空闲时升级，检查其他窗口的任务�
   assert.ok(needsServiceUpgrade(beforeTransfer));
   const beforeDelete = { ...beforeTransfer, supportsChatTransfer: true, workspaceAccess: 'auto' as const };
   assert.ok(needsServiceUpgrade(beforeDelete));
-  const current = { ...beforeDelete, supportsThreadDelete: true };
+  const beforeArchive = { ...beforeDelete, supportsThreadDelete: true };
+  assert.ok(needsServiceUpgrade(beforeArchive));
+  const current = { ...beforeArchive, supportsChatArchive: true };
   assert.ok(needsServiceUpgrade({ ...current, cli: { ...current.cli, update: 'next' } }));
   assert.ok(!needsServiceUpgrade(current));
   assert.ok(needsServiceUpgrade(current, true));

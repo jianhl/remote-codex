@@ -60,7 +60,7 @@ export function pictureSource(state: State, preview: Page | undefined, request: 
 export function markdownPictureQuery(state: State, preview: Page | undefined, request: Record<string, unknown>): Extract<Query, { type: 'image' | 'entryImage' }> {
   const { page, turn, entry, index, source } = markdownRef(state, preview, request);
   const clicked = request.clicked === true;
-  if (state.supportsRecordedImages && (clicked || !sameProject(page, state)))
+  if (entry.archived || state.supportsRecordedImages && (clicked || !sameProject(page, state)))
     return { type: 'entryImage', threadId: page.threadId!, turnId: turn.id, entryId: entry.id, index, markdown: { source, clicked } };
   return { type: 'image', source, cwd: page.cwd, project: state.workspace?.id };
 }

@@ -29,7 +29,7 @@ function localPath(root: string, source: string) {
 }
 
 /** 只接受能识别的栅格文件签名，排除 HTML 和 SVG。 */
-function imageType(bytes: Buffer) {
+export function imageType(bytes: Buffer) {
   const tag = (start: number, length: number) => bytes.toString('latin1', start, start + length);
   if (tag(0, 8) === '\x89PNG\r\n\x1a\n') return 'image/png';
   if (tag(0, 3) === '\xff\xd8\xff') return 'image/jpeg';

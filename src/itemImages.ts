@@ -10,7 +10,7 @@ const parse = createMarkdown();
 type ItemImage =
   | { kind: 'file'; name: string; source: string }
   | { kind: 'inline'; name: string; data: string; mime?: string }
-  | { kind: 'generated'; name: string; source?: string; data?: string };
+  | { kind: 'saved'; name: string; source?: string; data?: string; index: number };
 
 function fileImage(path: unknown) {
   if (typeof path !== 'string' || !path || path.length > 8192 || /[\x00-\x1f]/.test(path)) return;
@@ -26,12 +26,14 @@ function fileImage(path: unknown) {
 function contentImages(contents: unknown, user: boolean) {
   const images: ItemImage[] = [];
   if (!Array.isArray(contents)) return images;
-  for (const value of contents) {
+  for (const [index, value] of contents.entries()) {
     if (!value || typeof value !== 'object') continue;
     const item = value as Record<string, unknown>;
     if (user && item.type === 'localImage') {
       const file = fileImage(item.path);
       if (file) images.push({ kind: 'file', ...file });
+    } else if (user && item.type === 'image' && (item.imageRef || item.fileId)) {
+      images.push({ kind: 'saved', name: '上传图片', index });
     } else if (!user && item.type === 'image' && typeof item.data === 'string' && typeof item.mimeType === 'string') {
       if (/^image\/(png|jpeg|gif|webp)$/i.test(item.mimeType))
         images.push({ kind: 'inline', name: '工具图片', data: item.data, mime: item.mimeType });
@@ -41,7 +43,6 @@ function contentImages(contents: unknown, user: boolean) {
       if (typeof url === 'string' && /^data:image\/(png|jpeg|gif|webp);base64,/i.test(url))
         images.push({ kind: 'inline', name: user ? '上传图片' : '工具图片', data: url });
     }
-    if (images.length === 16) break;
   }
   return images;
 }
@@ -56,7 +57,7 @@ function itemImages(item: WireItem): ItemImage[] {
       const file = fileImage(item.savedPath);
       const data = typeof item.result === 'string' && item.result ? item.result : undefined;
       return file || data || item.status === 'completed'
-        ? [{ kind: 'generated', name: file?.name ?? '生成图片', source: file?.source, data }] : [];
+        ? [{ kind: 'saved', index: 0, name: file?.name ?? '生成图片', source: file?.source, data }] : [];
     }
     case 'userMessage': return contentImages(item.content, true);
     case 'mcpToolCall': return contentImages(item.result && typeof item.result === 'object' ? item.result.content : undefined, false);
@@ -87,20 +88,26 @@ export async function readLegacyItem(executable: string, cwd: string, query: Ima
 
 /** 根据已校验的会话和条目读取图片。大块 base64 不随任务快照广播。 */
 export async function readEntryImage(rpc: Rpc, query: ImageQuery, cwd: string, roots: readonly string[] = [cwd]) {
-  const { threadId, turnId, entryId, index } = query;
+  const { threadId, turnId, entryId } = query;
   const { data } = await rpc.request<{ data: { turnId: string; item: WireItem }[] }>('thread/items/read',
     { threadId, turnId, itemIds: [entryId], deferImages: false });
   const item = data.find(row => row.turnId === turnId && row.item.id === entryId)?.item;
+  if (!item) throw new Error('找不到图片记录，请刷新会话后重试');
+  return readItemImage(rpc, item, query, cwd, roots);
+}
+
+export async function readItemImage(rpc: Rpc, item: WireItem, query: ImageQuery, cwd: string, roots: readonly string[]) {
+  const { threadId, turnId, entryId, index } = query;
   if (query.markdown) {
-    if (!item?.text || (item.type !== 'agentMessage' && item.type !== 'plan'))
+    if (!item.text || (item.type !== 'agentMessage' && item.type !== 'plan'))
       throw new Error('找不到原消息中的图片');
     const source = parse(item.text).pictures[index]?.source;
     if (!source || source !== query.markdown.source) throw new Error('图片引用已变化，请重新打开会话');
     // Markdown 是非可信文本。被动渲染不能触发对工程外文件的读取。
     return query.markdown.clicked ? readRecordedImage(cwd, source, roots) : readProjectImage(cwd, source, roots);
   }
-  const image = item && itemImages(item)[index];
-  if (!item || !image) throw new Error('找不到图片记录，请刷新会话后重试');
+  const image = itemImages(item)[index];
+  if (!image) throw new Error('找不到图片记录，请刷新会话后重试');
   if (image.kind === 'file') {
     if (item.type === 'imageView' && item.path) {
       const saved = await savedView(rpc, threadId, turnId, entryId, item.path).catch(() => undefined);
@@ -118,8 +125,8 @@ export async function readEntryImage(rpc: Rpc, query: ImageQuery, cwd: string, r
     }
   }
   const { result, url } = await rpc.request<{ result?: string; url?: string }>('thread/images/read',
-    { threadId, turnId, itemId: entryId, index: 0 });
+    { threadId, turnId, itemId: entryId, index: image.index });
   if (result) return inlineImage(result);
   if (url?.startsWith('data:image/')) return inlineImage(url);
-  throw new Error('生成图片尚未保存或已不可用');
+  throw new Error('图片尚未保存或已不可用');
 }

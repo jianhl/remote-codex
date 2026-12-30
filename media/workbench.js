@@ -360,7 +360,7 @@ function changeCounts(plus, minus) {
   wrap.append(element('small', '+' + plus, 'completed'), element('small', '−' + minus, 'failed'));
   return wrap;
 }
-function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd, workspace }, preview, expanded) {
+function changeRow({ turnId, entryId, index, change, status, archived }, { threadId, cwd, workspace }, preview, expanded) {
   const row = element('details', undefined, 'change operation');
   const target = destination(change);
   const path = target === change.path ? change.path : change.path + ' → ' + target;
@@ -376,7 +376,7 @@ function changeRow({ turnId, entryId, index, change, status }, { threadId, cwd, 
   }
   // 优先显示文件名，完整路径仍可悬停查看，长路径不能撑宽侧栏。
   const name = target.split(/[\\/]/).at(-1);
-  const unavailable = (workspace?.id ?? cwd) !== currentProject() ? '请在所属工程打开文件'
+  const unavailable = archived ? '导入的文件变更仅供阅览' : (workspace?.id ?? cwd) !== currentProject() ? '请在所属工程打开文件'
     : status === 'completed' && change.kind?.type === 'delete' ? '文件已删除'
     : status !== 'completed' && change.kind?.type === 'add' ? '新增文件尚未写入工程' : '';
   const actions = element('span', undefined, 'file-actions');
@@ -529,6 +529,11 @@ function displayEntry(e, task, previewContext, expanded) {
   if (gallery && e.kind === 'tool') {
     const box = element('div', undefined, 'image-step');
     box.append(element('small', e.text), gallery);
+    if (e.output) {
+      const key = keyFor(e);
+      box.append(disclosure('operation', key, element('summary', '工具详情'), expanded.has(key),
+        details => details.append(element('pre', e.output))));
+    }
     return box;
   }
   if (['command', 'tool'].includes(e.kind)) {
@@ -537,6 +542,8 @@ function displayEntry(e, task, previewContext, expanded) {
     summary.append(element('b', e.kind === 'command' ? '运行' : '调用'), element('code', e.text),
       element('small', words[e.status] ?? e.status, e.status === 'failed' ? 'failed' : ''));
     return disclosure('operation', key, summary, expanded.has(key), box => {
+      const info = [e.cwd, e.exitCode != null && '退出码 ' + e.exitCode, e.durationMs != null && e.durationMs + ' ms'];
+      if (info.some(Boolean)) box.append(element('small', info.filter(Boolean).join(' · ')));
       box.append(element('pre', [e.text, e.output].filter(Boolean).join('\n')));
     });
   }
@@ -591,8 +598,8 @@ function chatRow(row, choice, fromHistory = false, running) {
     remove.setAttribute('aria-haspopup', 'dialog');
     item.append(remove);
   }
-  if (state?.ready && (fromHistory ? homeChatTransfer : state.supportsChatTransfer)) {
-    const download = tool('download', '导出聊天', () => send({ type: 'exportChat', threadId: row.id, fromHistory }));
+  if (state?.ready && (fromHistory ? homeChatTransfer : state.supportsChatArchive)) {
+    const download = tool('download', '导出完整聊天（含执行记录和图片）', () => send({ type: 'exportChat', threadId: row.id, fromHistory }));
     download.className = 'export-chat';
     download.setAttribute('aria-label', '导出聊天 · ' + row.title);
     item.append(download);
@@ -738,6 +745,18 @@ function historyButton(page, label, action) {
   return wrap;
 }
 
+function completeEntries(block, task, source) {
+  const page = source.entryPage(task.id);
+  if (!state.supportsHistoryPages || !task.earlierEntries || page?.next === null) return false;
+  if (!page) source.loadEntries(task);
+  if (page?.error) block.append(historyButton(page, '重试', () => {
+    source.loadEntries(task);
+    block.querySelector('.history-page')?.replaceWith(element('small', '正在读取执行记录…'));
+  }));
+  else block.append(element('small', '正在读取执行记录…'));
+  return true;
+}
+
 function taskTitle(task) {
   return task.title || task.entries.find(e => e.kind === 'user')?.text.trim().slice(0, 120)
     || task.entries.find(e => e.kind === 'assistant')?.text.trim().slice(0, 120) || '任务记录';
@@ -821,11 +840,9 @@ function renderTurn(block, task, status, older, expanded, collapsed) {
   process.dataset.key = key;
   const seconds = Math.round((task.durationMs || 0) / 1000);
   const duration = seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒' : seconds + ' 秒';
-  const page = history.entryPage(task.id);
-  const more = state.supportsHistoryPages && task.earlierEntries && page?.next !== null;
   const heading = task.status === 'completed' ? seconds ? '已工作 ' + duration : '执行记录' : status;
-  process.append(element('summary', heading + (more ? ' · 有更早记录' : ''), live ? 'inProgress' : undefined));
-  if (more) process.append(historyButton(page, '加载本轮更早的记录', () => history.loadEntries(task)));
+  process.append(element('summary', heading, live ? 'inProgress' : undefined));
+  const more = completeEntries(process, task, history);
   for (const step of task.plan ?? []) process.append(element('p', (step.status === 'completed' ? '✓ ' : '○ ') + step.step));
   const final = [];
   const supplements = new Map();
@@ -947,6 +964,7 @@ window.addEventListener('message', ({ data }) => {
   if ((data.type === 'chatHistory' || data.type === 'page') && data.rows && deleted.size)
     data.rows = data.rows.filter(row => !deleted.has(row.id));
   if (data.type === 'renameResult') return rename.receive(data);
+  if (data.type === 'entryHistory' && data.preview) return previewHistory.receive(data);
   if (data.type === 'turnHistory' || data.type === 'entryHistory') return history.receive(data);
   if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
   if (data.type === 'approvalCancelled') {
@@ -969,7 +987,7 @@ window.addEventListener('message', ({ data }) => {
     const previousRename = state?.lastRename;
     state = data.state;
     visiting = !!data.visiting;
-    homeChatTransfer = visiting ? !!data.homeChatTransfer : !!state?.supportsChatTransfer;
+    homeChatTransfer = visiting ? !!data.homeChatTransfer : !!state?.supportsChatArchive;
     homeThreadDelete = visiting ? !!data.homeThreadDelete : !!state?.supportsThreadDelete;
     homeRunning = data.homeRunning ?? [];
     if (!state?.ready) chatHistory.close();
@@ -1269,6 +1287,11 @@ function listRows() {
   if (!list.childElementCount) list.append(element('p', matches ? '当前列表中没有匹配的会话。' : '此工程暂无会话。'));
 }
 
+let previewPage;
+const previewHistory = executionHistory(data => send({ ...data, preview: true }), () => {
+  if (library.open && !reading && previewPage?.threadId === selected) renderPreview(previewPage, true);
+});
+
 function libraryAnswer(answer) {
   if (!library.open) return;
   if (answer.type === 'projects') {
@@ -1301,15 +1324,24 @@ function libraryAnswer(answer) {
   reading = false;
   verified = true;
   older = answer.next;
+  previewPage = answer;
+  previewHistory.update(undefined);
+  previewHistory.update({ ...answer, ready: true, supportsHistoryPages: state.supportsHistoryPages }, viewed);
+  renderPreview(answer, false);
+}
+
+function renderPreview(answer, refresh) {
   const preview = $('preview');
+  const top = refresh ? preview.scrollTop : 0;
+  const expanded = new Set(refresh ? [...preview.querySelectorAll('details[open]')].map(row => row.dataset.key) : []);
+  const tasks = previewHistory.tasks(answer.tasks);
   preview.replaceChildren(element('small', answer.threadId));
   if (!answer.tasks.length) preview.append(element('p', '该会话暂无任务。'));
-  const expanded = new Set();
-  for (const task of answer.tasks) {
+  for (const task of tasks) {
     const status = words[task.status] ?? task.status;
     const populate = block => {
-      const group = fileChanges(task, answer, true);
-      if (task.earlierEntries) block.append(element('small', '打开会话可加载本轮更早的记录'));
+      const group = fileChanges(task, answer, true, expanded);
+      completeEntries(block, task, previewHistory);
       for (const e of steps(task.entries)) {
         if (e.kind !== 'files') block.append(displayEntry(e, undefined, {
           threadId: answer.threadId, turnId: task.id, preview: true,
@@ -1318,7 +1350,7 @@ function libraryAnswer(answer) {
       }
       if (task.error) block.append(element('p', task.error, 'error'));
     };
-    if (task !== answer.tasks.at(-1)) preview.append(turnCard(task, status, expanded, populate));
+    if (task !== tasks.at(-1)) preview.append(turnCard(task, status, expanded, populate));
     else {
       const block = element('section', undefined, 'turn');
       populate(block);
@@ -1326,7 +1358,7 @@ function libraryAnswer(answer) {
       preview.append(block);
     }
   }
-  preview.scrollTop = 0;
+  preview.scrollTop = top;
   pictures.collect();
 }
 

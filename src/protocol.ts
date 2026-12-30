@@ -66,6 +66,7 @@ export type Action =
   | { type: 'rename'; threadId: string; name: string }
   | { type: 'deleteChat'; threadId: string }
   | { type: 'importChat'; chat: ChatTranscript }
+  | { type: 'importArchive'; transfer: string }
   | { type: 'refreshTitle'; threadId: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
@@ -89,8 +90,10 @@ export type Query =
   | { type: 'browse'; cursor: string | null; project?: string; find?: string; all?: boolean }
   | { type: 'locate'; threadId: string }
   | { type: 'exportChat'; threadId: string }
+  | { type: 'exportArchive'; threadId: string; external?: string[] }
+  | { type: 'archiveChunk'; transfer: string; offset: number; data?: string; size?: number }
   | { type: 'turnHistory'; threadId: string; cursor: string | null }
-  | { type: 'entryHistory'; threadId: string; turnId: string; before?: string; cursor: string | null }
+  | { type: 'entryHistory'; threadId: string; turnId: string; before?: string; cursor: string | null; preview?: boolean }
   | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
 export interface Project {
   id?: string;
@@ -140,6 +143,8 @@ export type Answer =
   | { type: 'page'; cwd: string; project?: string; all?: boolean; rows: Summary[]; next: string | null }
   | { type: 'locate'; cwd: string; workspace?: WorkspaceScope; threadId: string; title?: string }
   | { type: 'exportChat'; threadId: string; chat: ChatTranscript }
+  | { type: 'exportArchive'; threadId: string; transfer: string; size: number; missing: number; external: string[] }
+  | { type: 'archiveChunk'; data?: string }
   | { type: 'turnHistory'; threadId: string; tasks: Task[]; next: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
   | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
@@ -149,6 +154,12 @@ const validId = (id: unknown) => typeof id === 'string' && id.length > 0 && id.l
 export function validQuery(value: unknown): value is Query {
   if (!value || typeof value !== 'object') return false;
   const q = value as Query;
+  if (q.type === 'exportArchive') return validId(q.threadId) && (q.external === undefined ||
+    Array.isArray(q.external) && q.external.every(source => typeof source === 'string' && source.length <= 8192));
+  if (q.type === 'archiveChunk') return validId(q.transfer) && Number.isSafeInteger(q.offset) &&
+    q.offset >= 0 && q.offset < archiveLimit && (q.data === undefined ? q.size === undefined :
+      typeof q.data === 'string' && q.data.length > 0 && q.data.length <= archiveChunk * 4 / 3 &&
+      Number.isSafeInteger(q.size) && q.size! > q.offset && q.size! <= archiveLimit);
   if (q.type === 'models' || q.type === 'usage') return true;
   if (q.type === 'plugins' || q.type === 'apps')
     return q.threadId === null || typeof q.threadId === 'string' && !!q.threadId && q.threadId.length <= 256;
@@ -157,14 +168,14 @@ export function validQuery(value: unknown): value is Query {
   if (q.type === 'image') return typeof q.source === 'string' && !!q.source && q.source.length <= 8192 &&
     (q.project === undefined || typeof q.project === 'string') && validRoot(q.cwd);
   if (q.type === 'entryImage') return [q.threadId, q.turnId, q.entryId].every(validId) &&
-    Number.isSafeInteger(q.index) && q.index >= 0 && (q.markdown === undefined ? q.index < 16 :
+    Number.isSafeInteger(q.index) && q.index >= 0 && (q.markdown === undefined ? q.index < 10000 :
       !!q.markdown && typeof q.markdown.clicked === 'boolean' && typeof q.markdown.source === 'string' &&
       !!q.markdown.source && q.markdown.source.length <= 8192);
   if (q.type === 'changeText') return validPath(q.path) && validRoot(q.root);
   if (q.type === 'turnHistory' || q.type === 'entryHistory') {
     if (!validId(q.threadId) || (q.cursor !== null && (typeof q.cursor !== 'string' || q.cursor.length > 4096)))
       return false;
-    return q.type === 'turnHistory' || validId(q.turnId) && (q.before === undefined || validId(q.before));
+    return q.type === 'turnHistory' || validId(q.turnId) && (q.preview === undefined || typeof q.preview === 'boolean') && (q.before === undefined || validId(q.before));
   }
   if (q.type === 'locate' || q.type === 'exportChat') return validId(q.threadId);
   if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
@@ -186,6 +197,8 @@ export interface FileChange {
 
 export interface Entry {
   id: string;
+  archived?: true;
+  cwd?: string; exitCode?: number; durationMs?: number;
   clientId?: string;
   startedAtMs?: number;
   kind: 'user' | 'assistant' | 'command' | 'files' | 'plan' | 'tool';
@@ -286,6 +299,7 @@ export interface State {
   supportsThreadRename?: boolean;
   supportsThreadDelete?: boolean;
   supportsChatTransfer?: boolean;
+  supportsChatArchive?: boolean;
   threadTitle?: string;
   // 让查看其他会话的窗口更新已经打开的列表，无需重新读取所有分页。
   lastRename?: { id: string; title: string };
@@ -339,7 +353,7 @@ export function needsServiceUpgrade(s: State, mapped = false) {
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
     || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
     || !s.supportsCrossProjectActivity || !s.supportsThreadRename || !s.supportsThreadDelete
-    || !s.supportsChatTransfer || !validAccess(s.workspaceAccess)
+    || !s.supportsChatTransfer || !s.supportsChatArchive || !validAccess(s.workspaceAccess)
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
@@ -384,6 +398,8 @@ function validSubmission({ text, attachments }: Submission) {
   });
 }
 
+export const archiveLimit = 256 * 1024 * 1024;
+export const archiveChunk = 1536 * 1024;
 export const chatFileLimit = 4 * 1024 * 1024;
 export const threadTitleLimit = 160;
 export function validThreadName(name: unknown): name is string {
@@ -446,6 +462,7 @@ export function validAction(value: unknown): value is Action {
         && x.length <= 8000) && a.answers.join('').length <= 32000);
     case 'rename': return validId(a.threadId) && validThreadName(a.name);
     case 'workspaceAccess': return validAccess(a.access);
+    case 'importArchive': return validId(a.transfer);
     case 'importChat': return validChat(a.chat);
     case 'deleteChat':
     case 'refreshTitle':

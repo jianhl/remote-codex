@@ -804,7 +804,7 @@ test('打开历史和发送失败不改变提交索引，冷启动仍能恢复�
   deepEqual(next.state.history, original);
 });
 
-test('文件补丁增量替换占位项，最终事件不产生重复记录，截断后不会批准', async t => {
+test('文件补丁增量替换占位项，最终事件不产生重复记录，超大补丁保留原文但不会批准', async t => {
   const { start, session, s, replies } = setup(t);
   await start();
   const item = { type: 'fileChange', id: ref.itemId, status: 'inProgress' };
@@ -1161,7 +1161,7 @@ test('执行历史按服务端游标和条目锚点向前翻页，保留整页�
     if (method === 'thread/items/list') {
       const cursor = (params as { cursor: unknown }).cursor;
       deepEqual(params, { threadId: 't1', turnId: 'long', sortDirection: 'desc', limit: 10,
-        cursor: cursor === 'more' ? 'more' : { type: 'item', itemId: 'cmd-5' } });
+        cursor: cursor === 'more' ? 'more' : { type: 'item', itemId: 'cmd-7' } });
       return { data: [
         { turnId: 'other', item: older.items[0] },
         { turnId: 'long', item: long.items[5] },
@@ -1179,14 +1179,14 @@ test('执行历史按服务端游标和条目锚点向前翻页，保留整页�
   equal(s.historyCursor, 'opaque');
   equal(s.tasks[0].title, '长时间构建');
   equal(s.tasks[0].earlierEntries, true);
-  equal(s.tasks[0].entries[0].id, 'cmd-5');
+  equal(s.tasks[0].entries[0].id, 'cmd-7');
   const before = JSON.stringify(s);
   const turnPage = await restored.query({ type: 'turnHistory', threadId: 't1', cursor: s.historyCursor! });
   ok(turnPage.type === 'turnHistory');
   deepEqual(turnPage.tasks.map(task => task.id), ['older', 'long']);
   equal(turnPage.tasks[1].earlierEntries, true);
   equal(turnPage.next, 'more');
-  const query = { type: 'entryHistory', threadId: 't1', turnId: 'long', before: 'cmd-5', cursor: null } as const;
+  const query = { type: 'entryHistory', threadId: 't1', turnId: 'long', before: 'cmd-7', cursor: null } as const;
   const itemPage = await restored.query(query);
   ok(itemPage.type === 'entryHistory');
   deepEqual(itemPage.entries.map(e => e.id), ['cmd-3', 'cmd-4']);

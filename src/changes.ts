@@ -27,7 +27,7 @@ export function changesOf(entry: Entry): FileChange[] {
 /** 对比请求只引用已有的事件，浏览器和宿主各自由同一批记录生成索引。 */
 export function editsIn(task: Task) {
   return task.entries.flatMap(entry => changesOf(entry).map((change, index) => ({
-    turnId: task.id, entryId: entry.id, index, change, status: entry.status,
+    turnId: task.id, entryId: entry.id, index, change, status: entry.status, ...(entry.archived && { archived: true }),
   })));
 }
 export type Edit = ReturnType<typeof editsIn>[number];

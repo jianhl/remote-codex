@@ -365,7 +365,7 @@ def run(page):
     assert calls()[-1] == {**expected, "entryId": "two", "index": 1}
     header.press("Control+Enter")
     assert calls()[-1] == {k: v for k, v in expected.items() if k not in ["entryId", "index"]}
-    send({**sample, "state": {**sample["state"], "threadId": "another"}})
+    send({**sample, "state": {**sample["state"], "threadId": "another", "supportsHistoryPages": True}})
     expect(row).to_be_hidden()
     page.locator("#project").click()
     send({"type": "page", "cwd": FOLDER, "next": None, "rows": [
@@ -377,7 +377,16 @@ def run(page):
     expect(page.locator("#sessions button")).to_have_count(1)
     expect(page.locator("#sessions")).not_to_contain_text("快速列表")
     page.locator("#sessions button").click()
-    send({"type": "preview", "cwd": FOLDER, "threadId": "thread", "tasks": [task], "next": None})
+    send({"type": "preview", "cwd": FOLDER, "threadId": "thread", "tasks": [{**task, "earlierEntries": True}], "next": None})
+    req = page.evaluate("packets.at(-1)")
+    assert req['type'] == 'entryHistory' and req['preview'] and req['threadId'] == 'thread'
+    send({**req, 'error': '读取超时'})
+    page.locator('#preview .history-page button').click()
+    retry = page.evaluate("packets.at(-1)")
+    assert retry['requestId'] != req['requestId']
+    send({**retry, 'entries': [{'id': 'first', 'kind': 'user', 'text': '预览开头'}], 'next': None})
+    expect(page.locator('#preview')).to_contain_text('预览开头')
+    expect(page.locator('#timeline')).not_to_contain_text('预览开头')
     expect(page.locator("#preview .change").first).to_be_hidden()
     page.locator("#preview .changes > summary").click()
     page.locator("#preview .change > summary").first.dblclick()
@@ -517,7 +526,7 @@ def rename_chats(page, send, measure):
     expect(current).to_be_disabled()
     row = {'id': 'live', 'title': '核对发布记录', 'updated': 1000}
     other = {'id': 'elsewhere', 'title': '生产环境日志', 'updated': 2000, 'project': '/other', 'activity': {}}
-    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsChatTransfer': True, 'supportsThreadDelete': True,
+    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsChatArchive': True, 'supportsThreadDelete': True,
              'supportsSteer': True, 'threadId': 'live',
              'threadTitle': row['title'], 'turnId': 'running', 'running': [row],
              'tasks': [{'id': 'running', 'status': 'inProgress', 'entries': [
@@ -1055,16 +1064,24 @@ def execution_history(page, send, measure, widths):
     assert page.locator('#scroll').evaluate('el => el.scrollTop') == 0
     card = turns.nth(1)
     card.locator(':scope > summary').click()
-    card.locator('.history-page button').click()
+    expect(card).to_contain_text('正在读取执行记录')
+    expect(card.locator('.history-page button')).to_have_count(0)
     req = last()
     assert (req['type'], req['turnId'], req['before'], req['cursor']) == ('entryHistory', '2', '3', None)
     send({**req, 'entries': [], 'next': 'older-items'})
     req = last()
     assert req['cursor'] == 'older-items'
-    send({**req, 'entries': [message('q', 'user', '完整的早期提问'), command(1), command(2)], 'next': None})
+    send({**req, 'entries': [command(2)], 'next': 'first-items'})
+    req = last()
+    assert req['cursor'] == 'first-items'
+    send({**req, 'entries': [message('q', 'user', '完整的早期提问'), command(1)], 'next': None})
     expect(card.locator('.user')).to_contain_text('完整的早期提问')
     expect(card.locator('.history-page')).to_have_count(0)
     expect(card.locator('.commands > summary')).to_contain_text('已运行 3 条命令')
+    card.locator(':scope > summary').click()
+    card.locator(':scope > summary').click()
+    expect(card.locator('.user')).to_contain_text('完整的早期提问')
+    assert last() == req
     card.locator('.commands > summary').click()
     card.locator('.operation > summary').first.click()
     send(live)

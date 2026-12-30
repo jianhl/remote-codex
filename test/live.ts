@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { downloadArchive } from '../src/archiveTransfer';
+import { unpackArchive } from '../src/chatArchive';
 import { Client } from '../src/client';
 import { decodeChat, encodeChat } from '../src/chatFile';
 import { projectPaths } from '../src/paths';
@@ -130,6 +132,13 @@ async function main() {
     assert.ok(prior?.type === 'entryHistory');
     assert.deepEqual(prior.entries.map(e => e.id), saved.entries.slice(0, -1).map(e => e.id));
     assert.ok(prior.entries.some(e => e.kind === 'command' && e.status === 'completed'));
+    const savedArchive = await b.send({ type: 'exportArchive', threadId: second });
+    assert.ok(savedArchive?.type === 'exportArchive');
+    const full = unpackArchive(await downloadArchive(b, savedArchive));
+    const command = full.turns.at(-1)?.entries.find(e => e.kind === 'command');
+    assert.ok(command && command.text.includes('remote-codex-approved'));
+    assert.equal(command.status, 'completed');
+    assert.equal(command.exitCode, 0);
     await assert.rejects(a.send({ type: 'turnHistory', threadId: second, cursor: null }), /会话已切换/);
     console.log('真实 CLI 按条目加载更早的命令，排除锚点且不能读取另一窗口的会话');
 

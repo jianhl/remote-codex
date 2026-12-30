@@ -240,7 +240,7 @@ export class Approvals {
       }
       case 'item/fileChange/requestApproval':
         a.title = '修改文件';
-        a.detail = item?.kind === 'files' && item.output && !item.output.startsWith('…（前文已折叠）')
+        a.detail = item?.kind === 'files' && item.output && item.output.length <= 48000 && !item.output.startsWith('…（前文已折叠）')
           ? [p.grantRoot, item.output].filter(Boolean).join('\n') : '';
         break;
       case 'item/permissions/requestApproval':

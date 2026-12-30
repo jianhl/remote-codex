@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -258,6 +258,7 @@
     "test:ui": "npm run build && python3 test/webview.py",
     "test:desktop": "node --import tsx test/desktop.ts",
     "test:shared": "npm run build && node --import tsx test/shared.ts",
+    "test:archive": "npm run build && node --import tsx test/archive.ts",
     "test:live": "npm run build && node --import tsx test/live.ts",
     "test:idle": "npm run build && node --import tsx test/idle.ts",
     "test:upgrade": "npm run build && node --import tsx test/upgrade.ts",
