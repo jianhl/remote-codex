@@ -138,7 +138,7 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
         close();
         open(row);
       }, true);
-      if (focus === row.id) restore = item.querySelector(focused.matches('.rename-chat') ? '.rename-chat' : '.recent');
+      if (focus === row.id) restore = item.children[[...focused.parentElement.children].indexOf(focused)];
       fragment.append(item);
     }
     list.replaceChildren(fragment);
@@ -193,6 +193,7 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
   }
 
   trigger.onclick = byId('activeChats').onclick = toggle;
+  byId('importChat').onclick = () => send('importChat');
   tabs.forEach((tab, index) => {
     tab.onclick = () => {
       if (all !== (index === 1)) select(index);

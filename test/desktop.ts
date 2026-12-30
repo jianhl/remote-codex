@@ -119,6 +119,7 @@ async function main() {
     const legacy = '/home/demo/.remote-codex/official/codex';
     const custom = '/custom/bin/codex';
     writeFileSync(join(data, 'settings.json'), JSON.stringify({
+      ...(history && { 'files.simpleDialog.enable': true }),
       ...(terminal && { 'chatgpt.cliExecutable': mode === 'ssh' ? custom : legacy, 'chatgpt.openOnStartup': false }),
       ...(process.argv[3] === 'inline' && { 'diffEditor.renderSideBySide': false }),
       ...(process.argv[3] === 'narrow' && { 'diffEditor.renderSideBySideInlineBreakpoint': 5000 }),

@@ -247,6 +247,44 @@ async function run() {
       assert.equal(await frame.locator('#recent').getByText(otherTitle).count(), 0);
       assert.equal(count(), original);
       console.log(mode, '真实 VS Code 重命名当前及跨工作区聊天、原面板直接打开、继续执行、切回和草稿隔离通过');
+      if (mode === 'wsl') {
+        assert.equal(await frame.locator('#mode').innerText(), '帮我批准');
+        await frame.locator('#mode').click();
+        await frame.locator('#options [data-access=ask]').click();
+        await prompt.fill('保留新聊天草稿');
+        await history.click();
+        await tabs.getByText('全部工作区').click();
+        const row = frame.locator('#quickList .chat-row').filter({ hasText: otherTitle });
+        const picker = page.locator('.quick-input-widget:visible input').first();
+        const path = join(root, '导出工作区.md');
+        await row.hover();
+        await row.locator('.export-chat').click();
+        await picker.waitFor();
+        assert.ok((await picker.inputValue()).endsWith(otherTitle + '.md'));
+        await picker.fill(path);
+        await picker.press('Enter');
+        await wait(() => existsSync(path) && readFileSync(path, 'utf8').includes('原工作区收到新消息'), '导出 Markdown');
+        assert.equal(await prompt.inputValue(), '保留新聊天草稿');
+        const upload = frame.locator('#importChat');
+        await upload.click();
+        await picker.waitFor();
+        await picker.press('Escape');
+        assert.equal(await prompt.inputValue(), '保留新聊天草稿');
+        await upload.click();
+        await picker.waitFor();
+        await picker.fill(path);
+        await picker.press('Enter');
+        await frame.locator('#quick').waitFor({ state: 'hidden' });
+        await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor();
+        assert.equal(await frame.locator('#mode').innerText(), '请求批准');
+        await frame.locator('#new').click();
+        await wait(async () => (await prompt.inputValue()) === '保留新聊天草稿', '导入后原草稿仍保留');
+        assert.equal(await frame.locator('#mode').innerText(), '请求批准');
+        await history.click();
+        await rows.filter({ hasText: otherTitle }).waitFor();
+        assert.equal(await rows.count(), 2);
+        console.log(mode, '默认 Markdown 跨工作区导出、取消选择、导入新会话、切回草稿和工作区审批方式通过');
+      }
       return;
     }
     if (scenario === 'context') {
@@ -393,7 +431,7 @@ async function run() {
     assert.ok((await frame.locator('#connection').innerText()).includes(mode === 'ssh' ? 'SSH' : 'WSL'));
     const model = frame.locator('#model');
     const access = frame.locator('#mode');
-    if (scenario === 'fresh') assert.equal(await access.innerText(), '跟随 Codex');
+    if (scenario === 'fresh') assert.equal(await access.innerText(), '帮我批准');
     await access.click();
     await frame.locator('#options').waitFor();
     assert.equal(await frame.locator('#options [data-access]:visible:enabled').count(), 3);
@@ -499,7 +537,7 @@ async function run() {
     await wait(async () => (await model.innerText()).includes('高'), '运行中选择高强度');
     await frame.locator('#new').click();
     await frame.locator('#interrupt').waitFor({ state: 'hidden' });
-    assert.equal(await access.innerText(), '跟随 Codex');
+    assert.equal(await access.innerText(), '请求批准');
     await submit('第二条会话独立运行');
     const pending = frame.locator('#otherRequest');
     await pending.waitFor();

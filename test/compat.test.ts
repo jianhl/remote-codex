@@ -11,14 +11,15 @@ import { accessFrom, startOptions } from '../src/settings';
 import { validAction, type State, type Id } from '../src/protocol';
 import { elicitation, formResult } from '../src/elicitation';
 
-test('启动顺序、MCP 表单能力和权限配置匹配目标 CLI，默认不覆盖执行端配置', () => {
+test('启动顺序、MCP 表单能力和权限配置匹配目标 CLI，默认使用帮我批准', () => {
   const expected = ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true', 'app-server'];
   assert.deepEqual(appServerArgs(), expected);
   assert.deepEqual(appServerArgs(true), [...expected, '--analytics-default-enabled']);
   assert.deepEqual(clientCapabilities.extensions, { 'openai/elicitation': { form: {} } });
   assert.equal(clientCapabilities.mcpServerOpenaiFormElicitation, true);
   assert.equal(clientCapabilities.requestAttestation, false);
-  assert.deepEqual(startOptions('/x', {}), { cwd: '/x', threadSource: 'user' });
+  assert.deepEqual(startOptions('/x', {}), { cwd: '/x', threadSource: 'user',
+    permissions: ':workspace', runtimeWorkspaceRoots: ['/x'], approvalsReviewer: 'auto_review', approvalPolicy: 'on-request' });
   assert.deepEqual(startOptions('/x', { access: 'ask', model: 'm' }), { cwd: '/x', threadSource: 'user', model: 'm',
     permissions: ':workspace', runtimeWorkspaceRoots: ['/x'], approvalsReviewer: 'user', approvalPolicy: 'on-request' });
   assert.equal(accessFrom({ sandbox: { type: 'workspaceWrite' }, activePermissionProfile: { id: 'team' },

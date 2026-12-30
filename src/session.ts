@@ -3,16 +3,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { additionalContext } from './ideContext';
+import { exportChat, importChat } from './chatTransfer';
 import { Approvals } from './approvals';
 import { Replies } from './replies';
 import { Additions, files } from './additions';
-import { accessFrom, applySettings, modelOptions, selection, startOptions, turnOptions, updateSettings } from './settings';
+import { accessFrom, applySettings, modelOptions, permissionOptions, selection, startOptions, turnOptions, updateSettings } from './settings';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { message, version, type Action, type Answer, type Entry, type Id, type Project, type Query,
+import { message, validAccess, version, type Access, type Action, type Answer, type Entry, type Id, type Project, type Query,
   type Presence, type RunningChat, type Settings, type State, type Summary, type Task } from './protocol';
 import { Client } from './client';
 import { projectPaths } from './paths';
-import type { Params, Rpc, WireAccess, WireItem, WireTurn } from './rpc';
+import type { Params, Rpc, ThreadResult, WireItem, WireTurn } from './rpc';
 import { History, isRemoteThread, submittedAt, threadSummary, threadTitle } from './history';
 import { historyFile, historyStamp, resolveLastTurn, writerNotice, writerPid } from './historySync';
 import { idleSeconds } from './idle';
@@ -22,16 +23,6 @@ import { readProjectImage } from './images';
 import { pictureReferences, readEntryImage } from './itemImages';
 import { workspaceText } from './comparison';
 import { resolveWorkspace, sameProject, workspaceOwners, type WorkspaceScope } from './workspace';
-
-interface ThreadResult extends WireAccess {
-  collaborationMode?: { mode: string } | null;
-  disabledPluginIds?: string[];
-  model: string;
-  reasoningEffort?: string | null;
-  serviceTier?: string | null;
-  thread: { id: string; cwd: string; source?: string; originator?: string | null; model?: string | null; reasoningEffort?: string | null;
-    name?: string | null; preview?: string; path?: string | null; status?: { type: string } };
-}
 
 interface ObservedHistory {
   file?: string;
@@ -145,6 +136,7 @@ function responseResumed(method: string, p: Params) {
  */
 export class Session {
   private active: State;
+  private workspaceAccess: Access = 'auto';
   get state() { return this.active; }
   private readonly views = new Map<object, State>();
   private readonly scopes = new Map<object, WorkspaceScope>();
@@ -223,12 +215,13 @@ export class Session {
       supportsAllChats: true,
       supportsCrossProjectActivity: true,
       supportsThreadRename: true,
+      supportsChatTransfer: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
       supportsWriterRecovery: true,
       supportsRecordedImages: true,
       supportsSharedLogin: true,
-      access: 'inherit', model: '', tasks: [], approvals: [], notice: '' };
+      access: this.workspaceAccess, model: '', tasks: [], approvals: [], notice: '' };
   }
 
   attach(client: object) { this.views.set(client, this.active); }
@@ -314,6 +307,8 @@ export class Session {
         pending: a && (a.questions ? 'question' : 'approval'), deadline: a?.deadline });
     }
     return { ...s, workspace, cwd: (s.threadId ? undefined : workspace?.roots[0]) ?? s.cwd,
+      workspaceAccess: this.workspaceAccess,
+      access: !s.threadId || s.historySnapshot ? this.workspaceAccess : s.access,
       notice: s.notice || this.retryNotices.get(s) || '',
       ready: this.active.ready, automaticApprovals: this.approvals.automatic,
       connections: this.views.size, running, lastRename: this.lastRename,
@@ -326,6 +321,7 @@ export class Session {
       const data = JSON.parse(readFileSync(index, 'utf8'));
       const matches = this.workspace ? data.workspace?.id === this.workspace.id : data.cwd === this.state.cwd;
       if (!matches || !Array.isArray(data.history)) throw new Error('项目绑定损坏或路径不匹配');
+      if (validAccess(data.workspaceAccess)) this.state.access = this.workspaceAccess = data.workspaceAccess;
       // 旧索引的时间可能是一次点击。保留归属关系，但绝不将这样的时间用作提交时间。
       this.state.history = data.submissionTimes ? data.history : data.history.map(({ id }: { id: string }) => ({ id, updated: 0 }));
       if (data.active) {
@@ -342,7 +338,7 @@ export class Session {
     this.state.ready = true;
   }
 
-  private save(s: State, submitted?: number) {
+  private save(s: State, submitted?: number, workspaceAccess = this.workspaceAccess) {
     const { cwd, threadId, history } = s;
     // 原地维护共享的提交索引。切换和修改设置不改变排序，追加只更新其所属线程。
     if (threadId && submitted) {
@@ -351,10 +347,11 @@ export class Session {
       // 工作区归属只在新建会话时登记。
       if (!this.workspace || i !== -1) history.unshift({ id: threadId, updated: submitted });
     }
-    const data = { cwd, workspace: this.workspace, active: this.active.threadId, submissionTimes: true, history };
+    const data = { cwd, workspace: this.workspace, workspaceAccess, active: this.active.threadId, submissionTimes: true, history };
     // 先写临时文件，再在同一文件系统内原子替换。索引里不另存对话、审批内容或密钥。
     writeFileSync(this.index + '.tmp', JSON.stringify(data), { mode: 0o600 });
     renameSync(this.index + '.tmp', this.index);
+    this.workspaceAccess = workspaceAccess;
   }
 
   private bind(s: State, result: ThreadResult, turns: WireTurn[], next: string | null = null) {
@@ -514,12 +511,14 @@ export class Session {
       }
       return { type: 'page', cwd: folder, project: this.project, all: true, rows, next: page.nextCursor };
     }
-    if (query.type === 'locate') {
+    if (query.type === 'locate' || query.type === 'exportChat') {
       // 仅根据已列出的 ID 重新核对实际归属。打开会话前不预读对话正文。
       const project = this.discovered.get(query.threadId) ??
         (this.state.history.some(row => row.id === query.threadId) ? this.project : undefined);
       if (!project) throw new Error('请刷新历史记录后重试。');
       const thread = await this.checkProject(query.threadId, project);
+      if (query.type === 'exportChat')
+        return { type: 'exportChat', threadId: thread.id, chat: await exportChat(this.rpc, thread.id, threadTitle(thread)) };
       const workspace = project === this.project ? scope : this.projects.get(project)?.workspace;
       return { type: 'locate', threadId: thread.id, cwd: thread.cwd, workspace };
     }
@@ -691,22 +690,22 @@ export class Session {
     if (current) this.changed(thread.id);
   }
 
-  private async openThread(id: string, s: State, scope = this.workspace, writing = false) {
+  private async openThread(id: string, s: State, scope = this.workspace, writeAccess?: Access) {
     // 快速切回时不得让旧的取消订阅落在新的 resume 之后。
     if (this.unsubscribing.has(id)) await this.unsubscribing.get(id);
     const thread = await this.checkProject(id);
     if (s.threadId && s.cwd !== thread.cwd) throw new Error('会话执行目录已改变，请重新打开。');
     // thread/resume 会取得独占写入权，只在写入时恢复。
-    if (!writing) {
+    if (!writeAccess) {
       const pid = s.writerConflict && await writerPid(this.rpc.codexHome, id);
       return this.readSnapshot(s, thread, pid ? followWriter(pid) : undefined);
     }
     this.loading = { id, events: [] };
     try {
       const result = await this.rpc.request<ThreadResult>('thread/resume',
-        // 只订阅既有线程，不把旧索引里记录的权限或模型写回 Codex。
-        { threadId: id, excludeTurns: true,
-          ...(scope && { runtimeWorkspaceRoots: scope.roots }) }).catch(error => {
+        // 历史快照首次取得写入权时使用工作区选择，仍以服务器返回的实际权限为准。
+        { threadId: id, excludeTurns: true, ...permissionOptions(writeAccess),
+          runtimeWorkspaceRoots: scope?.roots ?? [thread.cwd] }).catch(error => {
         if (!hasActiveWriter(error, id)) throw error;
         return undefined;
       });
@@ -733,6 +732,40 @@ export class Session {
   async act(action: Action, client?: object) {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
+    if (action.type === 'workspaceAccess') {
+      if (s.threadId) throw new Error('会话已切换，请重新选择审批方式。');
+      this.save(s, undefined, action.access);
+      s.access = action.access;
+      return;
+    }
+    if (action.type === 'importChat') {
+      const scope = this.scope(client);
+      const cwd = scope?.roots[0] ?? s.cwd;
+      const next = this.blank(cwd, s.codexPid, s.history);
+      const result = await importChat(this.rpc, action.chat, startOptions(cwd, { access: this.workspaceAccess }, scope?.roots));
+      const threadId = result.thread.id;
+      if (this.threads.has(threadId) || s.history.some(row => row.id === threadId))
+        throw new Error('返回的会话已存在，未覆盖原记录。');
+      // fork 成功后会话已经落盘。即使读取或改名失败，也要保留工作区归属，避免误入根目录的历史。
+      if (scope) {
+        next.history.unshift({ id: threadId, updated: Date.now() });
+        this.save(s);
+      }
+      try {
+        const turns = await this.turns(threadId);
+        if (!turns.data.length) throw new Error('执行端未返回对话轮次。');
+        this.bind(next, result, turns.data, turns.nextCursor);
+      } catch (e) {
+        await this.rpc.request('thread/unsubscribe', { threadId }, 5000).catch(() => {});
+        throw new Error('已创建导入会话，请从历史记录重新打开。' + message(e));
+      }
+      try {
+        await this.rpc.request('thread/name/set', { threadId, name: action.chat.title });
+        next.threadTitle = action.chat.title;
+      } catch (e) { next.notice = '聊天已导入，保存标题失败。' + message(e); }
+      this.select(next, client, Date.now());
+      return;
+    }
     if (action.type === 'rename' || action.type === 'refreshTitle') {
       const { threadId } = action;
       const project = action.type === 'rename' ? this.discovered.get(threadId) ?? this.project : this.project;
@@ -765,7 +798,15 @@ export class Session {
     return this.apply(action, s, client);
   }
 
-  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' }>, s: State, client?: object) {
+  private select(next: State, client?: object, submitted?: number) {
+    if (client && this.views.has(client)) this.views.set(client, next);
+    this.active = next;
+    if (client && this.presences.get(client)?.visible) this.refreshPresence();
+    this.save(next, submitted);
+    this.prune();
+  }
+
+  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' | 'workspaceAccess' | 'importChat' }>, s: State, client?: object) {
     const scope = this.scope(client);
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
@@ -792,11 +833,7 @@ export class Session {
       const cached = id ? this.threads.get(id) : undefined;
       const next = cached ?? this.blank(folder, s.codexPid, s.history);
       if (id && (!cached || cached.historySnapshot)) await this.openThread(id, next, scope);
-      if (client && this.views.has(client)) this.views.set(client, next);
-      this.active = next;
-      if (client && this.presences.get(client)?.visible) this.refreshPresence();
-      this.save(next);
-      this.prune();
+      this.select(next, client);
       return;
     }
     if (action.type === 'steer') {
@@ -839,7 +876,7 @@ export class Session {
     if (action.threadId !== s.threadId) throw new Error('会话已切换，请确认后重新发送');
     if (s.threadId && s.historySnapshot) {
       const last = s.tasks.at(-1);
-      await this.openThread(s.threadId, s, scope, true);
+      await this.openThread(s.threadId, s, scope, action.access ?? this.workspaceAccess);
       if (last?.id !== s.tasks.at(-1)?.id || last?.status !== s.tasks.at(-1)?.status)
         throw new Error('另一端已更新此会话。请查看最新记录后重新提交。');
     }
@@ -865,7 +902,7 @@ export class Session {
         applySettings(s, next);
         s.settingsNote = '当前执行端不支持在线更新，所选设置将在下轮提交。';
       }
-      this.save(s);
+      this.save(s, undefined, action.access);
       return;
     }
     if (scope && !scope.roots.includes(cwd) && (action.type !== 'goal' || action.objective !== null))
@@ -877,14 +914,15 @@ export class Session {
       action.attachments, this.disabledPlugins.get(s), cwd) : undefined;
     const creating = !s.threadId;
     if (creating) {
+      const initial = access ?? this.workspaceAccess;
       const result = await this.rpc.request<ThreadResult>('thread/start',
-        startOptions(cwd, { ...modelOptions(action), access }, scope?.roots));
+        startOptions(cwd, { ...modelOptions(action), access: initial }, scope?.roots));
       s.cwd = cwd;
-      s.access = access ?? 'inherit';
+      s.access = initial;
       this.bind(s, result, []);
       this.active = s;
       if (scope) s.history.push({ id: result.thread.id, updated: 0 });
-      this.save(s);
+      this.save(s, undefined, action.access);
     }
     const sentAt = Date.now();
     s.notice = '';

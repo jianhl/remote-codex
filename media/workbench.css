@@ -108,7 +108,7 @@ body { background: var(--vscode-sideBar-background); color: var(--vscode-foregro
 #title { font-weight: 500; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 #top button, .controls button, .message-actions button { padding: 4px; color: var(--muted); border: none; border-radius: 50%; flex-shrink: 0; }
 #top #renameCurrent { flex-shrink: 1; min-width: 0; border-radius: 6px; padding: 2px 4px; color: inherit; opacity: 1; }
-#renameCurrent svg, .rename-chat svg { width: 14px; height: 14px; color: var(--muted); }
+#renameCurrent svg, .rename-chat svg, .export-chat svg { width: 14px; height: 14px; color: var(--muted); }
 #renameCurrent:disabled svg { display: none; }
 #top button:hover, .controls button:hover, .message-actions button:hover { color: inherit; }
 #toggle path { stroke-width: 3; }
@@ -221,9 +221,9 @@ button.address-forward:hover:enabled { border-color: var(--accent); }
 #empty > svg { position: absolute; left: 50%; top: 56%; transform: translate(-50%,-50%); color: var(--muted); opacity: .24; }
 .chat-row { display: flex; min-width: 0; align-items: center; }
 .chat-row > :first-child { flex: 1; }
-.rename-chat { flex: none; padding: 5px; }
+.rename-chat, .export-chat { flex: none; padding: 5px; }
 @media (hover: hover) {
-  .chat-row:not(:hover, :focus-within) .rename-chat { opacity: 0; }
+  .chat-row:not(:hover, :focus-within) :is(.rename-chat, .export-chat) { opacity: 0; }
 }
 .recent { display: flex; justify-content: space-between; gap: 14px; width: 100%; padding: 4px 6px; font-size: 14px; }
 .recent span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -308,8 +308,10 @@ aside { position: absolute; top: 0; right: 8px; max-height: 95%; min-height: 240
   background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-toolbar-hoverBackground));
   color: var(--vscode-list-inactiveSelectionForeground, var(--vscode-foreground)); font-weight: 500;
 }
-#quickFilter { flex: none; display: flex; align-items: center; gap: 7px; padding: 5px 6px;
+#quickTools { flex: none; display: flex; align-items: center; gap: 4px;
   margin-block: 3px; color: var(--muted); border-bottom: 1px solid var(--line); }
+#quickFilter { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 5px 6px; }
+#importChat { flex: none; padding: 3px 6px; gap: 3px; }
 #quickFilter:focus-within { color: var(--vscode-foreground); }
 #quickSearch { min-width: 0; flex: 1; border: 0; background: transparent; color: inherit; padding: 2px 0; font: inherit; outline: none; }
 #quickSearch::-webkit-search-cancel-button { display: none; }
@@ -322,7 +324,8 @@ aside { position: absolute; top: 0; right: 8px; max-height: 95%; min-height: 240
   font-size: 12px; overflow-wrap: anywhere; justify-content: center; }
 @media(max-height: 220px) {
   #quick { padding: 3px; max-height: calc(100vh - 38px); }
-  #quickFilter { padding-block: 1px; margin-block: 1px; }
+  #quickTools { margin-block: 1px; }
+  #quickFilter, #importChat { padding-block: 1px; }
   #quickTabs button { padding-block: 1px; }
 }
 /* 审批菜单与输入区分离，浮层显示期间不会引起消息区跳动。焦点、Esc 及点空白关闭由浏览器处理。 */

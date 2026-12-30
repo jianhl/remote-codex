@@ -10,6 +10,15 @@ export type Id = number | string;
 export type Decision = 'accept' | 'decline';
 export type AutoSelectMode = 'first' | 'model';
 export type Access = 'ask' | 'auto' | 'full' | 'readOnly';
+export interface ChatMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  phase?: 'commentary' | 'final_answer';
+}
+export interface ChatTranscript {
+  title: string;
+  turns: ChatMessage[][];
+}
 export interface Settings {
   model?: string;
   effort?: string;
@@ -48,12 +57,14 @@ export type Action =
   | ({ type: 'send'; threadId: string | null; readOnly?: boolean } & Settings & Submission)
   | ({ type: 'goal'; threadId: string | null; objective: string | null } & Settings)
   | ({ type: 'settings'; threadId: string; turnId: string | null } & Settings)
+  | { type: 'workspaceAccess'; access: Access }
   | ({ type: 'steer'; threadId: string; turnId: string; afterEntryId?: string } & Submission)
   | { type: 'answer'; token: string; answers: string[] | null }
   | { type: 'reply'; token: string; answers: string[] | null; ide?: IdeContext }
   | { type: 'questionInput'; token: string }
   | { type: 'refreshHistory'; threadId: string }
   | { type: 'rename'; threadId: string; name: string }
+  | { type: 'importChat'; chat: ChatTranscript }
   | { type: 'refreshTitle'; threadId: string }
   | { type: 'switch'; threadId: string | null }
   | { type: 'interrupt'; threadId?: string; turnId: string }
@@ -76,6 +87,7 @@ export type Query =
   | { type: 'projects'; cursor: string | null }
   | { type: 'browse'; cursor: string | null; project?: string; find?: string; all?: boolean }
   | { type: 'locate'; threadId: string }
+  | { type: 'exportChat'; threadId: string }
   | { type: 'turnHistory'; threadId: string; cursor: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; before?: string; cursor: string | null }
   | { type: 'preview'; threadId: string; cursor?: string | null; project?: string };
@@ -126,6 +138,7 @@ export type Answer =
   | { type: 'projects'; projects: Project[]; next: string | null }
   | { type: 'page'; cwd: string; project?: string; all?: boolean; rows: Summary[]; next: string | null }
   | { type: 'locate'; cwd: string; workspace?: WorkspaceScope; threadId: string }
+  | { type: 'exportChat'; threadId: string; chat: ChatTranscript }
   | { type: 'turnHistory'; threadId: string; tasks: Task[]; next: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
   | { type: 'preview'; cwd: string; workspace?: WorkspaceScope; threadId: string; tasks: Task[]; next: string | null };
@@ -152,7 +165,7 @@ export function validQuery(value: unknown): value is Query {
       return false;
     return q.type === 'turnHistory' || validId(q.turnId) && (q.before === undefined || validId(q.before));
   }
-  if (q.type === 'locate') return typeof q.threadId === 'string' && !!q.threadId && q.threadId.length <= 256;
+  if (q.type === 'locate' || q.type === 'exportChat') return validId(q.threadId);
   if (q.type !== 'projects' && q.project !== undefined && typeof q.project !== 'string') return false;
   if (q.type === 'browse' && q.all !== undefined && (typeof q.all !== 'boolean' ||
       q.all && (q.project !== undefined || q.find !== undefined))) return false;
@@ -255,9 +268,10 @@ export interface State {
   supportsAdd?: boolean;
   goal?: Goal;
   plan?: boolean;
-  access?: Access | 'custom' | 'inherit';
+  workspaceAccess?: Access;
+  access?: Access | 'custom';
   // 线程选择与执行中的有效设置可能不同，例如已选择完全访问，当前轮仍在工作区沙箱内。
-  live?: ModelDefaults & { access?: Access | 'custom' | 'inherit'; plan?: boolean };
+  live?: ModelDefaults & { access?: Access | 'custom'; plan?: boolean };
   settingsNote?: string;
   autoResult?: string;
   replyCard?: ReplyCard;
@@ -269,6 +283,7 @@ export interface State {
   supportsSteerAnchor?: boolean;
   supportsCrossProjectActivity?: boolean;
   supportsThreadRename?: boolean;
+  supportsChatTransfer?: boolean;
   threadTitle?: string;
   // 让查看其他会话的窗口更新已经打开的列表，无需重新读取所有分页。
   lastRename?: { id: string; title: string };
@@ -320,7 +335,7 @@ export function needsServiceUpgrade(s: State, mapped = false) {
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
     || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
-    || !s.supportsCrossProjectActivity || !s.supportsThreadRename
+    || !s.supportsCrossProjectActivity || !s.supportsThreadRename || !s.supportsChatTransfer || !validAccess(s.workspaceAccess)
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
@@ -365,10 +380,30 @@ function validSubmission({ text, attachments }: Submission) {
   });
 }
 
+export const chatFileLimit = 4 * 1024 * 1024;
 export const threadTitleLimit = 160;
 export function validThreadName(name: unknown): name is string {
   return typeof name === 'string' && !!name.trim() && name.length <= threadTitleLimit
     && !/[\x00-\x1f\x7f\u2028\u2029]/.test(name);
+}
+
+// 导入只接受有角色的文字。路径、权限、工具调用、审批以及旧线程 ID 均不属于交换格式。
+export function validChat(value: unknown): value is ChatTranscript {
+  const chat = value as ChatTranscript;
+  if (!validThreadName(chat?.title) || !Array.isArray(chat.turns) || !chat.turns.length) return false;
+  let count = 0;
+  let hasUser = false;
+  for (const turn of chat.turns) {
+    if (!Array.isArray(turn) || !turn.length) return false;
+    for (const m of turn) {
+      if (++count > 10000 || !m || (m.role !== 'user' && m.role !== 'assistant') ||
+          typeof m.text !== 'string' || !m.text.trim() || m.text.includes('\0') ||
+          (m.phase !== undefined && (m.role !== 'assistant' || !['commentary', 'final_answer'].includes(m.phase))))
+        return false;
+      if (m.role === 'user') hasUser = true;
+    }
+  }
+  return hasUser;
 }
 
 /** 两道检查分别放在 Webview 边界和套接字边界，不能依赖前端禁用按钮来保护后台。 */
@@ -406,6 +441,8 @@ export function validAction(value: unknown): value is Action {
       Array.isArray(a.answers) && a.answers.length <= 32 && a.answers.every(x => typeof x === 'string'
         && x.length <= 8000) && a.answers.join('').length <= 32000);
     case 'rename': return validId(a.threadId) && validThreadName(a.name);
+    case 'workspaceAccess': return validAccess(a.access);
+    case 'importChat': return validChat(a.chat);
     case 'refreshTitle':
     case 'refreshHistory': return validId(a.threadId);
     case 'switch': return a.threadId === null || typeof a.threadId === 'string';

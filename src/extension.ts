@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { visitChat, type Visit } from './chatVisit';
+import { decodeChat, encodeChat, suggestedFileName } from './chatFile';
 import { startTerminal } from './startTerminal';
 import { removeLegacyLauncher } from './legacySettings';
 import { legacyPage } from './history';
@@ -18,11 +19,12 @@ import { Client } from './client';
 import { readLegacyUsage, type Usage } from './usage';
 import { findCodex, runnable } from './executable';
 import { connectTarget, loadItemPicture, resolveTarget, resolveWorkspaceTarget, localWSLPath, type Target, type Preferences } from './target';
-import { idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
+import { chatFileLimit, idleForUpgrade, message, needsServiceUpgrade, validAction, validQuery, type Answer, type Query, type State } from './protocol';
 import { fileUri, sameProject, windowProject } from './workspace';
 
 type Preview = Extract<Answer, { type: 'preview' }>;
 type HistoryQuery = Extract<Query, { type: 'turnHistory' | 'entryHistory' }>;
+const chatFilters = { Markdown: ['md', 'markdown'], JSON: ['json'] };
 
 function preferences(): Preferences {
   const config = vscode.workspace.getConfiguration('remoteCodex');
@@ -246,6 +248,7 @@ class Workbench {
       projectKey: JSON.stringify([remote, this.target?.host, this.target?.distribution,
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
       visiting: !!this.visit,
+      homeChatTransfer: this.homeState?.supportsChatTransfer,
       windowKey: JSON.stringify([this.homeTarget?.kind, this.homeTarget?.host, this.homeTarget?.distribution,
         this.homeTarget?.workspace?.id ?? this.homeTarget?.local, this.homeTarget?.folder]),
       homeRunning: this.visit ? this.homeState?.running : undefined,
@@ -681,7 +684,59 @@ class Workbench {
     }
   }
 
+  /** 文件路径只来自 VS Code 原生对话框。网页不能指定导入正文、目标工程或写入位置。 */
+  private async exportChat(threadId: string, fromHistory: boolean) {
+    const home = fromHistory && threadId !== this.state?.threadId &&
+      !this.state?.running?.some(row => row.id === threadId);
+    const client = home ? this.homeClient : this.client;
+    const state = home ? this.homeState : this.state;
+    const generation = this.generation;
+    if (!vscode.workspace.isTrusted || !client || !state?.ready || !state.supportsChatTransfer)
+      throw new Error('请等待常驻服务就绪后再导出。');
+    const answer = await client.send({ type: 'exportChat', threadId });
+    if (answer?.type !== 'exportChat' || answer.threadId !== threadId) throw new Error('无法读取所选聊天。');
+    if (generation !== this.generation) return;
+    const file = await vscode.window.showSaveDialog({ title: '导出聊天记录', saveLabel: '导出', filters: chatFilters,
+      defaultUri: vscode.Uri.file(join(homedir(), suggestedFileName(answer.chat.title))) });
+    if (!file || generation !== this.generation || !vscode.workspace.isTrusted) return;
+    await vscode.workspace.fs.writeFile(file, encodeChat(answer.chat, file.path));
+    vscode.window.setStatusBarMessage('已导出聊天记录 · ' + file.fsPath, 5000);
+  }
+
+  private async importChat(webview: vscode.Webview) {
+    // 即使正在查看其他工程，也只在窗口所属工作区新建会话。
+    const client = this.homeClient;
+    const generation = this.generation;
+    const current = () => client === this.homeClient && generation === this.generation &&
+      this.homeState?.ready && vscode.workspace.isTrusted;
+    if (!client || !current() || !this.homeState?.supportsChatTransfer || this.navigating)
+      throw new Error('请等待当前工作区的常驻服务就绪后再导入。');
+    const file = (await vscode.window.showOpenDialog({ title: '导入聊天到当前工作区', openLabel: '导入为新聊天',
+      canSelectMany: false, canSelectFolders: false, filters: chatFilters }))?.[0];
+    if (!file || !current()) return;
+    const info = await vscode.workspace.fs.stat(file);
+    if (!(info.type & vscode.FileType.File) || info.size > chatFileLimit)
+      throw new Error('请选择不超过 4 MiB 的聊天记录文件。');
+    const chat = decodeChat(await vscode.workspace.fs.readFile(file), file.path);
+    if (!current() || this.navigating) throw new Error('工作区已切换，请重新导入。');
+    this.navigating = true;
+    try {
+      await client.send({ type: 'importChat', chat });
+      if (!current()) return;
+      if (this.visit) this.showVisit();
+      void webview.postMessage({ type: 'switched' });
+      vscode.window.setStatusBarMessage('已导入新聊天 · ' + chat.title, 5000);
+    } finally { this.navigating = false; }
+  }
+
   private async receive(data: unknown, webview: vscode.Webview) {
+    if (data === 'importChat' || validQuery(data) && data.type === 'exportChat') {
+      try {
+        if (data === 'importChat') await this.importChat(webview);
+        else await this.exportChat(data.threadId, 'fromHistory' in data && data.fromHistory === true);
+      } catch (e) { void vscode.window.showErrorMessage('Remote Codex · ' + message(e)); }
+      return;
+    }
     if (data && typeof data === 'object' && 'type' in data) {
       if (data.type === 'openAddress' || data.type === 'openMessageFile' || data.type === 'copyMessagePath') {
         const target = this.target;
@@ -723,7 +778,8 @@ class Workbench {
       }
       if (data.type === 'picture') return this.picture(data as Record<string, unknown>, webview);
       // 网页只能引用已有的图片或文件变更，不能绕过记录核对，直接让执行端读取任意路径。
-      if (data.type === 'image' || data.type === 'entryImage' || data.type === 'changeText' || data.type === 'locate') return;
+      if (data.type === 'image' || data.type === 'entryImage' || data.type === 'changeText' ||
+          data.type === 'locate' || data.type === 'importChat') return;
     }
     if (validQuery(data) && data.type === 'usage') {
       if (!('requestId' in data) || !Number.isSafeInteger(data.requestId)) return;
@@ -913,15 +969,16 @@ class Workbench {
       if (client === this.client) void webview.postMessage({ type: 'goalResult', error });
       return;
     }
-    if (data.type === 'settings') {
+    if (data.type === 'settings' || data.type === 'workspaceAccess') {
       // 模型与审批的回执只影响相应的选择器，不应清空用户正在键入或追加的消息。
       const requestId = 'requestId' in data ? data.requestId : undefined;
       if (!Number.isSafeInteger(requestId) || !this.state.supportsSettings) throw new Error('后台不支持调整会话设置');
       let error: string | undefined;
+      const threadId = data.type === 'settings' ? data.threadId : null;
       try { await client.send(data); }
       catch (e) { error = message(e); }
       if (client === this.client)
-        void webview.postMessage({ type: 'settingsResult', threadId: data.threadId, requestId, error });
+        void webview.postMessage({ type: 'settingsResult', threadId, requestId, error });
       return;
     }
     if (!this.state.supportsSubmissionTime && data.type === 'switch' && data.threadId)

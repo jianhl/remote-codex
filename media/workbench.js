@@ -24,7 +24,8 @@ let settingsSequence = 0;
 function changeSettings(patch) {
   const requestId = ++settingsSequence;
   failure = '';
-  send({ type: 'settings', threadId: state.threadId, turnId: state.turnId ?? null, requestId, ...patch });
+  if (!state.threadId && patch.access) send({ type: 'workspaceAccess', requestId, access: patch.access });
+  else send({ type: 'settings', threadId: state.threadId, turnId: state.turnId ?? null, requestId, ...patch });
   return requestId;
 }
 const picker = setupModelPicker(send, changeSettings);
@@ -72,6 +73,7 @@ function followThread(next) {
 }
 let recent = [];
 let visiting = false;
+let homeChatTransfer = false;
 let homeRunning = [];
 let homeRename;
 const chatHistory = setupChatHistory({ send, conversations, makeRow: recentRow, open: openHistory, visiting: () => visiting });
@@ -88,6 +90,7 @@ const paths = {
   question: 'M7 19l-4 1 1-4a9 9 0 1 1 3 3ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.4v1.1M12 16.5h.01',
   close: 'M6 6l12 12M18 6 6 18', expand: 'm5 9 7 7 7-7',
   pencil: 'm3 21 2-6L17 3a2.8 2.8 0 0 1 4 4L9 19ZM14 6l4 4',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   mic: 'M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0zM4 11a8 8 0 0 0 16 0M12 19v3',
   back: 'M20 12H4m7-7-7 7 7 7', toggle: 'M5 12h.1M12 12h.1M19 12h.1',
   history: 'M3 4v6h6M3.5 10A9 9 0 1 1 5 18M12 7v5l3 2',
@@ -165,6 +168,8 @@ function controls(changedProject = false) {
   $('interrupt').hidden = !stop;
   $('interrupt').disabled = disabled;
   $('history').disabled = blocked;
+  $('importChat').hidden = !homeChatTransfer;
+  $('importChat').disabled = blocked;
   $('renameCurrent').disabled = blocked || !state?.threadId || !state.supportsThreadRename;
   if ($('library').open) libraryControls();
   input.placeholder = writerConflict ? '历史会话只读' : following ? '另一端正在执行，可先编辑草稿…'
@@ -574,6 +579,12 @@ function chatRow(row, choice, fromHistory = false) {
       edit.click();
     };
   }
+  if (state?.ready && (fromHistory ? homeChatTransfer : state.supportsChatTransfer)) {
+    const download = tool('download', '导出聊天', () => send({ type: 'exportChat', threadId: row.id, fromHistory }));
+    download.className = 'export-chat';
+    download.setAttribute('aria-label', '导出聊天 · ' + row.title);
+    item.append(download);
+  }
   return item;
 }
 
@@ -924,6 +935,7 @@ window.addEventListener('message', ({ data }) => {
     const previousRename = state?.lastRename;
     state = data.state;
     visiting = !!data.visiting;
+    homeChatTransfer = visiting ? !!data.homeChatTransfer : !!state?.supportsChatTransfer;
     homeRunning = data.homeRunning ?? [];
     if (!state?.ready) chatHistory.close();
     upgrading = !!data.upgrading;
@@ -1031,6 +1043,7 @@ window.addEventListener('message', ({ data }) => {
     libraryAnswer(data);
   } else if (data.type === 'switched') {
     switching = false;
+    chatHistory.close();
     library.close();
     failure = '';
     requestRecent();

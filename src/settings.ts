@@ -7,17 +7,16 @@ function review(access: Access) {
     approvalsReviewer: access === 'auto' ? 'auto_review' : 'user' };
 }
 
-function permissionOptions(access: Access) {
+export function permissionOptions(access: Access) {
   const permissions = access === 'full' ? ':danger-full-access' : access === 'readOnly' ? ':read-only' : ':workspace';
   return { ...review(access), permissions };
 }
 
-/** 未明确选权限时交给 App Server 结合项目、用户配置和组织策略解析。
- * 指定模式用官方内建权限配置，不另造可写目录，也不强开实验功能。 */
+/** 新聊天和导入会话都显式指定权限，执行端仍可按组织策略收紧范围。 */
 export function startOptions(cwd: string, settings: Settings, roots?: string[]) {
-  const { access, model, serviceTier } = settings;
+  const { access = 'auto', model, serviceTier } = settings;
   return { cwd, threadSource: 'user', ...(model && { model }), ...(serviceTier !== undefined && { serviceTier }),
-    ...(access && permissionOptions(access)), ...((roots || access) && { runtimeWorkspaceRoots: roots ?? [cwd] }) };
+    ...permissionOptions(access), runtimeWorkspaceRoots: roots ?? [cwd] };
 }
 
 export function accessFrom(wire: WireAccess): State['access'] {

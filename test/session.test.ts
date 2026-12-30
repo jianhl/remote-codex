@@ -46,6 +46,70 @@ function setup(t: TestContext) {
 const ref = { threadId: 't1', turnId: 'v1', itemId: 'item' };
 const cmd = { ...ref, cwd: '/project', command: 'echo OK' };
 
+test('未发送也保存工作区审批方式，其他目录独立，无效旧值回退到帮我批准', async t => {
+  const { session, calls, rpc, dir, index } = setup(t);
+  await session.restore();
+  assertAccess('auto');
+  const action = { type: 'workspaceAccess', access: 'readOnly' } as const;
+  ok(validAction(action));
+  for (const access of ['inherit', 'custom', null, 'dangerFullAccess']) ok(!validAction({ ...action, access }));
+  await session.act(action);
+  await session.act({ type: 'switch', threadId: null });
+  assertAccess('readOnly');
+  const restored = new Session(rpc, dir, index);
+  await restored.restore();
+  equal(restored.state.access, 'readOnly');
+  const other = new Session(rpc, dir, index + '-other');
+  await other.restore();
+  equal(other.state.access, 'auto');
+  equal(calls.length, 0);
+  await restored.act({ type: 'send', threadId: null, text: '保留只读选择' });
+  equal((calls[0][1] as { permissions: string }).permissions, ':read-only');
+  await rejects(restored.act({ ...action, access: 'full' }), /会话已切换/);
+  equal(restored.snapshot({}).workspaceAccess, 'readOnly');
+  writeFileSync(index, JSON.stringify({ cwd: dir, history: [], workspaceAccess: 'inherit' }));
+  const legacy = new Session(rpc, dir, index);
+  await legacy.restore();
+  equal(legacy.state.access, 'auto');
+
+  function assertAccess(value: string) {
+    equal(session.snapshot({}).workspaceAccess, value);
+    equal(session.snapshot({}).access, value);
+  }
+});
+
+test('导出仅允许已核验来源及归属的线程，查询不切换或写入', async t => {
+  const { session, rpc, start, index, dir, s } = setup(t);
+  await start();
+  const before = readFileSync(index, 'utf8');
+  const thread = { id: 'foreign', cwd: dir + '-other', source: 'cli', recencyAt: 123, status: { type: 'idle' }, name: '另一工程' };
+  const methods: string[] = [];
+  rpc.request = async <T>(method: string) => {
+    methods.push(method);
+    if (method === 'thread/list') return { data: [thread], nextCursor: null } as T;
+    if (method === 'thread/read') return { thread } as T;
+    if (method === 'thread/turns/list') return { data: [{ id: 'a', items: [
+      { type: 'userMessage', content: [{ type: 'text', text: '导出' }] }] }] } as T;
+    throw new Error(method);
+  };
+  const action = { type: 'exportChat', threadId: thread.id } as const;
+  await rejects(session.query(action), /刷新/);
+  equal(methods.length, 0);
+  await session.query({ type: 'browse', all: true, cursor: null });
+  thread.source = 'vscode';
+  await rejects(session.query(action), /不一致/);
+  thread.source = 'cli';
+  thread.cwd = dir;
+  await rejects(session.query(action), /不一致/);
+  thread.cwd += '-other';
+  const answer = await session.query(action);
+  ok(answer.type === 'exportChat' && answer.chat.title === thread.name);
+  equal(methods.filter(m => m === 'thread/turns/list').length, 1);
+  equal(session.state, s);
+  equal(s.turnId, 'v1');
+  equal(readFileSync(index, 'utf8'), before);
+});
+
 test('重命名验证目标和单行标题，成功后更新运行列表，不重启当前轮或改写工程索引', async t => {
   const { session, rpc, start, calls, index } = setup(t);
   await start();
@@ -131,7 +195,8 @@ test('工作区绑定只保存标识，不保存明文输入；沙箱和审核�
   const id = (calls[1][1] as { clientUserMessageId: string }).clientUserMessageId;
   match(id, /^[a-f0-9-]{36}$/);
   deepEqual(calls, [
-    ['thread/start', { cwd: dir, threadSource: 'user' }],
+    ['thread/start', { cwd: dir, threadSource: 'user', permissions: ':workspace', runtimeWorkspaceRoots: [dir],
+      approvalsReviewer: 'auto_review', approvalPolicy: 'on-request' }],
     ['turn/start', { threadId: 't1', clientUserMessageId: id, additionalContext: {},
       input: [{ type: 'text', text: '测试中文', text_elements: [] }] }],
   ]);
@@ -330,7 +395,8 @@ test('独立后台只在写入时申请锁，查看历史和定期刷新不会�
   equal(calls.some(([method]) => method === 'thread/resume'), false);
   await session.act({ type: 'send', threadId: 't1', text: '独立继续' }, client);
   deepEqual(calls.filter(([method]) => method === 'thread/resume'), [
-    ['thread/resume', { threadId: 't1', excludeTurns: true }],
+    ['thread/resume', { threadId: 't1', excludeTurns: true, permissions: ':workspace', runtimeWorkspaceRoots: [dir],
+      approvalsReviewer: 'auto_review', approvalPolicy: 'on-request' }],
   ]);
 });
 
@@ -795,10 +861,11 @@ test('审批人可在本轮切换，沙箱只改下轮，过期切换不能影�
   equal(s.live?.access, 'ask');
   const next = new Session(rpc, dir, index);
   await next.restore();
-  equal(next.state.access, 'inherit');
+  equal(next.state.access, 'ask');
   await next.act({ type: 'send', threadId: 't1', text: '恢复后继续' });
   equal(next.state.access, 'ask');
-  deepEqual(calls.find(c => c[0] === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true });
+  deepEqual(calls.find(c => c[0] === 'thread/resume')?.[1], { threadId: 't1', excludeTurns: true,
+    permissions: ':workspace', runtimeWorkspaceRoots: [dir], approvalsReviewer: 'user', approvalPolicy: 'on-request' });
 });
 
 test('旧版没有设置接口时暂存到下一轮，配置被拒绝时不篡改当前权限', async t => {

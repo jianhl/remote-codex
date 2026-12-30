@@ -17,7 +17,7 @@ Remote Codex 和标准 Codex 插件可分别安装、运行和卸载。Remote Co
 3. 执行端的 Codex 已登录即可直接使用。尚未登录时，在执行任务的系统上运行 `codex login`，也可以[配置自定义提供商](#使用-codex-登录)。
 4. 输入任务并按 Enter 发送。运行中按 Enter 可追加指令。点击右上角的 **查看历史记录**，选择会话即可继续对话。
 
-工作台新聊天默认“跟随 Codex”，实际权限可能包含完全访问。默认不会因关窗自动放行。自动上下文可能包含尚未保存的选区，设 `remoteCodex.ideContext` 为 `off` 可关闭。
+新聊天沿用当前工作区的审批方式，尚未选择时默认 **帮我批准**。关闭窗口时，工作台默认仍会等待人工处理审批。自动上下文可能包含尚未保存的选区，设 `remoteCodex.ideContext` 为 `off` 可关闭。
 
 ### 跟随标准插件的 CLI 版本
 
@@ -57,7 +57,7 @@ Remote Codex 在自己的私有目录 `~/.remote-codex/codex-home` 中创建一�
 ### 工作台如何处理上下文、启动和审批
 
 - **自动上下文**　工作台发送消息、回答正文选项或向运行中任务追加指令时，读取当前工作区或目录内的活动文件、选区（最多 20 万个 UTF-16 代码单元）及最近访问且仍打开的最多 5 个标签路径。选区可能包含未保存的内容。执行目录内的文件使用相对路径，其他工作区根目录的文件使用执行端绝对路径。以 `additionalContext.ide_context` 单独标为不可信文本，没有内容时显式清空。排除未命名文件、工程外文件和指向工程外的软链接。设置 `remoteCodex.ideContext` 为 `off` 可关闭。手工配置的 SSH、WSL 目录映射默认关闭，确认两边内容一致且可以发送本地选区后，再选 `includeMapped`。
-- **启动和协议**　工作台使用选定的 Codex CLI 启动本工程的 App Server。启动时传入 `features.code_mode_host=true` 和 `features.windows_sandbox_service=true`，按 VS Code 遥测开关决定是否传入 `--analytics-default-enabled`。工作台以自己的客户端标识协商实验 API、本人审批和 MCP 表单。恢复会话采用服务端返回的权限，不用旧工作台缓存覆盖。模型切换和工具提问的可用性取决于执行端配置。
+- **启动和协议**　工作台使用选定的 Codex CLI 启动本工程的 App Server。启动时传入 `features.code_mode_host=true` 和 `features.windows_sandbox_service=true`，按 VS Code 遥测开关决定是否传入 `--analytics-default-enabled`。工作台以自己的客户端标识协商实验 API、本人审批和 MCP 表单。新建和恢复会话时提交工作区的审批选择，实际权限以服务端返回值为准。模型切换和工具提问的可用性取决于执行端配置。
 - **审批**　工作台支持命令、网络、文件、额外权限审批和 MCP 基础表单。打开 HTTPS 授权链接前会要求确认。遇到不支持的验证方式时，可拒绝或中断任务。
 
 ## 在 macOS 打开本地工程
@@ -106,7 +106,9 @@ Remote Codex 在自己的私有目录 `~/.remote-codex/codex-home` 中创建一�
 
 如果旧窗口显示已断开，执行 **Remote Codex: 重新连接常驻服务**。如果执行端也需要更新，先在相应 WSL 或 SSH 主机安装新版本，再重新连接。
 
-**新聊天默认跟随 Codex**。如需指定权限，点击输入框左下角的权限名称。菜单提供请求批准、帮我批准和完全访问。首次发送前可再选“跟随 Codex”清除选择。切换到只读或打开审批设置时，使用 **… → 任务与服务信息**。权限选择影响 Codex 的运行范围和审查方式。工作台收到请求后是否自动回复由下方的审批设置单独控制。参见 [Codex 权限说明](https://learn.chatgpt.com/docs/permission-modes)。
+**每个工作区单独记住审批方式，默认使用「帮我批准」。** 点击输入框左下角的权限名称，可以选择请求批准、帮我批准或完全访问。通过 **… → 任务与服务信息** 可切换到只读或打开审批设置。即使还没发送首条消息，选择也会保存到执行端。新聊天、导入会话和从历史恢复后首次续聊使用该工作区的选择。其他正在运行的会话保留各自的设置。
+
+权限选择影响 Codex 的运行范围和审查方式。工作台收到请求后是否自动回复由下方的审批设置单独控制。参见 [Codex 权限说明](https://learn.chatgpt.com/docs/permission-modes)。
 
 | 选择 | 作用 | 运行中切换 |
 | --- | --- | --- |
@@ -227,6 +229,8 @@ macOS 客户端可将 `localFolder` 改为本地绝对路径，如 `/Users/me/wo
 点击工作台右上角的 **查看历史记录**。弹窗宽度跟随侧栏或编辑器，搜索框和两个标签固定在上方。列表按最后一次提交消息的时间倒序排列，向下滚动会继续加载。可以搜索会话标题或 ID，用上下方向键选择，按 Enter 打开，按 Esc 关闭。
 
 - **重命名聊天** 点击顶部会话标题，或将鼠标移到最近聊天、历史记录或工程会话列表中的一行，点击右侧铅笔。用键盘聚焦一行后也可按 F2。输入新标题后按 Enter 保存，按 Esc 取消。在「全部工作区」可以直接改名，无需打开会话。修改只更新 Remote Codex 的会话标题，保留消息原文、草稿、运行状态和提交时间。
+- **导出聊天** 点击铅笔右侧的下载图标。默认保存为 Markdown（`.md`），也可以将文件名改为 `.json`。导出会读取所有已保存的对话页，保留标题、轮次、用户消息和 Codex 回复。图片附件用文字标注，命令输出、补丁、自动附加的编辑器上下文和审批记录不随文件导出。分享前请检查正文中是否有敏感信息。
+- **导入聊天** 点击搜索框右侧的 **导入**，选择 UTF-8 的 Markdown 或 JSON 文件。Remote Codex 导出的两种格式均可还原为新会话，普通 Markdown 作为一条用户历史消息导入。单个文件上限为 4 MiB。即使正在查看其他工程，也会导入当前 VS Code 工作区。导入不会覆盖原会话或自动发起任务。下次发送消息时，模型会收到导入的上下文，请先核对内容。
 - **当前工作区** 每次打开历史记录时默认选中。打开 `.code-workspace` 或未命名工作区时，只显示 Remote Codex 已登记到该工作区的会话。
 - **全部工作区** 在同一列表中显示当前执行主机和 Remote Codex 独立存储下各工作区的会话。打开列表或翻页时显示正在执行或等待处理的会话状态。可按工作区名称搜索，悬停在标题上可查看归属和具体提交时间。
 - **直接打开** 点击任意会话就在当前面板打开，VS Code 保持原工作区。跨工作区追问时，执行目录仍属于选中的会话。可在输入框上方核对工程名。当前窗口的编辑器选区和自动审批设置不会带入其他工作区。切回原会话会恢复未发送的草稿，点击 **新聊天** 会回到当前 VS Code 工作区。
@@ -315,7 +319,7 @@ Linux 集成测试使用独立的临时存储和本地模拟的 Responses 服务
 | 命令 | 验证范围与环境 |
 | --- | --- |
 | `npm run test:ui` | Webview 交互。需要 Python 3、Playwright 和 Chromium，可在虚拟环境中执行 `python3 -m pip install playwright` 和 `python3 -m playwright install chromium`。 |
-| `npm run test:live` | 并行会话、跨工作区重命名与恢复、运行中追加、自动选择与审批超时。 |
+| `npm run test:live` | 并行会话、跨工作区重命名与导出、导入及重启后续聊、运行中追加、自动选择与审批超时。 |
 | `npm run test:idle` | Linux 实测离线执行、审批保活、重连取消计时、进程与套接字回收、原会话冷恢复。 |
 | `npm run test:ssh` | 使用临时密钥和只监听回环地址的 OpenSSH 服务。可用 `RC_SSHD` 指定 sshd 的绝对路径。 |
 | `npm run test:wsl`、`npm run test:shared` | 在已启用 Windows 互操作的 WSL 中执行。共享测试还需要 sshd。 |
@@ -323,7 +327,7 @@ Linux 集成测试使用独立的临时存储和本地模拟的 Responses 服务
 | `npm run test:upgrade` | 将 0.1.25 的 VSIX 放到工程根目录。验证同一工程的新旧服务、索引和任务隔离。 |
 | `npm run test:desktop -- wsl terminal` | 在实际 VS Code 窗口模拟启动失败，验证终端自动启动、自动重连、无重复消息和旧设置清理。也可将 `wsl` 换成 `remote-wsl` 或 `ssh`。 |
 | `npm run test:desktop -- wsl questions` | 在独立的 Windows VS Code 用户目录中测试独立自动模式的正文选择、输入取消倒计时、超时首项和手动回复。需先完成打包。 |
-| `npm run test:desktop -- wsl history` | 用打包扩展验证跨工作区会话冷启动、原面板追问、切回原会话、草稿隔离和新聊天归属。也可使用 `ssh history` 或 `remote-wsl history`。 |
+| `npm run test:desktop -- wsl history` | 用打包扩展验证跨工作区会话冷启动、原面板追问、切回原会话、草稿隔离和新聊天归属。WSL 映射模式还验证工作区审批选择和 Markdown 导入导出。也可使用 `ssh history` 或 `remote-wsl history`。 |
 | `npm run test:desktop -- remote-wsl ports` | 在真实工作台选择打开方式，通过隔离的 HTTP 服务验证创建、复用、删除和端口释放。也可使用 `wsl ports` 或 `ssh ports`。 |
 | `npm run test:desktop -- unc context` | 在独立 Windows VS Code 窗口打开临时 WSL 工程，验证打包扩展将真实编辑器选区和标签路径传给隔离模型服务。 |
 

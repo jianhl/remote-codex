@@ -517,7 +517,8 @@ def rename_chats(page, send, measure):
     expect(current).to_be_disabled()
     row = {'id': 'live', 'title': '核对发布记录', 'updated': 1000}
     other = {'id': 'elsewhere', 'title': '生产环境日志', 'updated': 2000, 'project': '/other', 'activity': {}}
-    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsSteer': True, 'threadId': 'live',
+    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsChatTransfer': True,
+             'supportsSteer': True, 'threadId': 'live',
              'threadTitle': row['title'], 'turnId': 'running', 'running': [row],
              'tasks': [{'id': 'running', 'status': 'inProgress', 'entries': [
                  {'id': 'user', 'kind': 'user', 'text': '请保留消息原文'}]}]}
@@ -571,6 +572,16 @@ def rename_chats(page, send, measure):
     req = page.evaluate("packets.filter(p=>p.type==='browse' && p.requestId).at(-1)")
     send({'type': 'chatHistory', 'all': True, 'requestId': req['requestId'], 'rows': [row, other], 'next': None})
     first = page.locator('#quickList .recent').first
+    for width in (240, 375):
+        measure(width, 520, ',#quick,#quickTools,#quickFilter,#quickList,.chat-row,.recent,#importChat')
+    export = page.locator('#quickList .rename-chat + .export-chat').first
+    expect(export).to_have_accessible_name('导出聊天 · ' + other['title'])
+    export.click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'exportChat', 'threadId': other['id'], 'fromHistory': True}
+    expect(draft).to_have_value('不要发送的草稿')
+    page.locator('#importChat').click()
+    assert page.evaluate('packets.at(-1)') == 'importChat'
+    expect(page.locator('#quick')).to_be_visible()
     first.press('F2')
     expect(field).to_have_value(other['title'])
     field.press('Escape')
@@ -600,6 +611,8 @@ def rename_chats(page, send, measure):
 
     page.locator('#project').click()
     send({'type': 'page', 'cwd': FOLDER, 'rows': [row], 'next': None})
+    page.locator('#sessions .export-chat').click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'exportChat', 'threadId': row['id'], 'fromHistory': False}
     page.locator('#sessions .rename-chat').click()
     field.fill('取消改名')
     page.locator('#cancelRename').click()
@@ -1370,14 +1383,23 @@ def add_menu(page, send, measure, widths):
              'supportsSettings': True, 'supportsAdd': True, 'supportsQuestionCards': True, 'supportsFirstChoice': True, 'supportsSessionSettings': True,
              'supportsSteer': True, 'access': 'full', 'running': []}
     send({**SNAPSHOT, 'state': {**fresh, 'access': 'inherit'}, 'projectKey': 'access'})
-    expect(page.locator('#mode')).to_have_text('跟随 Codex')
+    expect(page.locator('#mode')).to_have_text('帮我批准')
+    send({**SNAPSHOT, 'state': {**fresh, 'access': 'auto', 'workspaceAccess': 'auto'}, 'projectKey': 'access'})
     page.locator('#mode').click()
-    expect(page.locator('#inheritAccess')).to_be_hidden()
+    expect(page.locator('#inheritAccess')).to_have_count(0)
+    expect(page.locator('#options [data-access=auto]')).to_have_attribute('aria-pressed', 'true')
     page.locator('#options [data-access=ask]').click()
+    changed = page.evaluate('packets.at(-1)')
+    assert changed['type'] == 'workspaceAccess' and changed['access'] == 'ask'
+    send({**SNAPSHOT, 'state': {**fresh, 'access': 'ask', 'workspaceAccess': 'ask'}, 'projectKey': 'access'})
+    send({'type': 'settingsResult', 'threadId': None, 'requestId': changed['requestId']})
     expect(page.locator('#mode')).to_have_text('请求批准')
     page.locator('#mode').click()
-    page.locator('#inheritAccess').click()
-    expect(page.locator('#mode')).to_have_text('跟随 Codex')
+    page.locator('#options [data-access=full]').click()
+    changed = page.evaluate('packets.at(-1)')
+    send({'type': 'settingsResult', 'threadId': None, 'requestId': changed['requestId'], 'error': '保存失败'})
+    expect(page.locator('#mode')).to_have_text('请求批准')
+    expect(page.locator('#alert')).to_contain_text('保存失败')
     send({**SNAPSHOT, 'state': fresh, 'projectKey': 'add'})
     latest = lambda key: page.evaluate("key=>packets.filter(p=>p.type===key).at(-1)?.requestId", key)
     last = lambda: page.evaluate("packets.at(-1)")

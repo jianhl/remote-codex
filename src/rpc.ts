@@ -47,6 +47,15 @@ export interface WireAccess {
   sandboxPolicy?: { type: string };
   sandbox?: { type: string };
 }
+export interface ThreadResult extends WireAccess {
+  collaborationMode?: { mode: string } | null;
+  disabledPluginIds?: string[];
+  model: string;
+  reasoningEffort?: string | null;
+  serviceTier?: string | null;
+  thread: { id: string; cwd: string; source?: string; originator?: string | null; model?: string | null; reasoningEffort?: string | null;
+    name?: string | null; preview?: string; path?: string | null; status?: { type: string } };
+}
 export interface Params {
   threadName?: string;
   threadSettings?: WireAccess & { model: string; effort: string | null; serviceTier: string | null;

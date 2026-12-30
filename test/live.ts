@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '../src/client';
+import { decodeChat, encodeChat } from '../src/chatFile';
 import { projectPaths } from '../src/paths';
 import { itemPictureQuery } from '../src/pictureSource';
 import type { State } from '../src/protocol';
@@ -29,6 +30,10 @@ async function main() {
       await users[i].send(presence(true));
     }
     const [a, b] = users;
+    assert.equal(states[0].access, 'auto');
+    await a.send({ type: 'workspaceAccess', access: 'readOnly' });
+    await until(() => states[1].access === 'readOnly', '工作区共享新聊天权限');
+    assert.equal(f.count, 0);
     const catalog = await a.send({ type: 'models' });
     assert.ok(catalog?.type === 'models');
     const model = catalog.models.find(m => m.efforts.includes('max') && m.tiers?.some(t => t.id === 'priority'));
@@ -268,6 +273,7 @@ async function main() {
 
     const other = users[2] = await Client.connect(otherPaths, s => { states[2] = s; }, () => {}, start);
     await until(() => states[2]?.ready, '其他工作区常驻服务就绪');
+    assert.equal(states[2].access, 'auto');
     f.setNext('wait');
     await other.send({ type: 'send', threadId: null, text: '检查全部工作区的执行状态', access: 'full' });
     await f.waitRequest();
@@ -315,8 +321,52 @@ async function main() {
     await until(() => !existsSync(otherPaths.socket), '重新打开的工作区已退出');
     console.log('跨窗口、跨工作区直接修改聊天标题，不影响运行或排序，重新启动后从 Codex 恢复');
 
+    const exported = await a.send({ type: 'exportChat', threadId: otherThread });
+    assert.ok(exported?.type === 'exportChat');
+    assert.equal(exported.chat.title, '离线工程标题');
+    assert.equal(exported.chat.turns[0][0].text, '检查全部工作区的执行状态');
+    assert.equal(exported.chat.turns[0].at(-1)?.role, 'assistant');
+    assert.ok(!existsSync(otherPaths.socket));
+    assert.equal(states[0].threadId, goalThread);
+    const chat = decodeChat(encodeChat(exported.chat, '记录.md'), '记录.md');
+    // 超过实时快照的 40 轮和单条消息的 48000 字符，重新导出必须能逐页取回原文。
+    for (let i = 0; i < 40; i++) chat.turns.push([{ role: 'user', text: '第 ' + i + ' 条' },
+      { role: 'assistant', text: i === 1 ? '长'.repeat(50000) : '已收到', phase: 'final_answer' }]);
+    chat.turns.push([{ role: 'user', text: '检查菜单检查.txt' }, { role: 'assistant', text: '完成。', phase: 'final_answer' }]);
+    await a.send({ type: 'switch', threadId: null });
+    await a.send({ type: 'workspaceAccess', access: 'auto' });
+    const previous = states[1].threadId;
+    await a.send({ type: 'importChat', chat });
+    const copy = states[0].threadId;
+    assert.ok(copy && copy !== otherThread && copy !== goalThread);
+    assert.equal(states[1].threadId, previous);
+    assert.equal(states[0].threadTitle, chat.title);
+    assert.equal(states[0].access, 'auto');
+    assert.equal(states[0].turnId, null);
+    assert.ok(states[0].earlierTurns);
+    assert.equal(states[0].tasks.length, 40);
+    const imported = await a.send({ type: 'browse', cursor: null });
+    assert.ok(imported?.type === 'page' && imported.rows.some(r => r.id === copy && r.title === chat.title));
+    assert.equal(f.count, beforeRename);
     await a.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '释放服务');
+    const resumed = users[4] = await Client.connect(paths, s => { states[0] = s; }, () => {}, start);
+    await until(() => states[0]?.ready && states[0].threadId === copy && states[0].historySnapshot, '重新打开导入的会话');
+    const again = await resumed.send({ type: 'exportChat', threadId: copy });
+    assert.ok(again?.type === 'exportChat');
+    assert.deepEqual(again.chat, chat);
+    assert.equal(f.count, beforeRename);
+    f.setNext('wait');
+    await resumed.send({ type: 'send', threadId: copy, text: '在原有记录上继续' });
+    await f.waitRequest();
+    assert.equal(f.lastInput.projectFile, true);
+    assert.equal(states[0].access, 'auto');
+    f.release();
+    await until(() => !states[0].turnId, '导入后续聊完成');
+    assert.equal(states[0].tasks.at(-1)?.entries[0].text, '在原有记录上继续');
+    console.log('跨工作区导出、Markdown 导入、重启后重读及带上下文续聊通过，导入未请求模型');
+    await resumed.send({ type: 'stop' });
+    await until(() => !existsSync(paths.socket), '导入测试退出');
   } finally {
     for (const c of users) c.dispose();
     for (const [service, state] of [[paths, states[0]], [otherPaths, states[3] ?? states[2]]] as const) {

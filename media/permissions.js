@@ -3,9 +3,8 @@ const $ = id => document.getElementById(id);
 const menu = $('options');
 const trigger = $('mode');
 const choices = [...menu.querySelectorAll('[data-access]')];
-const inherit = $('inheritAccess');
 const readOnly = document.querySelector('#info [data-access="readOnly"]');
-export const accessNames = { ask: '请求批准', auto: '帮我批准', full: '完全访问', readOnly: '只读', custom: '自定义', inherit: '跟随 Codex' };
+export const accessNames = { ask: '请求批准', auto: '帮我批准', full: '完全访问', readOnly: '只读', custom: '自定义' };
 const open = () => menu.matches(':popover-open');
 
 function place() {
@@ -21,12 +20,11 @@ export function setupPermissions(send, change) {
   let state;
   let draft;
   let pending;
-  const selected = () => draft ?? state?.access ?? (state?.supportsSessionSettings ? 'inherit' : state?.supportsSettings ? 'full' : 'ask');
+  const selected = () => draft ?? (accessNames[state?.access] ? state.access : state?.workspaceAccess ??
+    (state?.ready && !state.supportsSettings ? 'ask' : 'auto'));
 
   function draw() {
     const access = selected();
-    inherit.hidden = !state?.supportsSessionSettings || !!state.threadId || !draft;
-    inherit.disabled = trigger.disabled;
     trigger.dataset.access = access;
     trigger.textContent = accessNames[access] || '自定义';
     trigger.title = '审批方式 · ' + trigger.textContent;
@@ -42,17 +40,10 @@ export function setupPermissions(send, change) {
     const access = b.dataset.access;
     if (open()) menu.hidePopover();
     if (b === readOnly) b.closest('aside').hidden = true;
-    if (selected() === access) return;
-    // 新聊天尚无线程，只在首次提交时附带选择。已存在的会话立即通知常驻服务，不需要额外发言。
-    if (state.threadId && state.supportsSettings) pending = change({ access });
-    else draft = access;
-    draw();
-    trigger.focus();
-  };
-  inherit.onclick = () => {
-    if (state.threadId || !state.supportsSessionSettings) return;
-    menu.hidePopover();
-    draft = undefined;
+    if (selected() === access && (!state.threadId || !state.workspaceAccess || state.workspaceAccess === access)) return;
+    // 新聊天也立即保存。旧后台没有工作区选择时，仍在首次提交时显式传递。
+    if (!state.threadId || !state.supportsSettings) draft = access;
+    if (state.supportsSettings && (state.threadId || state.workspaceAccess)) pending = change({ access });
     draw();
     trigger.focus();
   };
@@ -65,7 +56,7 @@ export function setupPermissions(send, change) {
   menu.onkeydown = trigger.onkeydown = e => {
     if (!open() || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
     e.preventDefault();
-    const buttons = [inherit, ...choices].filter(b => !b.hidden && !b.disabled);
+    const buttons = choices.filter(b => !b.disabled);
     if (!buttons.length) return;
     const index = buttons.indexOf(document.activeElement);
     const next = index < 0 && e.key === 'ArrowUp' ? buttons.length - 1 :
@@ -85,13 +76,13 @@ export function setupPermissions(send, change) {
     },
     result(id) {
       if (id !== pending) return false;
-      pending = undefined;
+      pending = draft = undefined;
       return true;
     },
     selection() {
       // 不向旧后台暗示它已经拥有完全访问权限。
       if (!state.supportsSettings) return { readOnly: selected() === 'readOnly' };
-      return !state.threadId && selected() !== 'inherit' ? { access: selected() } : {};
+      return !state.threadId ? { access: selected() } : {};
     },
   };
 }
