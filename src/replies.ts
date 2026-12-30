@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import MarkdownIt from 'markdown-it';
-import { firstOption, type AutoChoice } from './autoChoice';
+import { firstOption, type BackgroundModel } from './backgroundModel';
 import type { AutoSelectMode, Entry, Question, ReplyCard, State } from './protocol';
 
 const md = new MarkdownIt();
@@ -46,7 +46,7 @@ export function replyOptions(entry: Entry): Pick<ReplyCard, 'questions' | 'numbe
 export class Replies {
   private readonly jobs = new WeakMap<State, { timer: NodeJS.Timeout; controller: AbortController }>();
 
-  constructor(private readonly model: AutoChoice, private readonly changed: () => void) {}
+  constructor(private readonly model: BackgroundModel, private readonly changed: () => void) {}
 
   private cancel(s: State) {
     const job = this.jobs.get(s);

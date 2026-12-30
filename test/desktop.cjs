@@ -187,6 +187,7 @@ async function run() {
       const count = () => browser.contexts().flatMap(c => c.pages()).length;
       const original = count();
       await frame.locator('#timeline').getByText('当前工作区任务已完成').waitFor();
+      await frame.locator('#title').filter({ hasText: '核对项目发布进度' }).waitFor();
       await prompt.fill('留在原聊天的草稿');
       const rename = async (button, title) => {
         await button.click();
@@ -204,9 +205,9 @@ async function run() {
       await rows.filter({ hasText: localTitle }).waitFor();
       assert.equal(await rows.count(), 1);
       await tabs.getByText('全部工作区').click();
-      await rows.filter({ hasText: '其他工作区任务' }).waitFor();
+      await rows.filter({ hasText: '整理其他工作区任务' }).waitFor();
       assert.equal(await rows.count(), 2);
-      const external = frame.locator('#quickList .chat-row').filter({ hasText: '其他工作区任务' });
+      const external = frame.locator('#quickList .chat-row').filter({ hasText: '整理其他工作区任务' });
       await external.hover();
       await rename(external.locator('.rename-chat'), otherTitle);
       await rows.filter({ hasText: otherTitle }).click();
@@ -284,6 +285,34 @@ async function run() {
         await rows.filter({ hasText: otherTitle }).waitFor();
         assert.equal(await rows.count(), 2);
         console.log(mode, '默认 Markdown 跨工作区导出、取消选择、导入新会话、切回草稿和工作区审批方式通过');
+        const remove = async (folder, confirm, draft = '保留新聊天草稿') => {
+          await row.hover();
+          await row.locator('.rename-chat + .delete-chat').click();
+          const modal = page.locator('.monaco-dialog-box:visible').filter({ hasText: '永久删除这条聊天' });
+          await modal.waitFor();
+          const detail = await modal.innerText();
+          assert.ok(detail.includes(otherTitle) && detail.includes('.remote-codex-test-') && detail.includes('/' + folder));
+          if (confirm) await modal.locator('.monaco-button').filter({ hasText: '删除' }).click();
+          else await page.keyboard.press('Escape');
+          await modal.waitFor({ state: 'hidden' });
+          if (confirm) await row.waitFor({ state: 'detached' });
+          else await row.waitFor();
+          await wait(async () => (await prompt.inputValue()) === draft, '确认删除后展示正确的草稿');
+        };
+        await rows.filter({ hasText: otherTitle }).click();
+        await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor();
+        await prompt.fill('仅属于导入会话的草稿');
+        await history.click();
+        await remove('project', false, '仅属于导入会话的草稿');
+        await remove('project', true);
+        await frame.locator('#timeline').getByText('原工作区收到新消息').waitFor({ state: 'hidden' });
+        assert.equal(await rows.count(), 1);
+        await tabs.getByText('全部工作区').click();
+        await rows.filter({ hasText: otherTitle }).waitFor();
+        await remove('other-project', true);
+        await rows.filter({ hasText: '本周发布完成' }).waitFor();
+        assert.equal(await rows.count(), 1);
+        console.log(mode, 'VS Code 首条消息自动命名、取消删除、确认删除当前及其他工作区的同名记录通过');
       }
       return;
     }
@@ -550,7 +579,8 @@ async function run() {
     assert.ok((await frame.locator('#autoResult').innerText()).includes('等待超时'));
     await frame.locator('#activeChats').waitFor({ state: 'hidden' });
     await frame.locator('#history').click();
-    await frame.locator('#quickList .recent').filter({ hasText: '第二条会话独立运行' }).first().click();
+    await frame.locator('#quickList .recent').filter({ hasText: '整理第二个项目' }).click();
+    await frame.locator('#timeline').getByText('第二条会话独立运行', { exact: true }).waitFor();
     await frame.locator('#timeline').getByText('第二条会话独立完成', { exact: true }).waitFor();
   } catch (error) {
     console.error('测试窗口数', browser?.contexts().flatMap(c => c.pages()).length);

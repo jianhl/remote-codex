@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { additionalContext } from './ideContext';
 import { exportChat, importChat } from './chatTransfer';
+import { BackgroundModel } from './backgroundModel';
 import { Approvals } from './approvals';
 import { Replies } from './replies';
 import { Additions, files } from './additions';
@@ -143,11 +144,14 @@ export class Session {
   private readonly presences = new Map<object, Presence>();
   private readonly threads = new Map<string, State>();
   private lastRename?: State['lastRename'];
+  private lastDeleted?: string;
+  private readonly naming = new Map<string, AbortController>();
   private readonly retryNotices = new WeakMap<State, string>();
   private readonly observed = new WeakMap<State, ObservedHistory>();
   private readonly coldTimers = new Map<State, NodeJS.Timeout>();
   private readonly unsubscribing = new Map<string, Promise<unknown>>();
   private submitting?: State;
+  private readonly background: BackgroundModel;
   readonly approvals: Approvals;
   private readonly replies: Replies;
   private readonly discovered = new Map<string, string>();
@@ -167,11 +171,12 @@ export class Session {
 
   constructor(private readonly rpc: Rpc, cwd: string, private readonly index: string, codexPid?: number,
     private readonly changed: (threadId?: string) => void = () => {}, private workspace?: WorkspaceScope,
-    private readonly workspaceIndexes?: string) {
+    private readonly workspaceIndexes?: string, private readonly enqueue: Enqueue = run => run()) {
     this.history = new History(rpc);
     this.additions = new Additions(rpc, cwd);
-    this.approvals = new Approvals(rpc, changed);
-    this.replies = new Replies(this.approvals.model, changed);
+    this.background = new BackgroundModel(rpc);
+    this.approvals = new Approvals(rpc, changed, this.background);
+    this.replies = new Replies(this.background, changed);
     this.active = this.blank(cwd, codexPid);
     this.active.ready = false;
   }
@@ -215,6 +220,7 @@ export class Session {
       supportsAllChats: true,
       supportsCrossProjectActivity: true,
       supportsThreadRename: true,
+      supportsThreadDelete: true,
       supportsChatTransfer: true,
       supportsPassiveHistory: true,
       supportsHistorySync: true,
@@ -311,7 +317,7 @@ export class Session {
       access: !s.threadId || s.historySnapshot ? this.workspaceAccess : s.access,
       notice: s.notice || this.retryNotices.get(s) || '',
       ready: this.active.ready, automaticApprovals: this.approvals.automatic,
-      connections: this.views.size, running, lastRename: this.lastRename,
+      connections: this.views.size, running, lastRename: this.lastRename, lastDeleted: this.lastDeleted,
       cachedThreads: this.threads.size, idleSeconds, serverTime: Date.now() };
   }
 
@@ -520,7 +526,7 @@ export class Session {
       if (query.type === 'exportChat')
         return { type: 'exportChat', threadId: thread.id, chat: await exportChat(this.rpc, thread.id, threadTitle(thread)) };
       const workspace = project === this.project ? scope : this.projects.get(project)?.workspace;
-      return { type: 'locate', threadId: thread.id, cwd: thread.cwd, workspace };
+      return { type: 'locate', threadId: thread.id, cwd: thread.cwd, workspace, title: threadTitle(thread) };
     }
     const project = query.project ?? this.project;
     const location = project === this.project ? { cwd: folder, workspace: scope } : this.projects.get(project);
@@ -566,7 +572,31 @@ export class Session {
     return thread;
   }
 
+  /** 在队列外等待模型。只有最终的元数据操作与手动改名、删除串行执行。 */
+  private async autoTitle(s: State, prompt: string) {
+    const id = s.threadId;
+    if (!id || s.threadTitle || !prompt.trim()) return;
+    const controller = new AbortController();
+    this.naming.set(id, controller);
+    try {
+      const name = await this.background.title(s, prompt, controller.signal);
+      if (!name || controller.signal.aborted) return;
+      await this.enqueue(async () => {
+        if (controller.signal.aborted) return;
+        const thread = await this.checkProject(id);
+        if (controller.signal.aborted) return;
+        const saved = threadTitle({ name: thread.name });
+        if (!saved) await this.rpc.request('thread/name/set', { threadId: id, name });
+        if (controller.signal.aborted) return;
+        this.updateTitle(id, saved ?? name);
+        this.changed();
+      });
+    } catch { /* 生成失败时继续显示首条消息的预览，不干扰主任务。 */ }
+    finally { this.naming.delete(id); }
+  }
+
   private updateTitle(id: string, title: string) {
+    this.naming.get(id)?.abort();
     const s = this.threads.get(id);
     if (s) {
       s.threadTitle = title;
@@ -575,6 +605,45 @@ export class Session {
       if (watch?.checking) this.observed.set(s, { ...watch, checking: false });
     }
     this.lastRename = { id, title };
+  }
+
+  /** 只在所属工程的操作队列里删除。App Server 负责检查其他写入进程和清理持久化数据。 */
+  private async deleteChat(threadId: string) {
+    const thread = await this.checkProject(threadId);
+    const cached = this.threads.get(threadId);
+    if ((cached && busy(cached)) || thread.status?.type === 'active')
+      throw new Error('聊天仍在执行或等待确认，请先停止任务或等待完成。');
+    if (cached?.writerConflict || cached?.historySnapshot && cached.tasks.at(-1)?.status === 'inProgress')
+      throw new Error('其他进程正在使用此聊天，请刷新历史记录后重试。');
+    try {
+      await this.rpc.request('thread/delete', { threadId });
+    } catch (error) {
+      if ((error as { code?: number })?.code === -32601)
+        throw new Error('执行端 Codex 暂不支持删除，请更新后重试。');
+      if (hasActiveWriter(error, threadId)) throw new Error('其他进程正在使用此聊天，释放后再删除。');
+      throw error;
+    }
+    this.naming.get(threadId)?.abort();
+    if (cached) {
+      this.replies.clear(cached);
+      this.observed.delete(cached);
+      clearTimeout(this.coldTimers.get(cached));
+      this.coldTimers.delete(cached);
+      this.threads.delete(threadId);
+    }
+    this.discovered.delete(threadId);
+    if (this.lastRename?.id === threadId) this.lastRename = undefined;
+    this.lastDeleted = threadId;
+    const { history, codexPid } = this.active;
+    const index = history.findIndex(row => row.id === threadId);
+    if (index !== -1) history.splice(index, 1);
+    // 只重置正在看这条会话的窗口。不同窗口各自得到独立的空会话。
+    if (this.active.threadId === threadId) this.active = this.blank(this.folder, codexPid, history);
+    for (const [client, view] of this.views) {
+      if (view.threadId === threadId) this.views.set(client, this.blank(this.folder, codexPid, history));
+    }
+    this.refreshPresence();
+    this.save(this.active);
   }
 
   private async notifyTitleOwner(project: string, threadId: string) {
@@ -616,7 +685,7 @@ export class Session {
   }
 
   // 只跟踪可见的历史。同一线程的多个视图共用一次检查，仅重新订阅时进入工程队列。
-  pollHistory(enqueue: Enqueue = run => run()) {
+  pollHistory() {
     const checks: Promise<void>[] = [];
     for (const [client, presence] of this.presences) {
       const s = this.views.get(client);
@@ -624,14 +693,14 @@ export class Session {
       const watch = this.observed.get(s);
       if (!watch || watch.checking) continue;
       watch.checking = true;
-      checks.push(this.syncHistory(s, s.threadId, client, watch, enqueue).catch(() => {
+      checks.push(this.syncHistory(s, s.threadId, client, watch).catch(() => {
         // 轮次落盘和归档时可能暂时无法读取。保留上一份快照，下一次检查再试。
       }).finally(() => { watch.checking = false; }));
     }
     return Promise.all(checks);
   }
 
-  private async syncHistory(s: State, id: string, client: object, watch: ObservedHistory, enqueue: Enqueue) {
+  private async syncHistory(s: State, id: string, client: object, watch: ObservedHistory) {
     const scope = this.scope(client);
     const current = () => this.observed.get(s) === watch && this.views.get(client) === s &&
       this.presences.get(client)?.visible === true && this.scope(client) === scope && this.submitting !== s;
@@ -641,7 +710,7 @@ export class Session {
       const owner = await writerPid(this.rpc.codexHome, id);
       conflict.nextCheck = Date.now() + (owner === undefined ? fallbackRetryMs : writerCheckMs);
       if (owner !== undefined && (owner === 0 || owner !== conflict.pid)) {
-        return enqueue(async () => {
+        return this.enqueue(async () => {
           if (!current() || !s.writerConflict) return;
           await this.openThread(id, s, scope);
           this.changed();
@@ -732,6 +801,7 @@ export class Session {
   async act(action: Action, client?: object) {
     const s = client ? this.views.get(client) : this.active;
     if (!s || !s.ready) throw new Error('服务还在初始化或窗口已断开');
+    if (action.type === 'deleteChat') return this.deleteChat(action.threadId);
     if (action.type === 'workspaceAccess') {
       if (s.threadId) throw new Error('会话已切换，请重新选择审批方式。');
       this.save(s, undefined, action.access);
@@ -777,6 +847,7 @@ export class Session {
       }
       // 只写会话元数据。无需切换、恢复线程或改动提交索引，也不会抢占正在运行的轮次。
       const name = action.name.trim();
+      this.naming.get(threadId)?.abort();
       await this.rpc.request('thread/name/set', { threadId, name });
       this.updateTitle(threadId, name);
       if (project !== this.project) void this.notifyTitleOwner(project, threadId);
@@ -806,7 +877,7 @@ export class Session {
     this.prune();
   }
 
-  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' | 'workspaceAccess' | 'importChat' }>, s: State, client?: object) {
+  private async apply(action: Exclude<Action, { type: 'refreshHistory' | 'rename' | 'refreshTitle' | 'workspaceAccess' | 'importChat' | 'deleteChat' }>, s: State, client?: object) {
     const scope = this.scope(client);
     const folder = scope?.roots[0] ?? s.cwd;
     const cwd = s.threadId ? s.cwd : folder;
@@ -945,6 +1016,7 @@ export class Session {
         { ...params, objective: action.objective.trim(), status: 'active' });
       s.goal = goal;
       this.save(s, Math.floor(sentAt / 1000) * 1000);
+      if (creating) void this.autoTitle(s, action.objective);
       return;
     }
     if (s.turnId || s.approvals.length) throw new Error('任务已启动，草稿已保留，请确认后追加。');
@@ -963,6 +1035,7 @@ export class Session {
     // stdout 同一批次可能先发出 started 甚至 completed，不能把完成的任务重置成运行中。
     if (!s.tasks.some(t => t.id === turn.id)) this.updateTurn(s, turn);
     if (s.turnId === turn.id) s.live = selection(s);
+    if (creating) void this.autoTitle(s, action.text);
   }
 
   private updateTurn(s: State, turn: WireTurn) {
@@ -1034,7 +1107,7 @@ export class Session {
   }
 
   event(method: string, p: Params, id?: Id) {
-    if (this.approvals.model.event(method, p, id)) return;
+    if (this.background.event(method, p, id)) return;
     if (this.loading?.events && p.threadId === this.loading.id) {
       this.loading.events.push([method, p, id]);
       return;

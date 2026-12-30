@@ -20,6 +20,9 @@ function setup(t: TestContext) {
   const turn = { id: 'v1', items: [], status: 'inProgress' as const };
   const rpc: Rpc = {
     async request<T>(method: string, params: object) {
+      // 以下用例记录持久会话的请求，另测支持临时线程的执行端。
+      if (method === 'thread/start' && 'ephemeral' in params && params.ephemeral)
+        throw new Error('测试执行端不支持临时会话');
       calls.push([method, params]);
       const values: Record<string, unknown> = {
         'thread/start': result, 'thread/read': result, 'thread/resume': { ...result, sandbox: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' }, 'thread/turns/list': { data: [] }, 'thread/goal/get': { goal: null },
@@ -108,6 +111,160 @@ test('导出仅允许已核验来源及归属的线程，查询不切换或写�
   equal(session.state, s);
   equal(s.turnId, 'v1');
   equal(readFileSync(index, 'utf8'), before);
+});
+
+function titleFixture(t: TestContext) {
+  const context = setup(t);
+  const { rpc, session, dir } = context;
+  const request = rpc.request.bind(rpc);
+  const background: [string, object][] = [];
+  const names: string[] = [];
+  const thread = { id: 't1', cwd: dir, name: '' };
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method === 'thread/start' && 'ephemeral' in params && params.ephemeral) {
+      background.push([method, params]);
+      return { thread: { id: 'title', ephemeral: true } } as T;
+    }
+    if ('threadId' in params && params.threadId === 'title') {
+      background.push([method, params]);
+      return { turn: { id: 'generate' } } as T;
+    }
+    if (method === 'thread/read') return { thread } as T;
+    if (method === 'thread/name/set') {
+      thread.name = (params as { name: string }).name;
+      names.push(thread.name);
+      return {} as T;
+    }
+    if (method === 'thread/delete') return {} as T;
+    return request<T>(method, params);
+  };
+  const finish = async (text: string) => {
+    session.event('turn/completed', { threadId: 'title', turn: { id: 'generate', status: 'completed',
+      items: [{ type: 'agentMessage', id: 'a', text }] } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { ...context, background, names, thread, finish };
+}
+
+test('首条消息生成一次隔离标题，不发送编辑器上下文，切换窗口后仍保存到原会话', async t => {
+  const { session, background, names, finish, index, complete } = titleFixture(t);
+  await session.restore();
+  const text = '更新自动化测试，检查发布流程';
+  await session.act({ type: 'send', threadId: null, text,
+    ide: { activeFile: 'private.ts', selection: '私密选区', openTabs: ['secret.md'] } });
+  const before = readFileSync(index, 'utf8');
+  const first = session.state;
+  const viewer = {};
+  session.attach(viewer);
+  await session.act({ type: 'switch', threadId: null }, viewer);
+  const switched = readFileSync(index, 'utf8');
+  ok(!before.includes(text));
+  deepEqual(background.map(([method]) => method), ['thread/start', 'turn/start']);
+  const options = background[0][1] as Record<string, unknown>;
+  equal(options.ephemeral, true);
+  equal(options.isolatedDynamicTools, true);
+  deepEqual(options.environments, []);
+  deepEqual(options.dynamicTools, []);
+  equal(options.model, first.model);
+  equal(options.sandbox, 'read-only');
+  ok(!/private\.ts|私密选区|secret\.md/.test(JSON.stringify(background)));
+  const input = (background[1][1] as { input: { text: string }[] }).input;
+  deepEqual(JSON.parse(input[0].text), { prompt: text });
+  await finish('{"title":"  验证自动化发布流程  "}');
+  deepEqual(names, ['验证自动化发布流程']);
+  equal(session.state.threadId, null);
+  equal(first.tasks.length, 1);
+  equal(first.turnId, 'v1');
+  equal(session.snapshot(viewer).running?.[0].title, names[0]);
+  equal(session.snapshot(viewer).lastRename?.title, names[0]);
+  equal(readFileSync(index, 'utf8'), switched);
+  equal(background.at(-1)?.[0], 'thread/unsubscribe');
+  complete();
+  await session.act({ type: 'switch', threadId: 't1' }, viewer);
+  await session.act({ type: 'send', threadId: 't1', text: '追问' }, viewer);
+  equal(background.filter(([m]) => m === 'thread/start').length, 1);
+  equal(session.state.threadTitle, names[0]);
+});
+
+test('手工改名和删除取消未完成的自动标题，迟到的生成结果不覆盖已保存的名称', async t => {
+  for (const action of ['rename', 'other', 'delete'] as const) {
+    const { session, background, thread, start, names, complete, finish } = titleFixture(t);
+    await start();
+    if (action === 'rename') await session.act({ type: 'rename', threadId: 't1', name: '手工名称' });
+    if (action === 'other') thread.name = '其他工程已改名';
+    if (action === 'delete') {
+      complete();
+      await session.act({ type: 'deleteChat', threadId: 't1' });
+    }
+    await finish('{"title":"迟到的自动标题"}');
+    deepEqual(names, action === 'rename' ? ['手工名称'] : []);
+    if (action === 'other') equal(session.state.threadTitle, '其他工程已改名');
+    if (action !== 'other') ok(background.some(([m]) => m === 'turn/interrupt'));
+    equal(background.at(-1)?.[0], 'thread/unsubscribe');
+    if (action === 'delete') equal(session.state.threadId, null);
+  }
+});
+
+test('自动标题为空、多行、超长或无法解析时，保留原始会话，主任务正常运行', async t => {
+  for (const raw of ['{}', 'invalid', ...['', '甲\n乙', '字'.repeat(81)].map(title => JSON.stringify({ title }))]) {
+    const { session, start, names, finish } = titleFixture(t);
+    await start();
+    await finish(raw);
+    deepEqual(names, []);
+    equal(session.state.threadTitle, undefined);
+    equal(session.state.notice, '');
+    equal(session.state.turnId, 'v1');
+  }
+});
+
+test('删除严格核验所属工程、来源和执行状态，失败不清索引，成功只重置相关窗口', async t => {
+  const { start, complete, session, rpc, dir, index } = setup(t);
+  const action = { type: 'deleteChat', threadId: 't1' } as const;
+  ok(validAction(action));
+  for (const threadId of ['', null, 1, 'x'.repeat(257)]) ok(!validAction({ ...action, threadId }));
+  await start();
+  const watching = {}, elsewhere = {};
+  session.attach(watching);
+  session.attach(elsewhere);
+  await session.act({ type: 'switch', threadId: null }, elsewhere);
+  const before = readFileSync(index, 'utf8');
+  const thread = { id: 't1', source: 'cli', cwd: dir, status: { type: 'idle' } };
+  const deleted: object[] = [];
+  rpc.request = async <T>(method: string, params: object) => {
+    if (method === 'thread/read') return { thread } as T;
+    equal(method, 'thread/delete');
+    deleted.push(params);
+    if (deleted.length === 1) throw Object.assign(new Error('method not found'), { code: -32601 });
+    return {} as T;
+  };
+  await rejects(session.act({ ...action, threadId: 'unknown' }), /不属于/);
+  await rejects(session.act(action, elsewhere), /仍在执行/);
+  complete();
+  thread.status.type = 'active';
+  await rejects(session.act(action), /仍在执行/);
+  thread.status.type = 'idle';
+  thread.cwd = dir + '-elsewhere';
+  await rejects(session.act(action), /不一致/);
+  thread.cwd = dir;
+  thread.source = 'vscode';
+  await rejects(session.act(action), /不一致/);
+  thread.source = 'cli';
+  session.event('mcpServer/elicitation/request', { threadId: 't1', mode: 'url', url: 'https://example.com' }, 99);
+  await rejects(session.act(action), /仍在执行/);
+  session.event('serverRequest/resolved', { threadId: 't1', requestId: 99 });
+  deepEqual(deleted, []);
+  await rejects(session.act(action), /暂不支持删除/);
+  equal(readFileSync(index, 'utf8'), before);
+  equal(session.snapshot(watching).threadId, 't1');
+  const active = session.state;
+  await session.act(action, elsewhere);
+  equal(session.state, active);
+  equal(session.snapshot(watching).threadId, null);
+  equal(session.snapshot(watching).cachedThreads, 0);
+  equal(session.snapshot(elsewhere).lastDeleted, 't1');
+  deepEqual(deleted, [{ threadId: 't1' }, { threadId: 't1' }]);
+  deepEqual(JSON.parse(readFileSync(index, 'utf8')).history, []);
+  await rejects(session.act(action), /不属于/);
 });
 
 test('重命名验证目标和单行标题，成功后更新运行列表，不重启当前轮或改写工程索引', async t => {

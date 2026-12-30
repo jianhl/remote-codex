@@ -63,6 +63,8 @@ async function main() {
     assert.notEqual(state.pid, pid);
     assert.notEqual(state.codexPid, codexPid);
     assert.equal(state.threadId, threadId);
+    assert.equal(state.threadTitle, '核对项目发布进度');
+    assert.equal(f.titles, 1);
     assert.ok(!state.writerConflict);
     assert.equal(state.tasks[0].entries.at(-1)?.text, last);
     assert.equal(state.tasks[1].entries.at(-1)?.text, final);

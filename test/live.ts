@@ -55,6 +55,15 @@ async function main() {
     assert.equal(states[1].access, 'ask');
     assert.equal(states[0].pid, states[1].pid);
     assert.equal(states[0].codexPid, states[1].codexPid);
+    await until(() => states[0].threadTitle === '核对项目发布进度' && states[1].threadTitle === '整理第二个项目', '并行自动标题');
+    assert.equal(f.titles, 2);
+    assert.equal(states[1].running?.find(row => row.id === threadId)?.title, '核对项目发布进度');
+    const named = await b.send({ type: 'browse', cursor: null });
+    assert.ok(named?.type === 'page' && named.rows.length === 2);
+    assert.equal(named.rows.find(row => row.id === second)?.title, '整理第二个项目');
+    await assert.rejects(b.send({ type: 'deleteChat', threadId }), /仍在执行/);
+    assert.equal(states[0].turnId, turnId);
+    console.log('两个首轮分别生成标题，临时会话未进入历史，拒绝删除执行中的会话');
     const title = '验证两个窗口的标题';
     await b.send({ type: 'rename', threadId, name: title });
     await until(() => states[0].threadTitle === title, '两端同步运行中会话的新标题');
@@ -336,6 +345,7 @@ async function main() {
     await a.send({ type: 'switch', threadId: null });
     await a.send({ type: 'workspaceAccess', access: 'auto' });
     const previous = states[1].threadId;
+    const titles = f.titles;
     await a.send({ type: 'importChat', chat });
     const copy = states[0].threadId;
     assert.ok(copy && copy !== otherThread && copy !== goalThread);
@@ -364,7 +374,21 @@ async function main() {
     f.release();
     await until(() => !states[0].turnId, '导入后续聊完成');
     assert.equal(states[0].tasks.at(-1)?.entries[0].text, '在原有记录上继续');
+    assert.equal(f.titles, titles, '导入、重启和追问不应自动改名');
     console.log('跨工作区导出、Markdown 导入、重启后重读及带上下文续聊通过，导入未请求模型');
+    const observer = users[5] = await Client.connect(paths, s => { states[5] = s; }, () => {});
+    await until(() => states[5]?.threadId === copy, '另一窗口也看到导入的会话');
+    await observer.send({ type: 'deleteChat', threadId: copy });
+    await until(() => states[0].threadId === null && states[5].threadId === null, '两个窗口回到新聊天');
+    assert.equal(states[0].lastDeleted, copy);
+    assert.equal(states[0].tasks.length, 0);
+    assert.ok(!states[0].history.some(row => row.id === copy));
+    await assert.rejects(resumed.send({ type: 'switch', threadId: copy }), /不属于/);
+    const after = await resumed.send({ type: 'browse', all: true, cursor: null });
+    assert.ok(after?.type === 'page' && !after.rows.some(row => row.id === copy)
+      && after.rows.some(row => row.id === otherThread && row.title === chat.title));
+    assert.equal(f.titles, titles);
+    console.log('通过 Codex 删除导入副本，两个窗口和历史列表同步更新，跨工作区同名原会话保留');
     await resumed.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '导入测试退出');
   } finally {

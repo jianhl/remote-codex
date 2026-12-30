@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AutoChoice, firstOption } from './autoChoice';
+import { BackgroundModel, firstOption } from './backgroundModel';
 import { elicitation, formResult } from './elicitation';
 import type { Action, Approval, AutoSelectMode, Decision, Id, Presence, Question, State } from './protocol';
 import type { Params, Rpc } from './rpc';
@@ -70,11 +70,9 @@ export class Approvals {
   private readonly pending = new Map<string, Pending>();
   private settings: Presence = { type: 'presence', visible: false, timeoutSeconds: 10, decision: 'decline' };
   private viewers?: ReadonlyMap<State, Presence>;
-  readonly model: AutoChoice;
 
-  constructor(private readonly rpc: Rpc, private readonly changed: () => void) {
-    this.model = new AutoChoice(rpc);
-  }
+  constructor(private readonly rpc: Rpc, private readonly changed: () => void,
+    readonly model = new BackgroundModel(rpc)) {}
 
   get automatic() { return this.settings.approvalMode === 'automatic'; }
 

@@ -53,10 +53,11 @@ const additions = setupAddMenu({ send, changeSettings, changeGoal, refresh: erro
 } });
 // 草稿只在本窗口内存中按线程保存，不会发给其他电脑。切换工程时连同附件一起清空。
 const drafts = new Map();
+const deleted = new Set();
 let draftThread;
 function followThread(next) {
   if (next === draftThread) return;
-  if (draftThread !== undefined && !sending) {
+  if (draftThread !== undefined && !sending && !deleted.has(draftThread)) {
     const added = additions.draft();
     if (input.value || added) {
       drafts.set(draftThread, { text: input.value, added });
@@ -74,6 +75,7 @@ function followThread(next) {
 let recent = [];
 let visiting = false;
 let homeChatTransfer = false;
+let homeThreadDelete = false;
 let homeRunning = [];
 let homeRename;
 const chatHistory = setupChatHistory({ send, conversations, makeRow: recentRow, open: openHistory, visiting: () => visiting });
@@ -90,6 +92,7 @@ const paths = {
   question: 'M7 19l-4 1 1-4a9 9 0 1 1 3 3ZM9.5 9a2.5 2.5 0 1 1 4 2L12 12.4v1.1M12 16.5h.01',
   close: 'M6 6l12 12M18 6 6 18', expand: 'm5 9 7 7 7-7',
   pencil: 'm3 21 2-6L17 3a2.8 2.8 0 0 1 4 4L9 19ZM14 6l4 4',
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 14q0 1 1 1h10q1 0 1-1l1-14M10 10v7m4-7v7',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   mic: 'M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0zM4 11a8 8 0 0 0 16 0M12 19v3',
   back: 'M20 12H4m7-7-7 7 7 7', toggle: 'M5 12h.1M12 12h.1M19 12h.1',
@@ -563,7 +566,7 @@ function relativeTime(time) {
 function liveLabel(row) {
   return row.pending === 'approval' ? '待审批' : row.pending === 'question' ? '待回答' : '执行中';
 }
-function chatRow(row, choice, fromHistory = false) {
+function chatRow(row, choice, fromHistory = false, running) {
   const item = element('div', undefined, 'chat-row');
   item.dataset.id = row.id;
   item.append(choice);
@@ -578,6 +581,15 @@ function chatRow(row, choice, fromHistory = false) {
       event.preventDefault();
       edit.click();
     };
+  }
+  if (state?.ready && (fromHistory ? homeThreadDelete : state.supportsThreadDelete)) {
+    const remove = tool('trash', running ? '请等待任务结束后再删除' : '删除聊天',
+      () => send({ type: 'deleteChat', threadId: row.id, fromHistory }));
+    remove.className = 'delete-chat';
+    remove.disabled = !!running;
+    remove.setAttribute('aria-label', '删除聊天 · ' + row.title);
+    remove.setAttribute('aria-haspopup', 'dialog');
+    item.append(remove);
   }
   if (state?.ready && (fromHistory ? homeChatTransfer : state.supportsChatTransfer)) {
     const download = tool('download', '导出聊天', () => send({ type: 'exportChat', threadId: row.id, fromHistory }));
@@ -602,7 +614,7 @@ function recentRow(row, running, action, fromHistory = false) {
   b.title = [row.title, row.projectName && (row.project?.startsWith('workspace:') ? row.projectName : row.project),
     stamp.title].filter(Boolean).join('\n');
   b.append(element('span', row.title), stamp);
-  return chatRow(row, b, fromHistory);
+  return chatRow(row, b, fromHistory, running);
 }
 
 function conversations(rows, all) {
@@ -694,6 +706,24 @@ function renameChat(id, title) {
     session.title = title;
     if (library.open) listRows();
   }
+}
+function removeChat(id) {
+  if (deleted.has(id)) return;
+  deleted.add(id);
+  drafts.delete(id);
+  rename.removed(id);
+  chatHistory.remove(id);
+  recent = recent.filter(row => row.id !== id);
+  recentRows();
+  rows = rows.filter(row => row.id !== id);
+  if (selected === id) {
+    selected = older = null;
+    reading = verified = false;
+    pages = [null];
+    $('preview').replaceChildren(element('p', '选择一条会话查看内容。'));
+    libraryControls();
+  }
+  if (library.open && viewed) listRows();
 }
 function nearLatest() {
   const el = $('scroll');
@@ -912,6 +942,10 @@ function renderApprovals() {
 }
 
 window.addEventListener('message', ({ data }) => {
+  if (data.type === 'chatDeleted') return removeChat(data.threadId);
+  // 早于删除发出的分页请求可能更晚到达。
+  if ((data.type === 'chatHistory' || data.type === 'page') && data.rows && deleted.size)
+    data.rows = data.rows.filter(row => !deleted.has(row.id));
   if (data.type === 'renameResult') return rename.receive(data);
   if (data.type === 'turnHistory' || data.type === 'entryHistory') return history.receive(data);
   if (['plugins', 'apps', 'files'].includes(data.type)) return additions.receive(data);
@@ -936,6 +970,7 @@ window.addEventListener('message', ({ data }) => {
     state = data.state;
     visiting = !!data.visiting;
     homeChatTransfer = visiting ? !!data.homeChatTransfer : !!state?.supportsChatTransfer;
+    homeThreadDelete = visiting ? !!data.homeThreadDelete : !!state?.supportsThreadDelete;
     homeRunning = data.homeRunning ?? [];
     if (!state?.ready) chatHistory.close();
     upgrading = !!data.upgrading;
@@ -956,6 +991,7 @@ window.addEventListener('message', ({ data }) => {
       // 真正更换窗口工程时清空。仅打开其他工作区的会话时由 followThread 按线程保存草稿。
       lastWindow = windowKey;
       drafts.clear();
+      deleted.clear();
       draftThread = undefined;
       input.value = '';
       additions.restore();
@@ -968,6 +1004,7 @@ window.addEventListener('message', ({ data }) => {
       recent = [];
       runningKey = '';
     }
+    if (state?.lastDeleted) removeChat(state.lastDeleted);
     if (state?.ready) followThread(state.threadId ?? null);
     // 服务可合并连续的流式快照，仅在标题实际变化时刷新列表。
     if (!changedProject && state?.ready) {
@@ -1227,7 +1264,7 @@ function listRows() {
     choice.title = row.title + '\n' + row.id;
     choice.append(element('span', row.title),
       element('small', [source, status, submissionTime(row.updated)].join(' · ')));
-    list.append(chatRow(row, choice));
+    list.append(chatRow(row, choice, false, live));
   }
   if (!list.childElementCount) list.append(element('p', matches ? '当前列表中没有匹配的会话。' : '此工程暂无会话。'));
 }

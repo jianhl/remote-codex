@@ -15,10 +15,12 @@ export async function verifyIdle(call: Rpc['request']) {
         (typeof page.nextCursor !== 'string' || !page.nextCursor || seen.has(page.nextCursor)))
       throw new Error('无法确认后台是否空闲');
     for (const threadId of page.data) {
-      const { thread } = await call<{ thread: { status: { type: string } } }>(
+      const { thread } = await call<{ thread: { status: { type: string }; ephemeral?: boolean } }>(
         'thread/read', { threadId, includeTurns: false }, 5000);
       if (thread.status.type === 'notLoaded') continue;
       if (thread.status.type !== 'idle') throw new Error('仍有会话在运行、等待审批或状态异常，已取消停服。');
+      // 标题和代选用的临时线程在取消订阅后仍可能列出。临时线程不支持目标查询。
+      if (thread.ephemeral === true) continue;
       // 目标在两轮之间也可能处于活动状态。旧 CLI 明确不支持目标时才跳过。
       const result = await call<{ goal?: { status: string } | null }>('thread/goal/get', { threadId }, 5000)
         .catch(error => { if (error?.code !== -32601) throw error; });

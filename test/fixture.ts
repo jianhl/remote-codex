@@ -72,6 +72,7 @@ export async function createFixture() {
   mkdirSync(home, { mode: 0o700 });
   const gates: ServerResponse[] = [];
   let count = 0;
+  let titles = 0;
   let lastModel: { model?: string; effort?: string; tier?: string } = {};
   let lastInput = { plan: false, image: false, projectFile: false };
   let ide = { path: false, selection: false, tabs: false, untrusted: false };
@@ -86,6 +87,17 @@ export async function createFixture() {
     for await (const chunk of req) chunks.push(chunk);
     if (!req.headers['content-encoding']) {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      // 标题请求独立计数和应答，不占用主任务的闸门或覆盖待检查的模型、选区等参数。
+      if (body.text?.format?.schema?.properties?.title?.type === 'string') {
+        titles++;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+        sse(res, { type: 'response.created', response: { id: 'resp_' + randomUUID(), status: 'in_progress' } });
+        const input = JSON.stringify(body.input);
+        const title = input.includes('其他工作区任务') ? '整理其他工作区任务'
+          : input.includes('第二条会话') ? '整理第二个项目' : '核对项目发布进度';
+        finish(res, false, undefined, false, JSON.stringify({ title }));
+        return;
+      }
       lastModel = { model: body.model, effort: body.reasoning?.effort, tier: body.service_tier };
       // 只检查内置模式和测试文件是否真的抵达模型端，避免把请求内容写入日志。
       const input = JSON.stringify(body.input);
@@ -149,6 +161,7 @@ trust_level = "trusted"
   return {
     dir, cwd, executable,
     get count() { return count; },
+    get titles() { return titles; },
     get ide() { return ide; },
     get lastModel() { return lastModel; },
     get lastInput() { return lastInput; },

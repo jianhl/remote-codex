@@ -64,6 +64,7 @@ export type Action =
   | { type: 'questionInput'; token: string }
   | { type: 'refreshHistory'; threadId: string }
   | { type: 'rename'; threadId: string; name: string }
+  | { type: 'deleteChat'; threadId: string }
   | { type: 'importChat'; chat: ChatTranscript }
   | { type: 'refreshTitle'; threadId: string }
   | { type: 'switch'; threadId: string | null }
@@ -137,7 +138,7 @@ export type Answer =
   | { type: 'changeText'; text: string | null }
   | { type: 'projects'; projects: Project[]; next: string | null }
   | { type: 'page'; cwd: string; project?: string; all?: boolean; rows: Summary[]; next: string | null }
-  | { type: 'locate'; cwd: string; workspace?: WorkspaceScope; threadId: string }
+  | { type: 'locate'; cwd: string; workspace?: WorkspaceScope; threadId: string; title?: string }
   | { type: 'exportChat'; threadId: string; chat: ChatTranscript }
   | { type: 'turnHistory'; threadId: string; tasks: Task[]; next: string | null }
   | { type: 'entryHistory'; threadId: string; turnId: string; entries: Entry[]; next: string | null }
@@ -283,10 +284,12 @@ export interface State {
   supportsSteerAnchor?: boolean;
   supportsCrossProjectActivity?: boolean;
   supportsThreadRename?: boolean;
+  supportsThreadDelete?: boolean;
   supportsChatTransfer?: boolean;
   threadTitle?: string;
   // 让查看其他会话的窗口更新已经打开的列表，无需重新读取所有分页。
   lastRename?: { id: string; title: string };
+  lastDeleted?: string;
   supportsImages?: boolean;
   supportsChangeText?: boolean;
   supportsQuestionCards?: boolean;
@@ -335,7 +338,8 @@ export function needsServiceUpgrade(s: State, mapped = false) {
     || !s.supportsWorkspaceScope || !s.supportsWriterConflict || !s.supportsEntryImages || !s.supportsHistoryPages
     || !s.idleSeconds || !s.supportsAllChats || !s.supportsPassiveHistory || !s.supportsHistorySync
     || !s.supportsWriterRecovery || !s.supportsRecordedImages || !s.supportsSharedLogin || !s.supportsSteerAnchor
-    || !s.supportsCrossProjectActivity || !s.supportsThreadRename || !s.supportsChatTransfer || !validAccess(s.workspaceAccess)
+    || !s.supportsCrossProjectActivity || !s.supportsThreadRename || !s.supportsThreadDelete
+    || !s.supportsChatTransfer || !validAccess(s.workspaceAccess)
     || !s.cli || !!s.cli.update || (mapped && !s.supportsChangeText);
 }
 
@@ -443,6 +447,7 @@ export function validAction(value: unknown): value is Action {
     case 'rename': return validId(a.threadId) && validThreadName(a.name);
     case 'workspaceAccess': return validAccess(a.access);
     case 'importChat': return validChat(a.chat);
+    case 'deleteChat':
     case 'refreshTitle':
     case 'refreshHistory': return validId(a.threadId);
     case 'switch': return a.threadId === null || typeof a.threadId === 'string';

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { visitChat, type Visit } from './chatVisit';
+import { connectChatOwner, visitChat, type Visit } from './chatVisit';
 import { decodeChat, encodeChat, suggestedFileName } from './chatFile';
 import { startTerminal } from './startTerminal';
 import { removeLegacyLauncher } from './legacySettings';
@@ -249,6 +249,7 @@ class Workbench {
         this.target?.workspace?.id ?? this.target?.local, this.target?.workspace?.id ?? this.target?.folder]),
       visiting: !!this.visit,
       homeChatTransfer: this.homeState?.supportsChatTransfer,
+      homeThreadDelete: this.homeState?.supportsThreadDelete,
       windowKey: JSON.stringify([this.homeTarget?.kind, this.homeTarget?.host, this.homeTarget?.distribution,
         this.homeTarget?.workspace?.id ?? this.homeTarget?.local, this.homeTarget?.folder]),
       homeRunning: this.visit ? this.homeState?.running : undefined,
@@ -408,6 +409,7 @@ class Workbench {
     const accept = (state: State) => {
       if (connection !== this.connection) return;
       if (state.ready) recover = false;
+      if (state.lastDeleted && this.homeState?.lastDeleted !== state.lastDeleted) this.chatDeleted(state.lastDeleted);
       if (this.visit) {
         const previous = this.homeState;
         this.homeState = state;
@@ -498,6 +500,10 @@ class Workbench {
       }
       const next = await visitChat(target, location, (visit, previous) => {
         if (this.visit !== visit) return;
+        if (visit.state.lastDeleted && previous.lastDeleted !== visit.state.lastDeleted) {
+          this.chatDeleted(visit.state.lastDeleted);
+          if (previous.threadId === visit.state.lastDeleted && !visit.state.threadId) return this.showVisit();
+        }
         this.advanceHistory(previous, visit.state);
         this.reportPresence();
         this.update();
@@ -684,6 +690,50 @@ class Workbench {
     }
   }
 
+  private chatDeleted(threadId: string) {
+    this.previews.delete(threadId);
+    for (const view of [this.view, this.panel]) {
+      if (!view) continue;
+      const webview = view.webview;
+      if (this.previewPages.get(webview)?.threadId === threadId) this.previewPages.delete(webview);
+      void webview.postMessage({ type: 'chatDeleted', threadId });
+    }
+  }
+
+  private async deleteChat(threadId: string, fromHistory: boolean) {
+    const client = fromHistory ? this.homeClient : this.client;
+    const state = fromHistory ? this.homeState : this.state;
+    const target = fromHistory ? this.homeTarget : this.target;
+    const generation = this.generation;
+    const current = () => generation === this.generation && vscode.workspace.isTrusted && !this.navigating;
+    if (!client || !target || !state?.ready || !state.supportsThreadDelete || !current())
+      throw new Error('请等待常驻服务就绪后再删除。');
+    if (state.running?.some(row => row.id === threadId))
+      throw new Error('聊天仍在执行或等待确认，请先停止任务或等待完成。');
+    // 显示执行端核验过的标题和工程，不使用网页传来的文案或路径。
+    const location = await client.send({ type: 'locate', threadId });
+    if (!current() || location?.type !== 'locate' || location.threadId !== threadId)
+      throw new Error('历史记录已失效，请刷新后重试。');
+    const name = location.title?.replace(/\s+/g, ' ').trim() || '未命名会话';
+    const detail = [name, location.workspace?.file ?? location.cwd, threadId, '',
+      '聊天记录和对应的草稿将被永久删除，无法撤销。工程文件会保留。'].join('\n');
+    const choice = await vscode.window.showWarningMessage('永久删除这条聊天？', { modal: true, detail }, '删除');
+    if (choice !== '删除' || !current()) return;
+    if (sameProject(state, location)) {
+      await client.send({ type: 'deleteChat', threadId });
+    } else {
+      // 删除和发送必须在所属工程的同一队列中互斥。临时连接不切换任何窗口正在查看的会话。
+      const owner = await connectChatOwner(target, location);
+      try {
+        if (!current()) return;
+        if (!owner.state.supportsThreadDelete) throw new Error('请等所属工作区的常驻服务升级后再删除。');
+        await owner.client.send({ type: 'deleteChat', threadId });
+        if (current()) this.chatDeleted(threadId);
+      } finally { owner.client.dispose(); }
+    }
+    vscode.window.setStatusBarMessage('已删除聊天 · ' + name, 4000);
+  }
+
   /** 文件路径只来自 VS Code 原生对话框。网页不能指定导入正文、目标工程或写入位置。 */
   private async exportChat(threadId: string, fromHistory: boolean) {
     const home = fromHistory && threadId !== this.state?.threadId &&
@@ -730,6 +780,11 @@ class Workbench {
   }
 
   private async receive(data: unknown, webview: vscode.Webview) {
+    if (validAction(data) && data.type === 'deleteChat') {
+      try { await this.deleteChat(data.threadId, 'fromHistory' in data && data.fromHistory === true); }
+      catch (error) { void vscode.window.showErrorMessage('Remote Codex · ' + message(error)); }
+      return;
+    }
     if (data === 'importChat' || validQuery(data) && data.type === 'exportChat') {
       try {
         if (data === 'importChat') await this.importChat(webview);

@@ -108,7 +108,7 @@ body { background: var(--vscode-sideBar-background); color: var(--vscode-foregro
 #title { font-weight: 500; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 #top button, .controls button, .message-actions button { padding: 4px; color: var(--muted); border: none; border-radius: 50%; flex-shrink: 0; }
 #top #renameCurrent { flex-shrink: 1; min-width: 0; border-radius: 6px; padding: 2px 4px; color: inherit; opacity: 1; }
-#renameCurrent svg, .rename-chat svg, .export-chat svg { width: 14px; height: 14px; color: var(--muted); }
+#renameCurrent svg, .chat-row > button:not(:first-child) svg { width: 14px; height: 14px; color: var(--muted); }
 #renameCurrent:disabled svg { display: none; }
 #top button:hover, .controls button:hover, .message-actions button:hover { color: inherit; }
 #toggle path { stroke-width: 3; }
@@ -221,9 +221,10 @@ button.address-forward:hover:enabled { border-color: var(--accent); }
 #empty > svg { position: absolute; left: 50%; top: 56%; transform: translate(-50%,-50%); color: var(--muted); opacity: .24; }
 .chat-row { display: flex; min-width: 0; align-items: center; }
 .chat-row > :first-child { flex: 1; }
-.rename-chat, .export-chat { flex: none; padding: 5px; }
+.chat-row > button:not(:first-child) { flex: none; padding: 5px; }
+.chat-row > .delete-chat:enabled:is(:hover, :focus-visible) svg { color: var(--vscode-errorForeground, #d34242); }
 @media (hover: hover) {
-  .chat-row:not(:hover, :focus-within) :is(.rename-chat, .export-chat) { opacity: 0; }
+  .chat-row:not(:hover, :focus-within) > button:not(:first-child) { opacity: 0; }
 }
 .recent { display: flex; justify-content: space-between; gap: 14px; width: 100%; padding: 4px 6px; font-size: 14px; }
 .recent span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

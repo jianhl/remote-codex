@@ -517,7 +517,7 @@ def rename_chats(page, send, measure):
     expect(current).to_be_disabled()
     row = {'id': 'live', 'title': '核对发布记录', 'updated': 1000}
     other = {'id': 'elsewhere', 'title': '生产环境日志', 'updated': 2000, 'project': '/other', 'activity': {}}
-    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsChatTransfer': True,
+    state = {**SNAPSHOT['state'], 'supportsThreadRename': True, 'supportsChatTransfer': True, 'supportsThreadDelete': True,
              'supportsSteer': True, 'threadId': 'live',
              'threadTitle': row['title'], 'turnId': 'running', 'running': [row],
              'tasks': [{'id': 'running', 'status': 'inProgress', 'entries': [
@@ -574,7 +574,9 @@ def rename_chats(page, send, measure):
     first = page.locator('#quickList .recent').first
     for width in (240, 375):
         measure(width, 520, ',#quick,#quickTools,#quickFilter,#quickList,.chat-row,.recent,#importChat')
-    export = page.locator('#quickList .rename-chat + .export-chat').first
+    expect(page.locator('#quickList .rename-chat + .delete-chat').first).to_be_disabled()
+    expect(page.locator('#quickList .delete-chat').last).to_be_disabled()
+    export = page.locator('#quickList .rename-chat + .delete-chat + .export-chat').first
     expect(export).to_have_accessible_name('导出聊天 · ' + other['title'])
     export.click()
     assert page.evaluate('packets.at(-1)') == {'type': 'exportChat', 'threadId': other['id'], 'fromHistory': True}
@@ -606,11 +608,28 @@ def rename_chats(page, send, measure):
     expect(page.locator('#quickList .recent')).to_have_count(0)
     page.locator('#quickSearch').fill('其他窗口')
     expect(first).to_contain_text('其他窗口改名')
+    page.locator('#quickCurrent').click()
+    req = page.evaluate("packets.filter(p=>p.type==='browse' && p.requestId).at(-1)")
+    idle = {'id': 'idle', 'title': '删除这个会话', 'updated': 2000}
+    send({'type': 'chatHistory', 'all': False, 'requestId': req['requestId'], 'rows': [row, idle], 'next': None})
+    page.locator('#quickSearch').fill('')
+    remove = page.locator('#quickList .rename-chat + .delete-chat').first
+    expect(remove).to_have_accessible_name('删除聊天 · 删除这个会话')
+    await_confirmation = {'type': 'deleteChat', 'threadId': idle['id'], 'fromHistory': True}
+    remove.click()
+    assert page.evaluate('packets.at(-1)') == await_confirmation
+    expect(first).to_contain_text(idle['title'])
+    send({'type': 'chatDeleted', 'threadId': idle['id']})
+    expect(page.locator('#quickList .recent')).to_have_count(1)
+    expect(first).to_contain_text(row['title'])
+    expect(page.locator('#quick')).to_be_visible()
     page.keyboard.press('Escape')
     expect(draft).to_have_value('不要发送的草稿')
 
     page.locator('#project').click()
-    send({'type': 'page', 'cwd': FOLDER, 'rows': [row], 'next': None})
+    send({'type': 'page', 'cwd': FOLDER, 'rows': [row, idle], 'next': None})
+    expect(page.locator('#sessions .delete-chat')).to_have_count(1)
+    expect(page.locator('#sessions .delete-chat')).to_be_disabled()
     page.locator('#sessions .export-chat').click()
     assert page.evaluate('packets.at(-1)') == {'type': 'exportChat', 'threadId': row['id'], 'fromHistory': False}
     page.locator('#sessions .rename-chat').click()
@@ -618,9 +637,21 @@ def rename_chats(page, send, measure):
     page.locator('#cancelRename').click()
     expect(page.locator('#library')).to_be_visible()
     expect(page.locator('#sessions .session')).to_contain_text(request['name'])
+    other['activity'] = None
+    send({'type': 'page', 'cwd': FOLDER, 'rows': [other], 'next': None})
+    page.locator('#sessions .session').last.click()
+    send({'type': 'preview', 'cwd': FOLDER, 'threadId': other['id'], 'tasks': [], 'next': None})
+    expect(page.locator('#load')).to_be_enabled()
+    page.locator('#sessions .delete-chat').last.click()
+    assert page.evaluate('packets.at(-1)') == {'type': 'deleteChat', 'threadId': other['id'], 'fromHistory': False}
+    state['lastDeleted'] = other['id']
+    snapshot()
+    expect(page.locator('#sessions .session')).to_have_count(1)
+    expect(page.locator('#load')).to_be_disabled()
+    expect(page.locator('#preview')).not_to_contain_text(other['id'])
     page.locator('#close').click()
     send(SNAPSHOT)
-    print('当前聊天及历史列表重命名、草稿保留、取消和重试、中文输入、跨窗口更新和搜索通过。')
+    print('标题、搜索和草稿保留，执行中禁删、删除后清空预览及过滤过期列表通过。')
 
 
 def picker_and_pictures(page, send, measure, widths):

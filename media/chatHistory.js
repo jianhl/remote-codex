@@ -67,7 +67,7 @@ export function setupRename(send, renamed) {
     renamed(id, input.value.trim());
     if (fromHistory && !byId('quick').contains(document.activeElement)) byId('quickSearch').focus();
   }
-  return { open, close, receive };
+  return { open, close, receive, removed(id) { if (target?.id === id) close(); } };
 }
 
 // 历史菜单只管理本视图的标题页。工程浏览器的只读预览和首页最近聊天各有独立请求。
@@ -247,5 +247,5 @@ export function setupChatHistory({ send, conversations, makeRow, open, visiting 
       render();
     }
   }
-  return { close, render, receive, rename };
+  return { close, render, receive, rename, remove(id) { if (rows.delete(id)) render(); } };
 }

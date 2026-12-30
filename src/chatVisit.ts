@@ -19,9 +19,9 @@ function visitTarget(home: Target, { cwd, workspace }: Location): Target {
     relayPath: home.relayPath, folder, local: folder, workspace };
 }
 
-/** 目标客户端独立检查归属。切换完成前不向工作台投递这个工程此前的活动线程。 */
-export async function visitChat(home: Target, location: Location,
-  changed: (visit: Visit, previous: State) => void, closed: (visit: Visit) => void, bundle = __dirname,
+/** 目标客户端独立检查归属。只连接和核对，不切换会话或取得线程写入权。 */
+export async function connectChatOwner(home: Target, location: Location,
+  changed?: (visit: Visit, previous: State) => void, closed?: (visit: Visit) => void, bundle = __dirname,
   upgradePid?: number): Promise<Visit> {
   const target = visitTarget(home, location);
   let visit: Visit | undefined;
@@ -35,12 +35,12 @@ export async function visitChat(home: Target, location: Location,
     if (visit) {
       const previous = visit.state;
       visit.state = state;
-      changed(visit, previous);
+      changed?.(visit, previous);
     }
   }, () => {
     disconnected = true;
     wake();
-    if (visit) closed(visit);
+    if (visit) closed?.(visit);
   }, false, bundle, upgradePid);
   let timeout: NodeJS.Timeout | undefined;
   try {
@@ -50,20 +50,33 @@ export async function visitChat(home: Target, location: Location,
     // 其他目录也可能仍在运行打开即 resume 的旧服务。只在空闲时按已核验的 PID 交接一次。
     if (!upgradePid && needsServiceUpgrade(latest, target.kind !== 'native') && idleForUpgrade(latest)) {
       client.dispose();
-      return visitChat(home, location, changed, closed, bundle, latest.pid);
+      return connectChatOwner(home, location, changed, closed, bundle, latest.pid);
     }
     const { threadId } = location;
     const page = await client.send({ type: 'browse', cursor: null, find: threadId });
     if (page?.type !== 'page' || !page.rows.some(row => row.id === threadId))
       throw new Error('在原工作区找不到这条会话，请刷新历史记录。');
-    if (latest.threadId !== threadId || latest.writerConflict || latest.historySnapshot)
-      await client.send({ type: 'switch', threadId });
-    if (disconnected || !latest.ready || latest.threadId !== threadId || !sameProject(latest, location))
-      throw new Error('打开会话失败，请重新选择。');
+    if (disconnected || !latest.ready || !sameProject(latest, location)) throw new Error('会话所属的工作区已断开。');
     visit = { target, client, state: latest };
     return visit;
   } catch (error) {
     client.dispose();
     throw error;
   } finally { clearTimeout(timeout); }
+}
+
+export async function visitChat(home: Target, location: Location,
+  changed: (visit: Visit, previous: State) => void, closed: (visit: Visit) => void, bundle = __dirname): Promise<Visit> {
+  const visit = await connectChatOwner(home, location, changed, closed, bundle);
+  const { threadId } = location;
+  try {
+    if (visit.state.threadId !== threadId || visit.state.writerConflict || visit.state.historySnapshot)
+      await visit.client.send({ type: 'switch', threadId });
+    if (!visit.state.ready || visit.state.threadId !== threadId || !sameProject(visit.state, location))
+      throw new Error('打开会话失败，请重新选择。');
+    return visit;
+  } catch (error) {
+    visit.client.dispose();
+    throw error;
+  }
 }

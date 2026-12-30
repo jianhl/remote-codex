@@ -1,7 +1,7 @@
 {
   "name": "remote-codex",
   "displayName": "Remote Codex · 常驻助手",
-  "version": "0.1.34",
+  "version": "0.1.35",
   "publisher": "remote-codex-lab",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -276,7 +276,7 @@
   },
   "overrides": {
     "@vscode/vsce": {
-      "minimatch": "11.0.19"
+      "minimatch": "11.0.31"
     }
   }
 }

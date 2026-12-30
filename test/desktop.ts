@@ -119,7 +119,7 @@ async function main() {
     const legacy = '/home/demo/.remote-codex/official/codex';
     const custom = '/custom/bin/codex';
     writeFileSync(join(data, 'settings.json'), JSON.stringify({
-      ...(history && { 'files.simpleDialog.enable': true }),
+      ...(history && { 'files.simpleDialog.enable': true, 'window.dialogStyle': 'custom' }),
       ...(terminal && { 'chatgpt.cliExecutable': mode === 'ssh' ? custom : legacy, 'chatgpt.openOnStartup': false }),
       ...(process.argv[3] === 'inline' && { 'diffEditor.renderSideBySide': false }),
       ...(process.argv[3] === 'narrow' && { 'diffEditor.renderSideBySideInlineBreakpoint': 5000 }),
@@ -177,6 +177,7 @@ async function main() {
         f.release(false, undefined, title + '已完成' + (connection === other ? images : ''));
         await until(() => !state?.turnId && !otherState?.turnId, '历史会话完成');
       }
+      await until(() => state?.threadTitle === '核对项目发布进度' && otherState?.threadTitle === '整理其他工作区任务', '两个工作区分别生成标题');
       // 目标服务的另一客户端停在新聊天。恢复历史不能替它切换会话。
       await other.send({ type: 'switch', threadId: null });
       if (mode === 'wsl') {
@@ -308,8 +309,15 @@ async function main() {
       await done;
       await response;
       assert.equal(f.count, 3);
+      assert.equal(f.titles, 2);
       assert.equal(state?.threadId, oldThread);
       await until(() => otherState?.connections === 1, '已离开其他工程');
+      if (mode === 'wsl') {
+        assert.equal(otherState?.threadId, null);
+        assert.ok(otherState?.lastDeleted);
+        assert.equal(otherState.history.length, 0);
+        assert.equal(state?.history.length, 1);
+      }
       return;
     }
     if (context) {

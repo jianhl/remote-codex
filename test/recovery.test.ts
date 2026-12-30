@@ -218,9 +218,9 @@ const fs = require('node:fs');
 const thread = { id: 'saved', cwd: process.cwd(), status: { type: 'idle' } };
 const turn = { id: 'one', status: 'completed', items: [] };
 require('node:readline').createInterface({ input: process.stdin }).on('line', raw => {
-  const { id, method } = JSON.parse(raw);
+  const { id, method, params } = JSON.parse(raw);
   if (!id) return;
-  fs.appendFileSync('methods', method + '\\n');
+  fs.appendFileSync('methods', method + (params?.ephemeral ? '/ephemeral' : '') + '\\n');
   const result = {
     'initialize': { userAgent: 'remote_codex_vscode/${version} (test)', codexHome: process.env.CODEX_HOME },
     'thread/start': { thread, model: 'test' },
@@ -281,6 +281,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', ra
     assert.equal(back.state.cli?.version, '1.2.3');
     assert.equal(back.state.threadId, 'saved');
     const methods = readFileSync(join(target.local, 'methods'), 'utf8').trim().split('\n');
+    assert.equal(methods.filter(m => m === 'thread/start/ephemeral').length, 1);
     assert.deepEqual(methods.filter(m => /^(turn|thread)\/(start|resume|interrupt|steer)$/.test(m)), ['thread/start', 'turn/start']);
     await back.client.send({ type: 'stop' });
     await until(() => !existsSync(paths.socket), '测试服务退出');

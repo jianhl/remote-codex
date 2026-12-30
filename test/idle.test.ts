@@ -29,6 +29,17 @@ test('回收前逐页确认 CLI 全部会话，运行、未知、持续目标、
   await assert.rejects(verifyIdle(async () => { throw new Error('timeout'); }), /timeout/);
 });
 
+test('临时标题线程也要检查运行状态，空闲后无需查询不受支持的目标', async () => {
+  const check = (type: string) => verifyIdle(async <T>(method: string) => {
+    if (method === 'thread/loaded/list') return { data: ['temp'], nextCursor: null } as T;
+    assert.equal(method, 'thread/read');
+    return { thread: { ephemeral: true, status: { type } } } as T;
+  });
+  await check('idle');
+  await assert.rejects(check('active'), /取消停服/);
+  await assert.rejects(check('unknown'), /取消停服/);
+});
+
 test('慢客户端只排队最新快照，隐藏时丢弃旧数据，恢复后仍能发送', async () => {
   const received: object[] = [];
   let finish!: (sent: boolean) => void;

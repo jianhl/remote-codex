@@ -103,6 +103,10 @@ test('用户主动设置和清除目标不重复发言，恢复计划模式及�
   const calls: string[] = [];
   const goal = { objective: '修复测试', status: 'active' };
   const rpc = mock((method, params) => {
+    if (method === 'thread/start' && 'ephemeral' in params && params.ephemeral) {
+      calls.push('自动标题');
+      throw new Error('测试执行端不支持临时会话');
+    }
     calls.push(method);
     if (method === 'thread/goal/set') {
       assert.deepEqual(params, { threadId: 't1', origin: 'user', ...goal });
@@ -124,7 +128,7 @@ test('用户主动设置和清除目标不重复发言，恢复计划模式及�
   const first = new Session(rpc, cwd, binding);
   await first.restore();
   await first.act({ type: 'goal', threadId: null, plan: true, objective: goal.objective });
-  assert.deepEqual(calls, ['thread/start', 'thread/settings/update', 'thread/goal/set']);
+  assert.deepEqual(calls, ['thread/start', 'thread/settings/update', 'thread/goal/set', '自动标题']);
   const next = new Session(rpc, cwd, binding);
   await next.restore();
   assert.deepEqual(next.state.goal, goal);
